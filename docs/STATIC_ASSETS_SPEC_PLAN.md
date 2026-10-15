@@ -29,13 +29,37 @@ Verified: `external/bloodborne_pc/scripts/prepare.py` is generic.
 
 * The honest option. `TOC`/`DAG` describe asset strings plus a dedicated type byte — the parser must read that byte, not guess from the extension.
 * `layout.csv` is the lazy path, cross-check and debug only: `Archive File + Segment Offset + File Size` must match the `TOC/DAG` parse. Mismatches go to the log with `RefHash` and paths.
-* `toc/dag` format (observed): 8-byte header (`toc: af12af77...`, `dag: af771f89...`) + `zlib` stream (`78 da...`), then tables. Take the exact field layout from the Rift project (§7), including the list of fields that break when switching `GDeflate → LZ4`.
+* Containers (verified 2026-10-16, not from the Rift donor):
+  * `toc`: 8-byte header (`magic 0x77AF12AF` LE, `u32` uncompressed size), payload from +8.
+    `dag`: 12-byte header (`magic 0x891F77AF` LE, `u32` uncompressed size, `u32` compressed size = filesize−12).
+  * Payloads are sync-flushed `zlib` (valid `78 da` header, but end with a non-final empty stored
+    block and no Adler32) — one-shot `zlib.decompress` fails; use streaming inflate and verify
+    `len(out) == u32 at +4`, or `zlib.decompress(raw[off+2:] + b'\x01\x00\x00\xff\xff', -15)`.
+  * Decompressed payloads are `DAT1`: `toc` = `ArchiveTOC`, 6 sections (spans `0xEDE8ADA9` 144×8B;
+    ids `0x506D7B8A` 194,434×u64; meta `0x65BCF461` 194,434×12B `[flags,size,dupeIdx]`;
+    dupe `0xDCD720B5` 244,663×8B `[archiveId,offset]` — NOT 1:1, indirect via `meta[i][2]`;
+    filemeta `0x398ABFF0` 49×24B `[u32,u32,name8,extra8]` matching `chunkmap.txt`;
+    unknown `0x6D921D7B` 214 u32). `dag` = `DependencyDag`, 5 sections (ids `0x933C0D32` 127,774×u64;
+    names `0xD101A6CC` absolute blob offsets; types `0x7A0266BC` u8, top `19→lightgrid`,
+    `10→texture`; plus extras `0xBC91D1CC` and `0xF958372E` for related-path links).
+  * `dag` stores *source* paths (`*.texture`); `*.built` paths exist only in `layout.csv`.
+* Diffs vs ReMoon's parser (`toc_parser.cpp:87-104`, `dag_parser.cpp`): tolerant inflate required;
+  TOC dupe table needs indirection; filemeta entries are 24B, not 72/66; DAG has 5 sections, not 3.
 
 ## 3. Chunk containers and compression
 
-* Chunks `g*` are a custom container (`g00s000: b74d5e20...`, `g00s001: 4b423266...`). Bulk payload is `LZ4` (on PC the Rift project uses `GDeflate`).
-* Decompression: `zlib` for `TOC/DAG`, `LZ4` for `.built/.stream` segments. Detect by block magic + `File Size` from `TOC/DAG` (uncompressed size).
-* Record in code which Rift-parser fields break when swapping the decompressor (offsets, `packed size / unpacked size`, flags) — take from the donor, do not invent.
+* Chunks have NO header — byte 0 is the first asset's first byte (tiny `.zone` manifests at offset 0
+  look like a header but aren't; `layout.csv` rows chain exactly, e.g. `0+123=123`). No `DSAR` magic
+  anywhere (one false positive inside compressed payload); ReMoon's DSAR branch never fires and its
+  raw fallback is coincidentally the correct op: `slice = seek(Archive File, Segment Offset); read(File Size)`.
+  Assets are back-to-back, no padding. `a00s*.us` audio needs no de-chunking (plain `RIFF WAVE`).
+* Per-asset compression: `zlib` for `TOC/DAG` (see §2), `LZ4` (`lz4.block`, explicit uncompressed size)
+  for `.built` (`blob[0x24:]`, size `header[0x04]+header[0x08]`) and `.stream` (whole file, no header).
+  Verified on beacon `qrt_arch_clank_trims_02_n.texture`: `g00s000+11810539/19125` → type `0x8C4B013D`,
+  `h04=84 + h08=89088` → 89,172B: `DAT1(84B, sec 0x4EDE3593)` + pixels; descriptor `full 1024×1024`,
+  `built 256×256`, `fmt 13 (BC7)`; `g00s002+827722527/93888` → 1,310,720B = mip0+mip1 (1024²+512²).
+* Caveat: patch overlays `p000035-048` have 0 rows in `layout.csv` — indexed elsewhere (likely `TOC`/`DAG`
+  deltas). Do not trust patch offsets until that index is resolved.
 
 ## 4. DAT1 textures: single / double-span
 
