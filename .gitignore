@@ -1,0 +1,4 @@
+# Local-only, never committed (see .gitignore).
+external/
+game/
+AGENTS.md
