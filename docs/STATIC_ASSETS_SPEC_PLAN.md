@@ -139,7 +139,10 @@ Done: 1 (inventory: `prepare.py`, 604 elf shaders, beacons, `toc` unpack + `layo
    (expected: Fios2/PlayGo streaming, GnmDriver command stream, VideoOut/AudioOut, Np*/Http/Ssl stubs).
 7. **Relinker for Ratchet:** `prepare.py` already generic (80MB image OK); adapt `link_libc/link_modules`
    (Ratchet `libc` verified `RET`-clean), Ratchet allow-list in `game_check`, Ratchet patch hooks
-   (`patches.py` addresses are Bloodborne-only — FPS/resolution need fresh research, no reuse).
+   (`patches.py` addresses are Bloodborne-only — FPS/resolution need fresh research, no reuse;
+   and `patches.py` takes literal writes only, no mask patches). "Patch hooks" means BOTH kinds
+   (bbport XML holds ~189 entries): load-bearing first (network/online screens, HTTP, region lock,
+   heap sizes, CPU float quirks — Intel tonemap-class fixes matter on this host), cosmetics second.
 8. **Runtime delta:** implement the §8.6 gap (PlayGo chunk streaming first — the engine streams zones
    from `g*` chunks, not from a monolith), stub the lobby/commerce/social fluff.
 9. **bbport-model integration (LAST):** textures as objects (`Texture::init*`), shaders ahead of time
