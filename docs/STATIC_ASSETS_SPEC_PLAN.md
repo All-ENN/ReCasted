@@ -137,7 +137,13 @@ Done: 1 (inventory: `prepare.py`, 604 elf shaders, beacons, `toc` unpack + `layo
 6. **Import-coverage gap: MEASURED (2026-10-16).** All 574 imports resolved to names
    (`/tmp/opencode/ratchet_imports.txt`, via ShadPS4 `aerolib.inl` + ELF dynamic tables;
    `#suffixes` are packed lib/module IDs, not names). bbport covers 274 by symbol name
-   (`runtime_symbol()` is spelling-agnostic); **300 missing**, grouped with verdicts:
+   (`runtime_symbol()` is spelling-agnostic); **300 missing**, grouped with verdicts.
+   Layering rule (no rewrites): bbport `runtime_*.c` are compiled VERBATIM as the base layer;
+   `rcps4_resolve` handles only the delta below and everything else falls through to
+   bbport's `runtime_resolve` (same chaining pattern as `runtime.c` → … → `bbgpu_resolve`).
+   Only Bloodborne hardcodes that break Ratchet are OVERRIDDEN here (user name, `CUSA01073`
+   save dirs, content profile, heap sizes, `gpu/games/ratchet.cpp`) — an explicit small list,
+   never a fork.
    * COPY as-is: `libc` 43 (host libm/libc: `_FExp/asin/isfinite…` — same pattern as existing
      `memcpy/strlen`; precision risk noted, tonemap-class precedent), `libSceFios2` 4
      (`DHCloseSync/DirectoryCreate/OpDelete/OpGetActualCount` — native PRX already linked,
