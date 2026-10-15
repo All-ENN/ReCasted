@@ -156,12 +156,14 @@ Done: 1 (inventory: `prepare.py`, 604 elf shaders, beacons, `toc` unpack + `layo
    * RESEARCH then implement: `PlayGo` 5 (`Close/GetEta/GetProgress/Prefetch/Terminate`) with REAL
      semantics against our chunk knowledge (`chunkmap.txt` + §2 dupe tables) — the one place
      static work feeds the runtime directly.
-7. **Relinker for Ratchet:** `prepare.py` already generic (80MB image OK); adapt `link_libc/link_modules`
-   (Ratchet `libc` verified `RET`-clean), Ratchet allow-list in `game_check`, Ratchet patch hooks
+7. **Relinker for Ratchet:** `prepare.py` already generic (80MB image OK); link verified 2026-10-16
+   (`libc.prx@0x4c50000 + libSceFios2.prx@0x4d50000`, 168 native bindings, main TLS 16/56,
+   `fs->gs` patched 2154, no TLS-id overflow — mechanics transfer unchanged).
+   Left: Ratchet allow-list in `game_check`, Ratchet patch hooks
    (`patches.py` addresses are Bloodborne-only — FPS/resolution need fresh research, no reuse;
-   and `patches.py` takes literal writes only, no mask patches). "Patch hooks" means BOTH kinds
-   (bbport XML holds ~189 entries): load-bearing first (network/online screens, HTTP, region lock,
-   heap sizes, CPU float quirks — Intel tonemap-class fixes matter on this host), cosmetics second.
+   and `patches.py` takes literal writes only, no mask patches). Per user correction, patch hooks
+   here ≈ the standard cosmetic set (offline console just spams HTTP harmlessly); functional routing
+   goes through runtime stubs (§8.6 STUB), not patches.
 8. **Runtime delta:** implement the §8.6 gap (PlayGo chunk streaming first — the engine streams zones
    from `g*` chunks, not from a monolith), stub the lobby/commerce/social fluff.
 9. **bbport-model integration (LAST):** textures as objects (`Texture::init*`), shaders ahead of time
