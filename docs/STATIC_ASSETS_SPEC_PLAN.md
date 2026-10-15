@@ -134,9 +134,28 @@ Done: 1 (inventory: `prepare.py`, 604 elf shaders, beacons, `toc` unpack + `layo
 4 (deswizzle byte-exact on BC7). Remaining:
 
 5. **Graph shader corpus:** DONE (one-shot: 7,506 blobs / 2,577 unique, no elf overlap).
-6. **Import-coverage gap (NEXT):** resolve Ratchet's 574 imports to names (ShadPS4 aerolib lists)
-   and diff against bbport `runtime_resolve` coverage → exact HLE delta
-   (expected: Fios2/PlayGo streaming, GnmDriver command stream, VideoOut/AudioOut, Np*/Http/Ssl stubs).
+6. **Import-coverage gap: MEASURED (2026-10-16).** All 574 imports resolved to names
+   (`/tmp/opencode/ratchet_imports.txt`, via ShadPS4 `aerolib.inl` + ELF dynamic tables;
+   `#suffixes` are packed lib/module IDs, not names). bbport covers 274 by symbol name
+   (`runtime_symbol()` is spelling-agnostic); **300 missing**, grouped with verdicts:
+   * COPY as-is: `libc` 43 (host libm/libc: `_FExp/asin/isfinite…` — same pattern as existing
+     `memcpy/strlen`; precision risk noted, tonemap-class precedent), `libSceFios2` 4
+     (`DHCloseSync/DirectoryCreate/OpDelete/OpGetActualCount` — native PRX already linked,
+     just extend `import_names.inc`), `scePadClose`, `sceAudioOutOutputs`,
+     `sceUserServiceGetUserName`, `sceAjmBatch*` (2, variants of covered API),
+     `sceSaveDataInitialize3/Mount2` (versioned variants), `sceSystemServiceReceiveEvent`.
+   * STUB (offline console: harmless failures, no PSN): `libSceNpToolkit` 84 (all C++ ctors/
+     allocators/`Future`s for lobby cards — trivial bodies, futures never complete),
+     sockets `libkernel`/`libSceNet` (~20: accept/bind/connect/recv… → fail closed),
+     `NpTus/NpManager/NpWebApi` (signed-out), `ErrorDialog/SaveDataDialog` (auto-OK, bbport pattern),
+     `GameLiveStreaming/VideoRecording` (init-OK/do-nothing). 11 `needed` modules import nothing.
+   * ADAPT: `libSceGnmDriver` 48 (workload/draw/dispatch/dingdong entry points — route into the
+     existing PM4 pipeline; add resolvers, no recompiler changes), `VideoOut` 7 (modes/gamma/caps),
+     Bloodborne hardcodes → Ratchet values (user name, `CUSA01073` save dirs, content profile,
+     heap sizes from `pkg_settings.set`, new `gpu/games/ratchet.cpp` profile).
+   * RESEARCH then implement: `PlayGo` 5 (`Close/GetEta/GetProgress/Prefetch/Terminate`) with REAL
+     semantics against our chunk knowledge (`chunkmap.txt` + §2 dupe tables) — the one place
+     static work feeds the runtime directly.
 7. **Relinker for Ratchet:** `prepare.py` already generic (80MB image OK); adapt `link_libc/link_modules`
    (Ratchet `libc` verified `RET`-clean), Ratchet allow-list in `game_check`, Ratchet patch hooks
    (`patches.py` addresses are Bloodborne-only — FPS/resolution need fresh research, no reuse;
