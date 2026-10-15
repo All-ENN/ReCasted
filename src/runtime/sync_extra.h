@@ -1,0 +1,47 @@
+#pragma once
+
+// COPY tier, sync/misc: event flags (local impl, Orbis bit protocol from
+// ShadPS4 event_flag.cpp), heap-boxed host sem_t/condattr (PS4 sem_t is a
+// pointer slot; attrs are opaque to us), best-effort pthread priorities
+// (guest thread handles are bbport-opaque, so Set only records), and
+// constant machine answers (Neo/Prospero/tsc/aperture/stack probe).
+
+#include <stdint.h>
+#include <time.h>
+
+namespace rcps4::runtime {
+
+// Event flag: attribute bits 0x01 FIFO / 0x02 PRIO / 0x10 SINGLE / 0x20 MULTI;
+// wait mode 0x01 AND / 0x02 OR with clear 0x10 ALL / 0x20 PATTERN. Timeout is
+// microseconds, NULL = infinite. Handle is an opaque heap pointer.
+int32_t evf_create(void** out, const char* name, uint32_t attr, uint64_t init,
+                   const void* opt);
+int32_t evf_delete(void* h);
+int32_t evf_set(void* h, uint64_t bits);
+int32_t evf_wait(void* h, uint64_t bits, uint32_t mode, uint64_t* result,
+                 const uint32_t* timeout_us);
+int32_t evf_poll(void* h, uint64_t bits, uint32_t mode, uint64_t* result);
+
+// POSIX sem_t/condattr in guest pointer slots (each holds a malloc'd host object).
+int sem_create(void** slot, int shared, unsigned value);
+int sem_destroy(void** slot);
+int sem_wait_slot(void* slot);
+int sem_timedwait_slot(void* slot, const struct timespec* abs_timeout);
+int sem_post_slot(void* slot);
+int condattr_create(void** slot);
+int condattr_destroy(void** slot);
+
+// Best-effort priorities: recorded per opaque handle, applied never.
+int thread_setprio(void* thread, int prio);
+int thread_getschedparam(void* thread, int* policy, int* param);
+int thread_setschedparam(void* thread, int policy, int param);
+int attr_setinheritsched(void* slot, int inherit);
+int attr_getschedparam_mirrored(void* slot, int* policy, int* param);
+
+uint64_t tsc_frequency();
+int32_t is_neo_mode();
+int32_t is_prospero();
+int32_t is_stack(void* addr, void** start, void** end);
+int32_t set_prt_aperture(int32_t id, uint64_t address, uint64_t size);
+
+} // namespace rcps4::runtime
