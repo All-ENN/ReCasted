@@ -1,7 +1,9 @@
 # Ratchet & Clank (CUSA01073) — Static Shaders and Textures: SPEC + PLAN
 
-> Status: implementation draft. Source of truth is `TOC/DAG`; `layout.csv` is cross-check only.
-> Donor projects (Rift Apart TOC/DAG/DAT1 + swizzle half-project) will be added to the repo — fill in paths in §7.
+> Status: core chain verified end-to-end on samples (slice → LZ4 → DAT1 → deswizzle byte-exact;
+> OrbShdr inventory + llvm read path working). Source of truth is `TOC/DAG`; `layout.csv` is cross-check only.
+> Sequencing: this static work feeds the END state (install-time cache for the launcher rebuild).
+> The live shader recompiler / game runtime is NOT touched until the integration step (§8.6).
 
 ## 0. Goal
 
@@ -77,42 +79,69 @@ Model from the Rift project, identical for RCPS4 (except BC block type numbering
 * Beacon example: `textures\environment\quartu\...\qrt_arch_clank_trims_02_n.texture → orbis/0xb3/0x883c24d8885717b3.built ×18 + .stream ×1`.
 * This spec only fixes `span0+span1 → full DAT1 → deswizzle → linear image`. No BC type remapping.
 
-## 5. Swizzle
+## 5. Swizzle — VERIFIED
 
-* Formula plus one assembled-texture example come from the half-project (§7). This spec defines only the interface:
-  `deswizzle(tiled GCN, width, height, format, tileMode) → linear`.
-* GCN tiling is standard (thin/thick, micro/macro). Confirm the exact RCPS4 `tileMode` against the donor example; implement a separate `swizzle.py` with one golden test ("assemble example → byte-exact").
-* Output is linear images for bbport step 4 (create at load time, no address guessing).
+* Tiling: 8×8 BC-block micro-tiles in raster order, blocks inside in Morton/Z-order (X-major),
+  exactly as `external/texture-doc/Texture_Format.md` claims. Proven byte-exact:
+  `detile(ratchet_body_c stream mip0)` == `ratchet_BC7_tile8x8_morton.dds` payload (4,194,304B).
+* Implementation `tools/rc_extract/deswizzle.py` (`detile`/`retile`, numpy). Hard lessons:
+  * direction is scatter — `out[perm] = data`, NOT `data[perm]` (a roundtrip test does NOT catch
+    the inversion; only the golden comparison does);
+  * detile ONE mip at a time (a `.built` pixel blob is a mip chain + padding, e.g. 1,680B trailing);
+  * `texture2ddecoder.decode_bc7` yields bytes in BGR order — swap R↔B for PNG/DDS viewing.
 
-## 6. Shaders: all GCN
+## 6. Shaders — ELF INVENTORY DONE, GRAPH CORPUS NEXT
 
 * Orbis shader magic: `OrbShdr` = `4f 72 62 53 68 64 72` (`gpu/shadps4/video_core/amdgpu/regs_shader.h:16-18`, search `SearchBinaryInfo:224-241`). No Insomniac customization.
-* Locations: material graphs (`materialgraph`, `material`) + models (`.built`) + `eboot.elf` (embedded). Take all `vertex/pixel/compute` stages.
-* Chain: `TOC/DAG` slice → `LZ4/zlib` → scan for `OrbShdr` → cut by `length:24` from `BinaryInfo:26` + `shader_hash:34` → feed shadPS4 recompiler (`sirit` → SPIR-V) offline → install-time cache.
-* First step is inventory: count `OrbShdr` occurrences in chunks and in `eboot.elf`, compare against the runtime PM4 shader count.
+* Blob layout (measured): `[BEEB03FF token][u32 N][fetch/header data][body … s_endpgm][pad][BinaryInfo]`.
+  `BinaryInfo` (28B) sits at `token+(N+1)*8` (branch target, AFTER the body); `length` covers
+  `[token, s_endpgm]`. All 604 `eboot.elf` hits resolve to tokens 1:1.
+* `eboot.elf` count: 604 blobs, 598 unique `shader_hash`; types `0:378 / 1:147 / 4:71` (+7 misc);
+  lengths 20B–16,040B, median ~280B. Type 4 behaves as pixel (sample: `image_gather4` + 2×
+  `image_store` + `s_endpgm`). Stage mapping of `.type` is unresolved (shadPS4 ignores it;
+  stage comes from pipeline state) — do not rely on it.
+* Reading microcode: `llvm-objdump` knows GCN but not `OrbShdr` — wrap the blob with
+  `tools/rc_extract/shader.py::wrap_elf` (minimal ELF64, `EM_AMDGPU`) and run
+  `llvm-objdump -d --triple=amdgcn --mcpu=gfx802 <blob>.elf` (skip the first 8B token+N;
+  header/fetch dwords decode as noise, the body is clean — 5,180B sample: 962 insns, zero `.long` islands).
+  Caveat: LLVM 22 ships NO disassembler for gfx70x (Liverpool/CIK class: 700/701/702/704 all fail,
+  `gfx800` is not even a name) — `gfx802`/`gfx810` decode identically here and are fine for reading;
+  `gfx900` renders `waitcnt`/atomics differently, avoid it.
+* This is only the elf-embedded subset. The main corpus lives in archive material graphs
+  (same `OrbShdr` scan after slice+LZ4) — that is the next step, not the runtime recompiler.
 
-## 7. To bring (placeholders)
+## 7. Open items (donors partly superseded)
 
-* `.../rift_toc_dag_dat1/` — Rift Apart project: `TOC/DAG/DAT1` parser, fields, list of fields that break under `LZ4`. Fill in the real path.
-* `.../swizzle/` — swizzle formula + 1 assembled texture example (`tiled` input + `linear` output + params). Fill in the real path.
-* After that, fill in: exact `TOC/DAG` offsets, `DAT1` header, `tileMode`, `LZ4` variant (block/frame).
+* Rift `TOC`/`DAG`/`DAT1` field layout: measured directly (§2) — donor parser no longer needed
+  (kept only as a second opinion on `dag` related-path links `0xBC91D1CC`/`0xF958372E`).
+* Swizzle golden (`ratchet_BC7_tile8x8_morton.dds`, user-provided, kept out of the repo):
+  chain proven byte-exact — closed.
+* Still missing: texture `FormatID`s beyond 13 (BC7) — normals/gloss/etc. unknown, do not bulk-extract;
+* Still missing: `p000035-048` index (0 rows in `layout.csv`; likely `TOC`/`DAG` deltas).
+* Host now has: `lz4` 4.4.5, `texture2ddecoder` 1.0.6 (BGR order!), `numpy`, `llvm-objdump` 22.1.8 + `llvm-mc`.
 
-## 8. Plan
+## 8. Plan (static first, runtime last)
 
-1. **Inventory (0.5–1 day):** `prepare.py` already ran; count `OrbShdr` in `eboot.elf` and 2–3 chunks; pick 2–3 `double` beacon textures via `layout.csv`; unpack `toc` (skip 8 bytes → `zlib`) and diff 20 rows against `layout.csv`.
-2. **TOC/DAG parser:** port the Rift parser, swap `GDeflate → LZ4`, fix broken fields, check the `type byte` + cross-check with `layout.csv` (100% `Archive File/Offset/Size` match on a 10k sample).
-3. **DAT1 slicer:** `single` and `span0+span1` assembly, hash validation, `.dat1.raw` output.
-4. **Deswizzle:** `swizzle.py` + donor golden test; verify on BC7 samples only
-  (`ratchet_body_c` chain already reproduces `Texture_Format.md` byte-exact:
-  built px 351,232, stream 5,242,880). No bulk runs — other formats are unknown.
-5. **Shaders:** `OrbShdr` extractor → batch into `sirit`/shadPS4 → SPIR-V cache; metric is 0 in-frame compilations on the test scene.
-6. **bbport-model integration:** textures as objects (`Texture::init*`), shaders ahead of time; measure drops on camera movement (before: `V#` misses / 100KB CE-ring overwrite, `ObtainBuffer ~0.57µs`).
-7. **Cleanup:** drop the `layout.csv` dependency from the prod pipeline, keep it for tests only.
+Done: 1 (inventory: `prepare.py`, 604 elf shaders, beacons, `toc` unpack + `layout.csv` diff),
+2 (measured `TOC`/`DAG` directly instead of porting), 3 (DAT1 slicer logic proven on samples),
+4 (deswizzle byte-exact on BC7). Remaining:
+
+5. **Graph shader corpus:** slice archive `materialgraph`/`material` `.built`s → LZ4 → `OrbShdr`
+   scan with `tools/rc_extract/shader.py` → counts/stats vs the elf subset. Still offline, still no runtime.
+6. **Launcher rebuild hook:** on-demand library (`Asset Path` → linear bytes + descriptor / SPIR-V)
+   consumed at rebuild time. Batch `sirit` SPIR-V conversion happens here, not in-game.
+7. **bbport-model integration (LAST):** textures as objects (`Texture::init*`), shaders ahead of time;
+   only then measure camera-movement drops (baseline: `V#` misses / 100KB CE-ring overwrite,
+   `ObtainBuffer ~0.57µs`). The live recompiler stays untouched until this step.
+8. **Cleanup:** drop the `layout.csv` dependency from the prod pipeline, keep it for tests only.
 
 ## 9. Acceptance criteria
 
 * The `TOC/DAG` parser covers the 247k `layout.csv` rows with no `File Size/Offset` mismatches (PlayGo duplicates count as normal).
-* `DAT1 single + double` assemble and deswizzle on BC7 samples; golden test is green.
+* `DAT1 single + double` assemble and deswizzle on BC7 samples; golden test is green
+  (`detile` byte-exact vs `ratchet_BC7_tile8x8_morton.dds`).
   Bulk extraction of all textures is explicitly out of scope (formats unknown, no photo album).
-* All `OrbShdr` blobs from chunks + elf convert to SPIR-V offline; the runtime compiles nothing in-frame.
+* All `OrbShdr` blobs from the elf inventory convert to readable GCN via the `wrap_elf` + `llvm-objdump`
+  path; archive graph corpus (§8.5) and offline SPIR-V batching (§8.6) still pending.
+  The runtime compiles nothing in-frame only after §8.7 — until then the live recompiler is untouched.
 * Net fluff (`Np*/Http/Ssl/...`) is stubbed or covered by FSELF sprx — separate track, not an asset blocker.
