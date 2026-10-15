@@ -12,6 +12,11 @@ Remove runtime guessing from the GPU translator (address+hash, `SRT walker`, `CE
 * step 4 "Textures as objects": the image is created at load time (`Gnm::Texture::init*`), not guessed by address; assets are linear ahead of time;
 * step 5 "Shaders ahead of time": all GCN → SPIR-V at install time, no in-game compilation.
 
+The consumer is the local launcher at rebuild time: bytes are twisted directly during
+`elf`/shader rebuild (game copies are expendable). No bulk dump of all ~42k textures —
+most formats are still unknown (only BC7/`_c` confirmed); the pipeline is an on-demand
+library (given `Asset Path` → linear bytes + descriptor), verified on samples.
+
 Verified: `external/bloodborne_pc/scripts/prepare.py` is generic.
 `BB_SKIP_GAME_CHECK=1 python3 scripts/prepare.py game/CUSA01073` →
 `Ratchet & Clank™ | entry=0x1f70fa0 | image=80,017,808 bytes | 574 imports / 572,932 relocs / 40 needed`,
@@ -97,7 +102,9 @@ Model from the Rift project, identical for RCPS4 (except BC block type numbering
 1. **Inventory (0.5–1 day):** `prepare.py` already ran; count `OrbShdr` in `eboot.elf` and 2–3 chunks; pick 2–3 `double` beacon textures via `layout.csv`; unpack `toc` (skip 8 bytes → `zlib`) and diff 20 rows against `layout.csv`.
 2. **TOC/DAG parser:** port the Rift parser, swap `GDeflate → LZ4`, fix broken fields, check the `type byte` + cross-check with `layout.csv` (100% `Archive File/Offset/Size` match on a 10k sample).
 3. **DAT1 slicer:** `single` and `span0+span1` assembly, hash validation, `.dat1.raw` output.
-4. **Deswizzle:** `swizzle.py` + donor golden test; run over 100 textures, eyes + hash.
+4. **Deswizzle:** `swizzle.py` + donor golden test; verify on BC7 samples only
+  (`ratchet_body_c` chain already reproduces `Texture_Format.md` byte-exact:
+  built px 351,232, stream 5,242,880). No bulk runs — other formats are unknown.
 5. **Shaders:** `OrbShdr` extractor → batch into `sirit`/shadPS4 → SPIR-V cache; metric is 0 in-frame compilations on the test scene.
 6. **bbport-model integration:** textures as objects (`Texture::init*`), shaders ahead of time; measure drops on camera movement (before: `V#` misses / 100KB CE-ring overwrite, `ObtainBuffer ~0.57µs`).
 7. **Cleanup:** drop the `layout.csv` dependency from the prod pipeline, keep it for tests only.
@@ -105,6 +112,7 @@ Model from the Rift project, identical for RCPS4 (except BC block type numbering
 ## 9. Acceptance criteria
 
 * The `TOC/DAG` parser covers the 247k `layout.csv` rows with no `File Size/Offset` mismatches (PlayGo duplicates count as normal).
-* `DAT1 single + double` assemble and deswizzle; golden test is green.
+* `DAT1 single + double` assemble and deswizzle on BC7 samples; golden test is green.
+  Bulk extraction of all textures is explicitly out of scope (formats unknown, no photo album).
 * All `OrbShdr` blobs from chunks + elf convert to SPIR-V offline; the runtime compiles nothing in-frame.
 * Net fluff (`Np*/Http/Ssl/...`) is stubbed or covered by FSELF sprx — separate track, not an asset blocker.
