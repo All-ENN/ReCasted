@@ -3,7 +3,9 @@
 > Status: core chain verified end-to-end on samples (slice → LZ4 → DAT1 → deswizzle byte-exact;
 > OrbShdr inventory + llvm read path working). Source of truth is `TOC/DAG`; `layout.csv` is cross-check only.
 > Sequencing: this static work feeds the END state (install-time cache for the launcher rebuild).
-> The live shader recompiler / game runtime is NOT touched until the integration step (§8.6).
+> The live shader recompiler / game runtime is NOT touched until the integration step (§8.7).
+> The recompiler itself needs NO validation (proven by a full playthrough on ShadPS4) —
+> the main track of this plan is the relinker + the runtime (§8.5–§8.7).
 
 ## 0. Goal
 
@@ -131,14 +133,19 @@ Done: 1 (inventory: `prepare.py`, 604 elf shaders, beacons, `toc` unpack + `layo
 2 (measured `TOC`/`DAG` directly instead of porting), 3 (DAT1 slicer logic proven on samples),
 4 (deswizzle byte-exact on BC7). Remaining:
 
-5. **Graph shader corpus:** slice archive `materialgraph`/`material` `.built`s → LZ4 → `OrbShdr`
-   scan with `tools/rc_extract/shader.py` → counts/stats vs the elf subset. Still offline, still no runtime.
-6. **Launcher rebuild hook:** on-demand library (`Asset Path` → linear bytes + descriptor / SPIR-V)
-   consumed at rebuild time. Batch `sirit` SPIR-V conversion happens here, not in-game.
-7. **bbport-model integration (LAST):** textures as objects (`Texture::init*`), shaders ahead of time;
-   only then measure camera-movement drops (baseline: `V#` misses / 100KB CE-ring overwrite,
-   `ObtainBuffer ~0.57µs`). The live recompiler stays untouched until this step.
-8. **Cleanup:** drop the `layout.csv` dependency from the prod pipeline, keep it for tests only.
+5. **Graph shader corpus:** DONE (one-shot: 7,506 blobs / 2,577 unique, no elf overlap).
+6. **Import-coverage gap (NEXT):** resolve Ratchet's 574 imports to names (ShadPS4 aerolib lists)
+   and diff against bbport `runtime_resolve` coverage → exact HLE delta
+   (expected: Fios2/PlayGo streaming, GnmDriver command stream, VideoOut/AudioOut, Np*/Http/Ssl stubs).
+7. **Relinker for Ratchet:** `prepare.py` already generic (80MB image OK); adapt `link_libc/link_modules`
+   (Ratchet `libc` verified `RET`-clean), Ratchet allow-list in `game_check`, Ratchet patch hooks
+   (`patches.py` addresses are Bloodborne-only — FPS/resolution need fresh research, no reuse).
+8. **Runtime delta:** implement the §8.6 gap (PlayGo chunk streaming first — the engine streams zones
+   from `g*` chunks, not from a monolith), stub the lobby/commerce/social fluff.
+9. **bbport-model integration (LAST):** textures as objects (`Texture::init*`), shaders ahead of time
+   (cache filled by the proven recompiler, no recompiler changes); only then measure
+   camera-movement drops (baseline: `V#` misses / 100KB CE-ring overwrite,
+   `ObtainBuffer ~0.57µs`). The live recompiler stays untouched throughout.
 
 ## 9. Acceptance criteria
 
