@@ -49,7 +49,7 @@ SOCKET_NAMES = {
 def covered_names():
     names = set()
     for line in BB_INC.read_text(errors="replace").splitlines():
-        m = re.findall(r'"([A-Za-z_][^"]*)"', line)
+        m = re.findall(r'"([^"]+)"', line)
         if len(m) >= 2:
             names.add(m[1])
     return names
@@ -67,7 +67,7 @@ def main():
         assert nid not in seen, f"duplicate NID {nid}"
         seen.add(nid)
         if func in covered:
-            verdict = "Copy"
+            verdict = "Forward"  # stock bbport runtime via forward.h, zero changes
         elif prx in STUB_PRX or func in SOCKET_NAMES:
             verdict = "Stub"
         elif prx in ADAPT_PRX:

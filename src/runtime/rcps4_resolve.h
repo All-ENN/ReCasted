@@ -13,6 +13,8 @@ enum class Verdict : unsigned char {
     Stub,    // offline-console stub: fail closed / auto-OK / never-complete
     Adapt,    // needs Ratchet-specific behavior (new code)
     Research, // needs real semantics before implementing (PlayGo streaming)
+    Forward, // implemented by stock bbport runtime: loader calls
+             // runtime_resolve(rcps4_forward_key(nid)) — see forward.h
 };
 
 struct ImportEntry {
