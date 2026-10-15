@@ -107,8 +107,13 @@ Model from the Rift project, identical for RCPS4 (except BC block type numbering
   Caveat: LLVM 22 ships NO disassembler for gfx70x (Liverpool/CIK class: 700/701/702/704 all fail,
   `gfx800` is not even a name) — `gfx802`/`gfx810` decode identically here and are fine for reading;
   `gfx900` renders `waitcnt`/atomics differently, avoid it.
-* This is only the elf-embedded subset. The main corpus lives in archive material graphs
-  (same `OrbShdr` scan after slice+LZ4) — that is the next step, not the runtime recompiler.
+* This is only the elf-embedded subset. The archive graph corpus (one-shot scan 2026-10-16):
+  739 unique `materialgraph` `.built`s (outer type `0x678EFA27`, same 36B+LZ4 framing),
+  7,506 `OrbShdr` blobs, **2,577 unique hashes, ZERO overlap with the elf's 598**
+  (combined universe: 3,175). Types `0:4358 / 1:2821 / 3,7,8:109 each` (the 109×3 looks like one
+  shared trio); lengths 28B–16,164B, median ~3KB (vs ~280B in elf).
+  Method note: raw `BEEB03FF` scan overcounts (11,287 hits, 3,772 point out-of-bounds —
+  the token dword occurs inside bodies); only `OrbShdr`-anchored parsing counts.
 
 ## 7. Open items (donors partly superseded)
 
