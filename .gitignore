@@ -2,3 +2,5 @@
 external/
 game/
 AGENTS.md
+__pycache__/
+*.pyc
