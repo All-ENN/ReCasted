@@ -163,6 +163,11 @@ place, none committed — external/ is gitignored by design):
    conclusive. HI verdict on the GRID never arrived (both HI runs died at
    the transition). Next: HI=1 WITHOUT transitioning (Veldin vista only)
    — stability + grid verdict in one run.
+   RESULT 2026-10-17: play28 (HI=1, same config) SURVIVED transitions —
+   roulette confirmed, HI exonerated (no SPIR-V/validation complaints in any
+   log). Grid verdict with HI still open (awaiting screenshot). Note: no disk
+   shader cache — every run recompiles all pipelines from scratch (cold
+   cache), which is also why run timing (and the roulette) varies.
    (no HI) will tell HI-caused vs pre-existing. Note: R&C transition crashes
    are common on shadPS4 0.12.0-era builds incl. Intel-specific flicker.
 
