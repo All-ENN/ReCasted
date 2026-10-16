@@ -144,12 +144,14 @@ modes (see below); valgrind/ASan are unusable here (both break the <1TiB low-mem
 6. **Import-coverage gap: MEASURED (2026-10-16).** All 574 eboot imports (+87 linked-PRX
    extras, 661 total) resolved to names (`src/runtime/nid_table.txt`, via ShadPS4 `aerolib.inl`
    + ELF dynamic tables; `#suffixes` are packed lib/module IDs, not names).
-   Final distribution (`gen_imports.py` + `import_table.inc`): **Forward 468** (394 stock
+   Final distribution (`gen_imports.py` + `import_table.inc`): **Forward 467** (394 stock
    bbport tables via Bloodborne spellings + bbgpu registry as-is — zero changes),
-   **Stub 119**, **Copy 63** (20 already native, 32 routed bodies, 4 stateful pending,
-   plus PRX-extra trivia, plus 3 thread-create wrappers: `scePthreadCreate`,
-   `pthread_create`, `pthread_create_name_np` — see frontier note below),
-   **Research 5** (PlayGo, done), **Pending 6** (deliberate traps).
+   **Stub 119**, **Copy 64** (20 already native, 32 routed bodies, 4 symbol-forwarded
+   (stock-by-NID: Ajm/AudioOut/SaveData — Bloodborne never imports them),
+   3 thread-create wrappers (`scePthreadCreate`, `pthread_create`,
+   `pthread_create_name_np` — TCB-attach race, see frontier), 1 release-mode
+   debug-raise nop, plus PRX-extra trivia), **Research 5** (PlayGo, done),
+   **Pending 6** (deliberate traps: Fios FH helpers, unwind/segment-info, gmtime_s).
    Layering rule (no rewrites): bbport `runtime_*.c` are compiled VERBATIM as the base layer;
    `rcps4_resolve` handles only the delta below and everything else falls through to
    bbport's `runtime_resolve` (same chaining pattern as `runtime.c` → … → `bbgpu_resolve`).
@@ -230,4 +232,4 @@ modes (see below); valgrind/ASan are unusable here (both break the <1TiB low-mem
   (2s timeout falls back to stock behavior — never a regression). Result: 6/6 SEGV unperturbed
   before → 3/3 past render-init after. Bloodborne never tripped because its engine never reads
   the handle synchronously. New frontier: the host-heap abort right after (sysmodule loads +
-  50MB map, pre-first-submit) — untouched by this fix, investigated next.
+  50MB map, pre-first-submit). Evening run (all fixed, all verified): stub_free→NOP (host free() on game pointers via NpToolkit `deallocate`), NpToolkit `Interface::init`→0 (was -1 → boot bailed to exit(0)), release-mode debug-raise nop (Sony libc abort path), AppContent profile (`tools/rc_prepare.py` now writes `content.bin`), 4 symbol-forwarded stock APIs (+4 NID rows in bbport's `import_names.inc`, then `runtime_symbol()` matches), GPU hook queue 64→4096 (bulk first-frame maps), RecordChunk 128K→1M (legit big draws), EXT dispatch refill+poller (`dispatch_refill.cpp`: boot init NULLs EXT slots on ANV). New frontier (2026-10-16 night): FIRST FRAME. Render Thread runs `ClearColorMapArea`/`ClearShadowMapArea` → helper `0x16ec800` faults writing clear values (`vmovss` at `0x16ec8c0`, rax=`0x1083d71590`); unperturbed runs die instead in host heap (`free(): invalid pointer` at Bink spawn, varies). Prime suspect: GPU-trapped page write declined by the trap handler (verify mapped/trapped/protected at the fault) or a stale pool pointer.

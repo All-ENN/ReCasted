@@ -55,8 +55,13 @@ int stub_minus_one() {
 }
 
 void stub_free(void* p) {
-    STUB_HIT();
-    free(p);
+    // rcps4: deliberately a no-op, NEVER host free(). Our paired allocate stub
+    // returns NULL (no host memory is ever handed out), while the game also
+    // passes pointers from ITS OWN heap here (NpToolkit lobby containers on the
+    // offline path). free()ing those with the host allocator corrupts the host
+    // heap (observed: "double free or corruption" abort from guest 0x1765d38
+    // via this stub). Worst case is a tiny game-heap leak of dead lobby state.
+    (void)p;
 }
 
 int32_t stub_offline_net() {

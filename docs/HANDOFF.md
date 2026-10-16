@@ -87,18 +87,23 @@ This file is the volatile part: where the live debugging stands.
    `0x179c5b0` via `0xe4a6c0`. Ordered single-CPU trace:
    `B → check1(idx=16384) → alloc1 → alloc2 → tail-OK → store-call` (good run,
    ends in heap abort) vs `check1 → … → TAIL-FAIL → fault` (bad run).
-   Flaky leaf = arena commit path through OUR `sceKernelAllocate/Map/ReleaseDirectMemory`
-   + `scePlayGoGetProgress` under concurrent init traffic.
    UPDATE: SUPERSEDED — the failing leaf was G5 (`0xe97380` thread-pool create),
    root-caused to the TCB-attach race and FIXED (create wrappers). The
-   direct-memory/commit path was exonerated along the way.
+   direct-memory/commit path was exonerated along the way. Stub inventory
+   (RC_TRACE_STUB=1, zero perturbation): exactly one stub fires pre-render —
+   `sceGameLiveStreamingInitialize`→0 from P1, benign.
 3. Heap abort (second mode) is uninvestigated; our interposer (`tools/hostdbg`)
    found nothing of ours — suspect bbport/SDL/VMA side or fallout of (1).
-   AUDIT 2026-10-16: HLE memory+sync exonerated (see SPEC frontier). B-flow reframed:
-   `0x16f9144` (check-#1 fail slot) calls A itself — SEGV is check-#1's direct effect.
-   UPDATE 2026-10-16 evening: SEGV FIXED and moved out of this item — the abort is
-   now THE frontier (every run reaches it past render-init). NEXT: libSegFault
-   backtrace at the abort (worked before) to name the aborting component, then
-   drill there. 6 consecutive good runs 2026-10-16 evening were gdb-perturbed
-   (breakpoints slow the main thread and let the writer win); unperturbed runs
-   were 6/6 SEGV until the create-wrapper fix.
+   UPDATE 2026-10-16 night: SEGV fixed; abort ROOT-CAUSED to our own
+   `stub_free` (host free() on game pointers via NpToolkit `deallocate` from
+   guest `0x1765d38`) → NOP'd. Then: toolkit `Interface::init` -1 → boot bailed
+   to exit(0) → now returns 0; release-mode debug-raise → nop (Sony libc abort
+   path); AppContent profile (`content.bin` via `tools/rc_prepare.py`);
+   4 symbol-forwarded APIs (+4 NID rows in bbport `import_names.inc`); GPU hook
+   queue 64→4096; RecordChunk 128K→1M; EXT dispatch refill+poller
+   (`dispatch_refill.cpp`). Frontier is now FIRST FRAME: Render Thread in
+   `ClearColorMapArea`/`ClearShadowMapArea` → `0x16ec800` faults (`vmovss` at
+   `0x16ec8c0`, rax=`0x1083d71590`); unperturbed runs die in host heap
+   (`free(): invalid pointer` at Bink spawn) instead. NEXT: establish whether
+   `0x1083d71590` is mapped/trapped/protected at the fault (GPU-trap decline
+   vs stale pool pointer).

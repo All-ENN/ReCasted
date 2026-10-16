@@ -41,10 +41,21 @@ RESEARCH_PRX = {"libScePlayGo.prx"}  # real chunk-streaming semantics first
 
 # Known but deliberately unimplemented: the loader trap names the caller.
 # Fios FH helpers need the opaque FH truth; unwind/segment-info are debug-only.
+# (sceAjmBatchJobRunSplitBufferRa, sceAudioOutOutputs, sceSaveDataInitialize3
+# and sceSaveDataMount2 used to be here; they are SYMBOL_FORWARD now.)
 PENDING_NAMES = {
     "sceFiosDeallocatePassthruFH", "sceFiosFHToFileno", "sceFiosFilenoToFH",
     "sceKernelGetModuleInfoForUnwind", "sceKernelInternalMemoryGetModuleSegmentInfo",
     "gmtime_s",
+}
+
+# Implemented by bbport under plain symbol names, but Bloodborne never imports
+# them, so no Bloodborne NID spelling exists to forward. Resolved by symbol
+# through the stock dispatcher (runtime_symbol() is spelling-agnostic); see
+# resolve_copy.cpp (symbol_forward). Verdict Copy, bodies are stock.
+SYMBOL_FORWARD = {
+    "sceAjmBatchJobRunSplitBufferRa", "sceAudioOutOutputs",
+    "sceSaveDataInitialize3", "sceSaveDataMount2",
 }
 
 # Covered by bbport but routed to OUR wrappers anyway: thread creation must not
@@ -54,6 +65,10 @@ PENDING_NAMES = {
 # resolve_copy.cpp (create_await_attach).
 COPY_OVERRIDE = {
     "scePthreadCreate", "pthread_create", "pthread_create_name_np",
+    # DebugRaiseExceptionOnReleaseMode is a no-op on retail PS4 (Sony libc's
+    # abort()/catchReturnFromMain path); bbport's shared raise_exception STOPS.
+    # The plain (non-release) variant keeps stopping: real asserts stay loud.
+    "sceKernelDebugRaiseExceptionOnReleaseMode",
 }
 
 
@@ -101,8 +116,8 @@ def main():
         seen.add(nid)
         if func in PENDING_NAMES:
             verdict = "Pending"
-        elif func in COPY_OVERRIDE:
-            verdict = "Copy"  # covered, but needs our wrapper (see above)
+        elif func in COPY_OVERRIDE or func in SYMBOL_FORWARD:
+            verdict = "Copy"  # our wrapper / stock-by-symbol (see above)
         elif func in covered or nid.split("#")[0] in registry:
             verdict = "Forward"  # stock bbport runtime / bbgpu, zero changes
         elif prx in STUB_PRX or func in SOCKET_NAMES:

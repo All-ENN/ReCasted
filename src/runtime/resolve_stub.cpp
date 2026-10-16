@@ -45,9 +45,11 @@ const Route kRoutes[] = {
     {"sceNpWebApiCreateHandle", (void*)&stub_signed_out},
     {"sceNpWebApiCreateServicePushEventFilter", (void*)&stub_signed_out},
     {"sceNpWebApiRegisterServicePushEventCallback", (void*)&stub_signed_out},
+    // NpToolkit lobby Interface::init: local setup succeeds offline (only the
+    // network Futures hang, by design). -1 makes boot bail to exit(0) instead.
+    {"_ZN3sce7Toolkit2NP9Interface4initERNS1_10ParametersEb", (void*)&stub_zero},
     // dialogs: auto-finish
-    {"sceErrorDialogClose", (void*)&stub_zero},
-    {"sceErrorDialogInitialize", (void*)&stub_zero},
+    {"sceErrorDialogClose", (void*)&stub_zero},    {"sceErrorDialogInitialize", (void*)&stub_zero},
     {"sceErrorDialogOpen", (void*)&stub_zero},
     {"sceErrorDialogTerminate", (void*)&stub_zero},
     {"sceErrorDialogUpdateStatus", (void*)&errdlg_update},

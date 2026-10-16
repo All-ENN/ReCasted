@@ -86,6 +86,14 @@ int32_t create_posix_name_wrap(void** out, void** attr, void* (*entry)(void*),
     return create_await_attach(f(out, attr, entry, arg, name), out);
 }
 
+// Retail PS4 ignores DebugRaiseExceptionOnReleaseMode (Sony libc's abort path);
+// bbport stops on both variants. Keep the plain one loud, nop only release-mode.
+int32_t debug_raise_nop(int code, uint64_t argument) {
+    (void)code;
+    (void)argument;
+    return 0;
+}
+
 // --- signature adapters (guest SysV == host SysV, only repacking) ---
 
 int sched_yield_guest() {
@@ -128,11 +136,11 @@ struct Route {
     void* func;
 };
 
-// Stateless COPY bodies. Four more COPY names need bbport's static state
-// (sceAjmBatchJobRunSplitBufferRa, sceAudioOutOutputs, sceSaveDataInitialize3,
-// sceSaveDataMount2) and stay unresolved here: loader stage either adds their
-// NID spellings to import_names.inc upstream (one line each, implementations
-// exist but are static-unreachable today) or they get local mirrors.
+// Stateless COPY bodies. Four more COPY names live in bbport but Bloodborne
+// never imports them (no Bloodborne NID spelling to forward): sceAjmBatchJob-
+// RunSplitBufferRa, sceAudioOutOutputs, sceSaveDataInitialize3,
+// sceSaveDataMount2. They resolve by plain symbol through the stock dispatcher
+// (symbol_forward below) — no vendored changes, no duplicated state.
 const Route kRoutes[] = {
     {"open", (void*)&file_open},    {"read", (void*)&file_read},
     {"write", (void*)&file_write},
@@ -146,6 +154,7 @@ const Route kRoutes[] = {
     {"pthread_create", (void*)&create_posix_wrap},
     {"pthread_create_name_np", (void*)&create_posix_name_wrap},
     {"scePthreadCreate", (void*)&create_sce_wrap},
+    {"sceKernelDebugRaiseExceptionOnReleaseMode", (void*)&debug_raise_nop},
     {"pthread_setprio", (void*)&thread_setprio},
     {"pthread_setschedparam", (void*)&setschedparam_adapter},
     {"pthread_yield", (void*)&sched_yield_guest},
@@ -189,6 +198,18 @@ void* resolve_copy(const char* nid) {
     const char* name = name_of(nid);
     if (!name) {
         return nullptr;
+    }
+    // Stock-by-symbol: implemented by bbport, no Bloodborne spelling exists.
+    // The Ratchet NID spellings live in bbport's import_names.inc (4 added
+    // rows), so the stock dispatcher matches them to the plain symbol.
+    static const char* kSymbolForward[] = {
+        "sceAjmBatchJobRunSplitBufferRa", "sceAudioOutOutputs",
+        "sceSaveDataInitialize3", "sceSaveDataMount2",
+    };
+    for (const char* s : kSymbolForward) {
+        if (!std::strcmp(s, name)) {
+            return (void*)runtime_resolve(nid, 0);
+        }
     }
     for (const auto& r : kRoutes) {
         if (std::strcmp(r.name, name) == 0) {

@@ -602,6 +602,10 @@ int main(int argc, char **argv) {
         BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
+        /* rcps4: re-fill Vulkan EXT dispatch (boot-time init stores NULLs on
+         * some drivers; the first recorded draw would crash, see SPEC). */
+        extern void rcps4_refill_dispatch();
+        rcps4_refill_dispatch();
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());
     }
     unsigned char *traps = allocate(round_page((import_count + 1) * 32));

@@ -659,4 +659,4 @@
 {"wLlFkwG9UcQ#libSceLibcInternal", "libc.prx", "time", Verdict::Forward},
 {"x1X76arYMxU#s#B", "libkernel.prx", "scePthreadAttrGet", Verdict::Forward},
 {"yS8U2TGCe1A#s#B", "libkernel.prx", "nanosleep", Verdict::Forward},
-{"zE-wXIZjLoM#s#B", "libkernel.prx", "sceKernelDebugRaiseExceptionOnReleaseMode", Verdict::Forward},
+{"zE-wXIZjLoM#s#B", "libkernel.prx", "sceKernelDebugRaiseExceptionOnReleaseMode", Verdict::Copy},

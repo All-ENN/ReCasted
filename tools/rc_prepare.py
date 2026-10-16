@@ -10,6 +10,7 @@ Usage: python3 tools/rc_prepare.py <game-dir> <out-dir>
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -78,6 +79,11 @@ def main():
             pass
         meta.append(entry)
     (out / "rcps4-link.json").write_text(json.dumps(meta, indent=2) + "\n")
+    # content.bin: offline AppContent profile (BBCONT01 + sku + sfo user params).
+    # Ratchet loads system module 0xb4 (AppContent) mid-boot; without the file
+    # the provider refuses and boot stops. SKU full=3, like bbport's default.
+    params = [info.get(f"USER_DEFINED_PARAM_{i}", 0) for i in range(1, 5)]
+    (out / "content.bin").write_bytes(struct.pack("<8s5I", b"BBCONT01", 3, *params))
     print(f"OK: {title} image {image_hash[:12]}... -> {out}/boot-linked.bin")
 
 

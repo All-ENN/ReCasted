@@ -49,6 +49,13 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/stub_extra.cpp "$ROOT"/src/runtime/playgo.cpp \
          "$ROOT"/src/runtime/resolve_chain.cpp "$ROOT"/src/runtime/posix_file.cpp \
          "$ROOT"/src/runtime/sync_extra.cpp "$ROOT"/src/runtime/trace_gpu.cpp; do cxxob "$s"; done
+# rcps4: dispatch refill MUST use /usr/include (v341), the same headers
+# libbbgpu was built with (its CMake found system FindVulkan despite
+# CMAKE_PREFIX_PATH; /usr/local v365 would mismatch DispatchLoaderDynamic's
+# layout and fill the wrong slots).
+ro="$OUT/objs/dispatch_refill.o"; rs="$ROOT/src/runtime/dispatch_refill.cpp"
+[[ "$ro" -nt "$rs" ]] || "$CXX" -std=c++20 -O2 -g -Wall -pthread -no-pie \
+    -DVK_NO_PROTOTYPES -I/usr/include -I"$ROOT/src/runtime" -c "$rs" -o "$ro"
 
 if [[ $MODE == cpu || $MODE == all ]]; then
     # shellcheck disable=SC2086
