@@ -134,6 +134,15 @@ place, none committed — external/ is gitignored by design):
    diagnosis, then REMOVED (per-draw spam); the leftover execinfo/unistd
    includes are harmless. Cond-call logging in `src/runtime_mutex.c` added
    for the hang hunt, then REVERTED once the hang was understood.
+4. `gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_warp.cpp` +
+   `emit_spirv_instructions.h`: real GCN v_writelane lowering (was: literal
+   zero — black dashed grid in Ratchet's fullscreen resolve, the only
+   fragment shader using lane ops). Uniform straight-line scan over
+   [0, subgroup_size): ballot writers per target, matching lane shuffles in,
+   rest keep old. Exact within a subgroup; needs GroupNonUniformShuffle cap
+   (added at emission). Signature `u32 lane` → `Id lane` (dynamic lanes!).
+   UPSTREAM-WORTHY (all backends, was silently wrong everywhere). No disk
+   shader cache exists — fresh compile picks it up next run.
 
 ## Patch-hack status (flip7.bin, /tmp only — BISECTED 2026-10-17)
 
