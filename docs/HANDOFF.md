@@ -107,3 +107,20 @@ This file is the volatile part: where the live debugging stands.
    (`free(): invalid pointer` at Bink spawn) instead. NEXT: establish whether
    `0x1083d71590` is mapped/trapped/protected at the fault (GPU-trap decline
    vs stale pool pointer).
+
+## Local bbport deltas (external/, gitignored — re-apply after fresh checkouts)
+
+Three minimal local-only changes in `external/bloodborne_pc` (all marked in
+place, none committed — external/ is gitignored by design):
+
+1. `src/import_names.inc` (+4 rows at end): Ratchet NID spellings for stock APIs
+   Bloodborne never imports — `w3PdaSTSwGE#p#k`/sceAudioOutOutputs,
+   `7jdAXK+2fMo#r#m`/sceAjmBatchJobRunSplitBufferRa,
+   `TywrFKCoLGY#K#L`/sceSaveDataInitialize3,
+   `0z45PIH+SNI#K#L`/sceSaveDataMount2. Lets `runtime_symbol()` match so our
+   symbol-forward in `resolve_copy.cpp` reaches the stock bodies.
+2. `src/runtime_memory.c`: `pending[64]` → `pending[4096]` (GPU hook queue;
+   Ratchet's bulk first-frame maps overflow 64).
+3. `gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h`:
+   `RecordChunk::Capacity` 128K → 1M (Ratchet's first draws legitimately need
+   more than 128K of RecordData; Bloodborne never exceeds it).
