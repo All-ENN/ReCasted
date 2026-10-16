@@ -155,7 +155,14 @@ place, none committed — external/ is gitignored by design):
    transitions; Xcedf Tessellation workaround; fixed upstream by PR #3926).
    VERIFIED our tree already contains #3926 (walker + attribute.cpp naming),
    so this is a different tess/driver failure (ours: driver rejects pipeline,
-   theirs: hull_shader assert). HI-bisect: play25/26 (HI=1) crashed; play27
+   theirs: hull_shader assert). HI-   bisect: play25/26 (HI=1) crashed; play27
+   (no HI) will tell HI-caused vs pre-existing. Note: R&C transition crashes
+   are common on shadPS4 0.12.0-era builds incl. Intel-specific flicker.
+   RESULT 2026-10-17: play27 clean on the same transition — but transitions
+   are roulette (user note), so 2 HI crashes vs 0 non-HI is suggestive, not
+   conclusive. HI verdict on the GRID never arrived (both HI runs died at
+   the transition). Next: HI=1 WITHOUT transitioning (Veldin vista only)
+   — stability + grid verdict in one run.
    (no HI) will tell HI-caused vs pre-existing. Note: R&C transition crashes
    are common on shadPS4 0.12.0-era builds incl. Intel-specific flicker.
 
