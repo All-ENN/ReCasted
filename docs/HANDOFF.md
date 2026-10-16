@@ -226,6 +226,19 @@ is fixed, then drop them).
   textures (menu/logo textures were correct), (3) missing mips (shimmer),
   (4) TAA jitter without history, (5) INSERTQ edge semantics for non-L64/I48
   sites corrupting vertex colors.
+  SPECKLE SOLVED 2026-10-17 (static): pre-UI, fullscreen, shimmering, black
+  dashes in ~8px grid = the fullscreen resolve pixel shader (1 of 71 type-4
+  blobs, the ONLY one with wave64 lane ops: 36x v_mbcnt_lo + v_writelane +
+  image_load/store + s_memrealtime). Root: recompiler EmitWriteLane returns
+  literal ZERO (emit_spirv_warp.cpp:41-43) on ALL backends; shuffled neighbor
+  data reads as 0 in a wave64-tile pattern. No other game tickled it, so it
+  stayed a stub. LowerWave64BallotPass skips fragment (compute-only), ANV
+  sub32 vs GCN wave64 widens the damage. Eliminated along the way: FSR,
+  output dither (none), MSAA counts (negotiated), denorm/NaN caps (ANV
+  preserves), TAA-history (grid never converges when still). Real gap also
+  found (separate todo): alphaToCoverageEnable never set. Next: confirm menu
+  is clean (effect-specific?), then implement subgroup Ballot+Broadcast
+  WriteLane lowering (within-subgroup-correct, strictly better than zero).
 
 Three minimal local-only changes in `external/bloodborne_pc` (all marked in
 place, none committed — external/ is gitignored by design):
