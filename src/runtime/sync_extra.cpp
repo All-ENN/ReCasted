@@ -3,15 +3,22 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE // pthread_getattr_np
 #endif
+#include <errno.h>
 #include <new>
 #include <pthread.h>
 #include <semaphore.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <vector>
 #include <x86intrin.h>
+
+extern "C" {
+int32_t* runtime_errno();
+int32_t runtime_guest_errno(int host_errno);
+}
 
 namespace rcps4::runtime {
 
@@ -104,7 +111,10 @@ int32_t wait_locked(Flag* f, uint64_t bits, uint32_t mode, uint64_t* result,
             if (*link) {
                 *link = w.next;
             }
-            return 62; // ETIMEDOUT, same FreeBSD/Linux
+            // rcps4: FreeBSD ETIMEDOUT is 60 (not Linux 110/62); the game
+            // reads it back via __error() after timeouts, so set it too.
+            *runtime_errno() = runtime_guest_errno(ETIMEDOUT);
+            return runtime_guest_errno(ETIMEDOUT);
         }
     }
     // unlink self
@@ -185,43 +195,79 @@ int32_t evf_poll(void* h, uint64_t bits, uint32_t mode, uint64_t* result) {
     return r;
 }
 
-// --- heap-boxed semaphores / condattrs ---
+// --- process semaphore facility (side table, Sony-magic-compatible) ---
+//
+// The game passes semaphores two ways: slots (&obj, to init/destroy) and
+// handles (loaded obj contents, to wait/post). Sony objects carry magic
+// 0x231d at +0x10 (checked by game wrappers: wait-fn 0x1fa65e0, post-fn
+// 0x1fa66d0) plus an atomic counter at +0x14 (0x1fab950 xadd); Sony-native
+// inits bypass us, so FOREIGN handles are the common case (Bink!). Rules:
+//   - never interpret game memory as a host sem_t (it isn't one: treating it
+//     as such wedges waiters forever — the new-game black-screen hang);
+//   - never free game memory (teardown must not abort: "free(): invalid
+//     pointer" from guest 0x1fa65c0);
+//   - real state (count/cond) lives here, keyed by handle. OUR handles are
+//     32-byte mimic blocks (zeroed + magic at +0x10) so game-side checks pass.
+//     FOREIGN handles get lazy state (count 0): exactly the observed Bink
+//     shape (wait first, posts later).
+//   - state is never freed (destroy marks dead + wakes; the leak is teardown-
+//     trivial, use-after-free is not).
+struct SemState {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    unsigned count = 0;
+    bool dead = false;
+};
 
-// Ownership set: only semaphores created by sem_create below may be freed.
-// The game also destroys FOREIGN objects here (Sony libc's native sem_init
-// results, static initializers): free()ing those aborts the host heap
-// ("free(): invalid pointer" from guest 0x1fa65c0 at Bink spawn). Foreign
-// destroys are ignored (teardown paths must not abort); consistent users see
-// no behavior change.
 namespace {
-pthread_mutex_t g_sem_own_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<sem_t*> g_sem_own;
-bool sem_own(sem_t* s) {
-    pthread_mutex_lock(&g_sem_own_lock);
-    bool found = false;
-    for (auto o : g_sem_own) {
-        if (o == s) {
-            found = true;
-            break;
+// RC_TRACE_STUB=1: sem-op log with handles + guest return addresses (Bink
+// stall diagnosis: who creates/waits/posts which semaphore). Capped.
+int sem_trace_on() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("RC_TRACE_STUB");
+        v = (e && e[0] == '1') ? 1 : 0;
+    }
+    return v;
+}
+#define SEM_LOG(fmt, ...)                                                      \
+    do {                                                                       \
+        if (sem_trace_on()) {                                                  \
+            static unsigned n = 0;                                             \
+            if (n++ < 500) {                                                   \
+                fprintf(stderr, "RC sem " fmt " from guest %p\n",              \
+                        __VA_ARGS__, __builtin_return_address(0));             \
+            }                                                                  \
+        }                                                                      \
+    } while (0)
+pthread_mutex_t g_sem_map_lock = PTHREAD_MUTEX_INITIALIZER;
+// (handle, state) pairs; linear scan is fine (a handful of live semaphores).
+std::vector<std::pair<void*, SemState*>> g_sem_map;
+// Game-side magic for semaphore objects (checked at handle+0x10).
+constexpr uint32_t kSemMagic = 0x231d;
+constexpr size_t kMimicSize = 32;
+constexpr size_t kMagicOff = 0x10;
+
+SemState* sem_lookup_locked(void* handle) {
+    for (auto& e : g_sem_map) {
+        if (e.first == handle) {
+            return e.second;
         }
     }
-    pthread_mutex_unlock(&g_sem_own_lock);
-    return found;
+    return nullptr;
 }
-void sem_own_add(sem_t* s) {
-    pthread_mutex_lock(&g_sem_own_lock);
-    g_sem_own.push_back(s);
-    pthread_mutex_unlock(&g_sem_own_lock);
-}
-void sem_own_del(sem_t* s) {
-    pthread_mutex_lock(&g_sem_own_lock);
-    for (auto it = g_sem_own.begin(); it != g_sem_own.end(); ++it) {
-        if (*it == s) {
-            g_sem_own.erase(it);
-            break;
+
+// Find state for handle, lazily creating (count 0). Map lock held on entry
+// and exit; returned state is alive (never freed, only marked dead).
+SemState* sem_state_locked(void* handle) {
+    SemState* st = sem_lookup_locked(handle);
+    if (!st) {
+        st = new (std::nothrow) SemState();
+        if (st) {
+            g_sem_map.emplace_back(handle, st);
         }
     }
-    pthread_mutex_unlock(&g_sem_own_lock);
+    return st;
 }
 } // namespace
 
@@ -230,16 +276,37 @@ int sem_create(void** slot, int shared, unsigned value) {
     if (!slot) {
         return 22;
     }
-    sem_t* s = static_cast<sem_t*>(malloc(sizeof(sem_t)));
-    if (!s) {
+    unsigned char* mimic =
+        static_cast<unsigned char*>(calloc(1, kMimicSize));
+    SemState* st = new (std::nothrow) SemState();
+    if (!mimic || !st) {
+        free(mimic);
+        delete st;
         return 12;
     }
-    if (sem_init(s, 0, value) != 0) {
-        free(s);
-        return 12;
+    st->count = value;
+    memcpy(mimic + kMagicOff, &kSemMagic, sizeof(kSemMagic));
+    pthread_mutex_lock(&g_sem_map_lock);
+    if (*slot) {
+        // Re-init over anything (ours or foreign): retire the old mapping.
+        if (SemState* old = sem_lookup_locked(*slot)) {
+            pthread_mutex_lock(&old->lock);
+            old->dead = true;
+            pthread_cond_broadcast(&old->cond);
+            pthread_mutex_unlock(&old->lock);
+            for (auto it = g_sem_map.begin(); it != g_sem_map.end(); ++it) {
+                if (it->first == *slot) {
+                    g_sem_map.erase(it);
+                    break;
+                }
+            }
+        }
     }
-    sem_own_add(s);
-    *slot = s;
+    g_sem_map.emplace_back(mimic, st);
+    *slot = mimic;
+    pthread_mutex_unlock(&g_sem_map_lock);
+    SEM_LOG("create slot=%p handle=%p value=%u", (void*)slot, (void*)mimic,
+            value);
     return 0;
 }
 
@@ -247,42 +314,108 @@ int sem_destroy(void** slot) {
     if (!slot || !*slot) {
         return 22;
     }
-    sem_t* s = static_cast<sem_t*>(*slot);
-    if (!sem_own(s)) {
-        return 0; // foreign (Sony-native/static) object: must not free
+    SEM_LOG("destroy handle=%p", *slot);
+    pthread_mutex_lock(&g_sem_map_lock);
+    for (auto it = g_sem_map.begin(); it != g_sem_map.end(); ++it) {
+        if (it->first == *slot) {
+            pthread_mutex_lock(&it->second->lock);
+            it->second->dead = true;
+            pthread_cond_broadcast(&it->second->cond);
+            pthread_mutex_unlock(&it->second->lock);
+            g_sem_map.erase(it);
+            break;
+        }
     }
-    sem_own_del(s);
-    sem_destroy(s);
-    free(s);
+    // Never free *slot: foreign (Sony-native/static) objects must survive,
+    // and our mimic blocks are teardown-trivial. Just clear the slot.
     *slot = nullptr;
+    pthread_mutex_unlock(&g_sem_map_lock);
     return 0;
 }
 
 int sem_wait_slot(void* slot) {
     if (!slot) {
+        *runtime_errno() = 22;
         return 22;
     }
-    while (sem_wait(static_cast<sem_t*>(slot)) != 0) {
+    SEM_LOG("wait handle=%p", slot);
+    pthread_mutex_lock(&g_sem_map_lock);
+    SemState* st = sem_state_locked(slot);
+    if (!st) {
+        pthread_mutex_unlock(&g_sem_map_lock);
+        return 12;
     }
-    return 0;
+    pthread_mutex_lock(&st->lock);
+    pthread_mutex_unlock(&g_sem_map_lock);
+    while (!st->dead && st->count == 0) {
+        pthread_cond_wait(&st->cond, &st->lock);
+    }
+    int r = 0;
+    if (st->dead) {
+        r = 22;
+        *runtime_errno() = 22;
+    } else {
+        --st->count;
+    }
+    pthread_mutex_unlock(&st->lock);
+    return r;
 }
 
 int sem_timedwait_slot(void* slot, const struct timespec* abs_timeout) {
     if (!slot || !abs_timeout) {
+        *runtime_errno() = 22;
         return 22;
     }
     // FreeBSD and Linux timespecs are layout-identical here: pass through.
-    if (sem_timedwait(static_cast<sem_t*>(slot), abs_timeout) != 0) {
-        return 62; // ETIMEDOUT
+    pthread_mutex_lock(&g_sem_map_lock);
+    SemState* st = sem_state_locked(slot);
+    if (!st) {
+        pthread_mutex_unlock(&g_sem_map_lock);
+        return 12;
     }
-    return 0;
+    pthread_mutex_lock(&st->lock);
+    pthread_mutex_unlock(&g_sem_map_lock);
+    int r = 0;
+    while (!st->dead && st->count == 0) {
+        if (pthread_cond_timedwait(&st->cond, &st->lock, abs_timeout) != 0) {
+            // rcps4: FreeBSD ETIMEDOUT is 60; the game reads it back via
+            // __error() after timeouts (stale values hit ud2 traps), so the
+            // value must be both returned and stored.
+            r = runtime_guest_errno(ETIMEDOUT);
+            *runtime_errno() = r;
+            break;
+        }
+    }
+    if (!r) {
+        if (st->dead) {
+            r = 22;
+            *runtime_errno() = 22;
+        } else {
+            --st->count;
+        }
+    }
+    pthread_mutex_unlock(&st->lock);
+    return r;
 }
 
 int sem_post_slot(void* slot) {
     if (!slot) {
         return 22;
     }
-    sem_post(static_cast<sem_t*>(slot));
+    SEM_LOG("post handle=%p", slot);
+    pthread_mutex_lock(&g_sem_map_lock);
+    SemState* st = sem_state_locked(slot);
+    if (!st) {
+        pthread_mutex_unlock(&g_sem_map_lock);
+        return 12;
+    }
+    pthread_mutex_lock(&st->lock);
+    pthread_mutex_unlock(&g_sem_map_lock);
+    if (!st->dead) {
+        ++st->count;
+        pthread_cond_signal(&st->cond);
+    }
+    pthread_mutex_unlock(&st->lock);
     return 0;
 }
 

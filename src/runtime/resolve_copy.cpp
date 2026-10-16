@@ -1,6 +1,8 @@
 #include "resolve_copy.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sched.h>
 #include <time.h>
@@ -50,6 +52,20 @@ int32_t create_await_attach(int32_t r, void** out) {
 using SceCreateFn = int32_t(void**, void**, void* (*)(void*), void*, const char*);
 using PosixCreateFn = int32_t(void**, void**, void* (*)(void*), void*);
 
+static void log_spawn(const char* name, void* (*entry)(void*), void* arg) {
+    // Temporary hang diagnosis (Bink IO vanishes): which guest function each
+    // thread starts at. Env-gated via RC_TRACE_STUB (same gate as stub logs).
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("RC_TRACE_STUB");
+        on = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (on && entry) {
+        fprintf(stderr, "RC thread '%s' entry=%p arg=%p\n", name ? name : "(posix)",
+                (void*)entry, arg);
+    }
+}
+
 int32_t create_sce_wrap(void** out, void** attr, void* (*entry)(void*),
                         void* arg, const char* name) {
     static SceCreateFn* f = nullptr;
@@ -59,6 +75,7 @@ int32_t create_sce_wrap(void** out, void** attr, void* (*entry)(void*),
     if (!f) {
         return (int32_t)0x80020016; // INVALID (unreachable: stock implements it)
     }
+    log_spawn(name, entry, arg);
     return create_await_attach(f(out, attr, entry, arg, name), out);
 }
 
@@ -71,6 +88,7 @@ int32_t create_posix_wrap(void** out, void** attr, void* (*entry)(void*),
     if (!f) {
         return 22;
     }
+    log_spawn(NULL, entry, arg);
     return create_await_attach(f(out, attr, entry, arg), out);
 }
 

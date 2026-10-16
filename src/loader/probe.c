@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
 #include <inttypes.h>
 #include <cpuid.h>
 #include "runtime.h"
@@ -208,8 +209,7 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     _exit(20); /* no destructors: GPU, audio and guest threads are still running */
 }
 #ifndef _WIN32
-/* enter_on_stack(entry, arg0, arg1, stack_top): call entry(arg0,arg1) on a new stack. */
-void enter_on_stack(void *entry, void *arg0, void *arg1, void *top);
+/* enter_on_stack(entry, arg0, arg1, stack_top): call entry(arg0,arg1) on a new stack. */void enter_on_stack(void *entry, void *arg0, void *arg1, void *top);
 __asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
         " push %rbp\n mov %rsp,%rbp\n and $-16,%rcx\n mov %rcx,%rsp\n"
         " mov %rdi,%rax\n mov %rsi,%rdi\n mov %rdx,%rsi\n call *%rax\n"
@@ -217,7 +217,109 @@ __asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
 #endif
 static ABI void guest_exit(void) { puts("Runtime: process finalizer callback reached"); }
 #ifndef _WIN32
+/* rcps4: AMD SSE4a (EXTRQ/INSERTQ) emulation for non-AMD hosts. The PS4's
+ * Jaguar has SSE4a; Intel does not, so the first use dies with SIGILL (the
+ * CPU check above does not gate it: everything else on the list is present).
+ * Both are bit-field moves implementable in a few integer ops. Returns 1 when
+ * emulated (RIP advanced past the instruction), 0 otherwise. Recursion-safe:
+ * a nested fault while reading a mem64 source bails out instead of looping. */
+static int in_sse4a_emu;
+static unsigned long long sse4a_count;
+static int emulate_sse4a(ucontext_t *uc, uintptr_t rip) {
+    if (rip - (uintptr_t)image >= 0x10000000 || in_sse4a_emu) return 0;
+    const unsigned char *p = (const unsigned char *)rip;
+    int rex = 0;
+    if (*p >= 0x40 && *p <= 0x4f) rex = *p++;
+    int is_insert;
+    if (p[0] == 0xF2) is_insert = 1;
+    else if (p[0] == 0x66) is_insert = 0;
+    else return 0;
+    if (p[1] != 0x0F || p[2] != 0x78) return 0;
+    unsigned modrm = p[3];
+    int mod = modrm >> 6, reg = ((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0), rm = modrm & 7;
+    p += 4;
+    uint64_t src;
+    if (mod == 3) {
+        int sreg = rm | ((rex & 1) ? 8 : 0);
+        if (!uc->uc_mcontext.fpregs) return 0;
+        memcpy(&src, uc->uc_mcontext.fpregs->_xmm[sreg].element, 8);
+    } else {
+        /* mem64 source: [base + index*scale + disp]. Register file once. */
+        uint64_t regs[16];
+        regs[0] = uc->uc_mcontext.gregs[REG_RAX]; regs[1] = uc->uc_mcontext.gregs[REG_RCX];
+        regs[2] = uc->uc_mcontext.gregs[REG_RDX]; regs[3] = uc->uc_mcontext.gregs[REG_RBX];
+        regs[4] = uc->uc_mcontext.gregs[REG_RSP]; regs[5] = uc->uc_mcontext.gregs[REG_RBP];
+        regs[6] = uc->uc_mcontext.gregs[REG_RSI]; regs[7] = uc->uc_mcontext.gregs[REG_RDI];
+        regs[8] = uc->uc_mcontext.gregs[REG_R8]; regs[9] = uc->uc_mcontext.gregs[REG_R9];
+        regs[10] = uc->uc_mcontext.gregs[REG_R10]; regs[11] = uc->uc_mcontext.gregs[REG_R11];
+        regs[12] = uc->uc_mcontext.gregs[REG_R12]; regs[13] = uc->uc_mcontext.gregs[REG_R13];
+        regs[14] = uc->uc_mcontext.gregs[REG_R14]; regs[15] = uc->uc_mcontext.gregs[REG_R15];
+        uint64_t addr = 0;
+        if (rm == 4) {
+            unsigned sib = *p++;
+            int scale = sib >> 6, index = ((sib >> 3) & 7) | ((rex & 2) ? 8 : 0);
+            addr = regs[index] << scale;
+            if ((sib & 7) == 5 && mod == 0) {
+                int32_t d;
+                memcpy(&d, p, 4); p += 4;
+                /* RIP-relative: relative to the end of the full instruction
+                 * (2 immediate bytes follow the displacement). */
+                addr += (uint64_t)((int64_t)rip + (p - (const unsigned char *)rip) + 2 + d);
+            } else {
+                addr += regs[(sib & 7) | ((rex & 1) ? 8 : 0)];
+                if (mod == 1) addr += (int64_t)(int8_t)*p++;
+                else if (mod == 2) { int32_t d; memcpy(&d, p, 4); p += 4; addr += d; }
+            }
+        } else if (rm == 5 && mod == 0) {
+            int32_t d;
+            memcpy(&d, p, 4); p += 4;
+            addr = (uint64_t)((int64_t)rip + (p - (const unsigned char *)rip) + 2 + d);
+        } else {
+            addr = regs[rm | ((rex & 1) ? 8 : 0)];
+            if (mod == 1) addr += (int64_t)(int8_t)*p++;
+            else if (mod == 2) { int32_t d; memcpy(&d, p, 4); p += 4; addr += d; }
+        }
+        in_sse4a_emu = 1;
+        memcpy(&src, (const void *)addr, 8);
+        in_sse4a_emu = 0;
+    }
+    unsigned len = (unsigned)(p - (const unsigned char *)rip) + 2;
+    unsigned l = p[0] & 63, idx = p[1] & 63;
+    if (!l) l = 64;
+    if (!uc->uc_mcontext.fpregs) return 0;
+    unsigned char dst[16];
+    memcpy(dst, uc->uc_mcontext.fpregs->_xmm[reg].element, 16);
+    if (is_insert) {
+        __uint128_t d, m;
+        memcpy(&d, dst, 16);
+        m = l == 64 ? ~(__uint128_t)0 : (((__uint128_t)1 << l) - 1);
+        d = (d & ~(m << idx)) | (((__uint128_t)(src & (uint64_t)m)) << idx);
+        memcpy(dst, &d, 16);
+    } else {
+        uint64_t m = l == 64 ? ~0ULL : ((l == 64 ? ~0ULL : ((1ULL << l) - 1ULL)));
+        uint64_t lo = (src >> idx) & m;
+        memset(dst, 0, 16);
+        memcpy(dst, &lo, 8);
+    }
+    memcpy(uc->uc_mcontext.fpregs->_xmm[reg].element, dst, 16);
+    uc->uc_mcontext.gregs[REG_RIP] = (long long)(rip + len);
+    if (++sse4a_count == 1 || sse4a_count % 10000000 == 0) {
+        char msg[128];
+        int n = snprintf(msg, sizeof(msg),
+                         "RC SSE4a emulator: %s #%llu at guest offset 0x%lx\n",
+                         is_insert ? "insertq" : "extrq", sse4a_count,
+                         (unsigned long)(rip - (uintptr_t)image));
+        { ssize_t written_ = write(2, msg, (size_t)n); (void)written_; }
+    }
+    return 1;
+}
 static void fault(int sig, siginfo_t *info, void *context) {
+    /* rcps4: AMD SSE4a faults resume here (probe.c emulation above). */
+    if (sig == SIGILL) {
+        ucontext_t *euc = context;
+        if (emulate_sse4a(euc, (uintptr_t)euc->uc_mcontext.gregs[REG_RIP])) return;
+    }
+    /* GPU page tracking (write-protected guest pages) is resolved first. */
     /* GPU page tracking (write-protected guest pages) is resolved first. */
     if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) return;
     /* A speculative guest memory read (runtime_memory.c) failed: resume its recovery point. */
@@ -674,6 +776,21 @@ int main(int argc, char **argv) {
         }
     }
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
+    /* rcps4: the boot thread (game main) is a spin-waiter in several init
+     * protocols (TCB, queue kicks, phase counter): it checks before producers
+     * run, sees "empty", and stalls forever. The PS4 priority scheduler always
+     * lets producers win; Linux CFS does not. Demote main to SCHED_IDLE
+     * (unprivileged, needs no sudo): producers at normal priority always run
+     * first, and main still runs whenever nobody else is runnable. Placed
+     * after all loader/HLE init so setup runs at full speed. */
+    {
+        struct sched_param idle_param;
+        memset(&idle_param, 0, sizeof(idle_param));
+        if (sched_setscheduler(0, SCHED_IDLE, &idle_param) != 0)
+            perror("rcps4: SCHED_IDLE for main thread");
+        else
+            printf("rcps4: main thread at SCHED_IDLE (producers first)\n");
+    }
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
 #ifdef _WIN32
