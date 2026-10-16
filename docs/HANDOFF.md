@@ -173,6 +173,10 @@ is fixed, then drop them).
   in buffer_cache (env-gated bind logging + one loading run); then exclude job
   memory from tracking or fix the aliasing. Meanwhile waiter_only.bin (1 byte)
   is the standard patch — vault NOPs dropped.
+  CONFIRMED LIVE 2026-10-17: the exact hung play19 process (no patches) was
+  unblocked by writing 0x75 over 0x175d994 via gdb (je→jne in place) — it went
+  on to loading + ingame rendering (insertq hot loop) with sound. The waiter
+  flip is sufficient AND necessary, applied even post-hoc.
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
 
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
