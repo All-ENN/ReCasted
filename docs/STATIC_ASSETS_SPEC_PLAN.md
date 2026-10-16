@@ -141,10 +141,13 @@ Gnm/VideoOut calls (`MapComputeQueue=1`, `VideoOutOpen=1`, `RegisterBuffers=0`, 
 modes (see below); valgrind/ASan are unusable here (both break the <1TiB low-memory layout). Remaining:
 
 5. **Graph shader corpus:** DONE (one-shot: 7,506 blobs / 2,577 unique, no elf overlap).
-6. **Import-coverage gap: MEASURED (2026-10-16).** All 574 imports resolved to names
-   (`/tmp/opencode/ratchet_imports.txt`, via ShadPS4 `aerolib.inl` + ELF dynamic tables;
-   `#suffixes` are packed lib/module IDs, not names). bbport covers 274 by symbol name
-   (`runtime_symbol()` is spelling-agnostic); **300 missing**, grouped with verdicts.
+6. **Import-coverage gap: MEASURED (2026-10-16).** All 574 eboot imports (+87 linked-PRX
+   extras, 661 total) resolved to names (`src/runtime/nid_table.txt`, via ShadPS4 `aerolib.inl`
+   + ELF dynamic tables; `#suffixes` are packed lib/module IDs, not names).
+   Final distribution (`gen_imports.py` + `import_table.inc`): **Forward 471** (394 stock
+   bbport tables via Bloodborne spellings + bbgpu registry as-is — zero changes),
+   **Stub 119**, **Copy 60** (20 already native, 32 routed bodies, 4 stateful pending,
+   plus PRX-extra trivia), **Research 5** (PlayGo, done), **Pending 6** (deliberate traps).
    Layering rule (no rewrites): bbport `runtime_*.c` are compiled VERBATIM as the base layer;
    `rcps4_resolve` handles only the delta below and everything else falls through to
    bbport's `runtime_resolve` (same chaining pattern as `runtime.c` → … → `bbgpu_resolve`).
@@ -196,6 +199,14 @@ modes (see below); valgrind/ASan are unusable here (both break the <1TiB low-mem
   (`detile` byte-exact vs `ratchet_BC7_tile8x8_morton.dds`).
   Bulk extraction of all textures is explicitly out of scope (formats unknown, no photo album).
 * All `OrbShdr` blobs from the elf inventory convert to readable GCN via the `wrap_elf` + `llvm-objdump`
-  path; archive graph corpus (§8.5) and offline SPIR-V batching (§8.6) still pending.
-  The runtime compiles nothing in-frame only after §8.7 — until then the live recompiler is untouched.
+  path; archive graph corpus counted (§8.5), offline SPIR-V batching deferred to the launcher
+  rebuild (§8.7: recompiler proven by playthrough, no validation needed).
+  The runtime compiles nothing in-frame only after §8.9 — until then the live recompiler is untouched.
 * Net fluff (`Np*/Http/Ssl/...`) is stubbed or covered by FSELF sprx — separate track, not an asset blocker.
+* Boot frontier (2026-10-16): loader runs the game to render init (see §8 head); death alternates
+  between a nil-struct write (`movl $0,0x6224(NULL)` at eboot `0x16ee3aa`, reader `0x16ee3a0`
+  ← `0x16f8f39`, writer `0x16ee1c0` ← `0x16f9032` in flag-gated B `0x16f8fb0`) and a later
+  host-heap abort. Proven by watcher timeline (`process_vm_readv`, no perturbation): shared u16
+  ready-flag `0x4bfcd10` flips `00→01 01` ~0.8s in from another thread; store value `0x804746430`
+  observed when the run proceeds. Single CPU biases to SEGV. Prime suspect: an HLE sync that
+  fails to order the phases (not HLE call semantics — everything resolves and answers).
