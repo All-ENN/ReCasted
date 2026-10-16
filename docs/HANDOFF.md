@@ -202,6 +202,9 @@ is fixed, then drop them).
   (play18 file, play19-live, play22-live). TRUE-fix next: timestamped trace
   of reset calls vs wait entries with slot index (one more instrumented run),
   or accept the 1-byte hack (full level playable, no side effects seen).
+  DECIDED 2026-10-17: keep the byte (regenerate via tools/waiter_patch.py;
+  output identical to waiter_only.bin). Invisible in practice, true fix
+  deferred behind render work.
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
 
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
