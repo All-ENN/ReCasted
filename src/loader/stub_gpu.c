@@ -19,7 +19,18 @@ int bbgpu_text_input_poll(char *out, uint64_t size) {
 }
 int bbgpu_overlay_captures_input(void) { return 0; }
 void bbgpu_mouse_take(double *dx, double *dy, int *up, int *down) {
-    if (dx) *dx = 0; if (dy) *dy = 0; if (up) *up = 0; if (down) *down = 0;
+    if (dx) {
+        *dx = 0;
+    }
+    if (dy) {
+        *dy = 0;
+    }
+    if (up) {
+        *up = 0;
+    }
+    if (down) {
+        *down = 0;
+    }
 }
 int bbgpu_mouse_captured(void) { return 0; }
 void bbgpu_mouse_look_enable(int enabled) { (void)enabled; }
@@ -27,9 +38,3 @@ void bbgpu_patch_image(unsigned char *image, uint64_t size) {
     (void)image; (void)size;
 }
 unsigned bbgpu_symbol_count(void) { return 0; }
-
-/* Excluded TU: runtime_ajm.c (third_party/LibAtrac9 submodule missing here).
- * Audio-decoder imports fall through to unresolved traps until then. */
-#include <stdint.h>
-uintptr_t runtime_ajm_resolve(const char *name) { (void)name; return 0; }
-void runtime_ajm_report(void) {}
