@@ -208,5 +208,14 @@ modes (see below); valgrind/ASan are unusable here (both break the <1TiB low-mem
   ← `0x16f8f39`, writer `0x16ee1c0` ← `0x16f9032` in flag-gated B `0x16f8fb0`) and a later
   host-heap abort. Proven by watcher timeline (`process_vm_readv`, no perturbation): shared u16
   ready-flag `0x4bfcd10` flips `00→01 01` ~0.8s in from another thread; store value `0x804746430`
-  observed when the run proceeds. Single CPU biases to SEGV. Prime suspect: an HLE sync that
-  fails to order the phases (not HLE call semantics — everything resolves and answers).
+  observed when the run proceeds. Single CPU biases to SEGV. Check #1 (`0x16f3f50`) identified
+  2026-10-16 (ordered gdb tracing, single-CPU deterministic): it inits a render pool with two
+  ~0x40000 arena allocs from the RenderAlloc arena (obj `0x48aee80`; name table at `0x2a99ee0`:
+  `RenderGateway`, `Render Allocator Overflow`, …) + `memset` + tail chain (`0x1700fb0`,
+  returns al). Arena memory = direct allocation type 0 (400MB @ offset 0; obj fields
+  `+0x10=0x7fc00000` virtual / `+0x18=0x19000000` committed). Arena created by P1's gate check
+  `0x179c5b0` (`AssetHeap`/`DDLHeap`/`DynamicHeap` setup) via `0xe4a6c0`. Flaky leaf: the arena
+  commit path calls OUR HLE — `sceKernelAllocate/Map/ReleaseDirectMemory` (`0xe9ae10`) and
+  `scePlayGoGetProgress` (`0xe9ad00`) — under concurrent init traffic from many threads, so
+  check #1's success is timing-dependent. Prime suspect for both death modes: our direct-memory
+  HLE (thread-safety/failure modes under concurrent commit), not HLE call semantics.

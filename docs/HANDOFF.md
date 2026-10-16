@@ -78,7 +78,16 @@ This file is the volatile part: where the live debugging stands.
 1. Which thread sets flag `0x4bfcd10`, and what SHOULD order B vs the writer
    (missing/blocked sync in our HLE vs design timing)? Attribute via per-thread
    CPU sampling at flip time, or audit OUR evf/sem/cond paths once more.
-2. Why does the forced-flag run still fault (store observed missing anyway)?
-   Re-verify with the watcher whether the store runs in that configuration.
+2. DONE 2026-10-16 — what pool check #1 (`0x16f3f50`) prepares: a render pool,
+   two ~0x40000 allocs from the RenderAlloc arena (`0x48aee80`, names at
+   `0x2a99ee0`), memory = direct type-0 400MB chunk, arena created by P1's
+   `0x179c5b0` via `0xe4a6c0`. Ordered single-CPU trace:
+   `B → check1(idx=16384) → alloc1 → alloc2 → tail-OK → store-call` (good run,
+   ends in heap abort) vs `check1 → … → TAIL-FAIL → fault` (bad run).
+   Flaky leaf = arena commit path through OUR `sceKernelAllocate/Map/ReleaseDirectMemory`
+   + `scePlayGoGetProgress` under concurrent init traffic.
 3. Heap abort (second mode) is uninvestigated; our interposer (`tools/hostdbg`)
    found nothing of ours — suspect bbport/SDL/VMA side or fallout of (1).
+   NEXT: audit our direct-memory HLE (`sceKernelAllocate/Map/ReleaseDirectMemory`,
+   bbport `runtime_memory.c` compiled verbatim — check locking under concurrent
+   commit) as the single suspect behind BOTH death modes.
