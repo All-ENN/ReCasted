@@ -162,9 +162,11 @@ Done: 1 (inventory: `prepare.py`, 604 elf shaders, beacons, `toc` unpack + `layo
      for genuinely new entry points.
      Bloodborne hardcodes → Ratchet values (user name, `CUSA01073` save dirs, content profile,
      heap sizes from `pkg_settings.set`, new `gpu/games/ratchet.cpp` profile).
-   * RESEARCH then implement: `PlayGo` 5 (`Close/GetEta/GetProgress/Prefetch/Terminate`) with REAL
-     semantics against our chunk knowledge (`chunkmap.txt` + §2 dupe tables) — the one place
-     static work feeds the runtime directly.
+   * RESEARCH then implement: `PlayGo` 5 — DONE 2026-10-16 (`src/runtime/playgo.h/.cpp`):
+     stateless fully-installed semantics (progress 1/1, ETA 0, prefetch OK), chunk ids
+     validated against `playgo-chunk.dat` count (71), full ShadPS4 error codes; Ratchet imports
+     no Init/Open so no lifecycle state. ShadPS4's fuller version needs its init state and
+     does not apply as-is.
 7. **Relinker for Ratchet:** `prepare.py` already generic (80MB image OK); link verified 2026-10-16
    (`libc.prx@0x4c50000 + libSceFios2.prx@0x4d50000`, 168 native bindings, main TLS 16/56,
    `fs->gs` patched 2154, no TLS-id overflow — mechanics transfer unchanged).
