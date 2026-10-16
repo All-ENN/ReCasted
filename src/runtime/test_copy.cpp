@@ -48,7 +48,9 @@ using namespace rcps4::runtime;
 
 // resolve_copy is declared in resolve_copy.h; pull it in for the routing check.
 #include "resolve_copy.h"
+#include "resolve_stub.h"
 #include "rcps4_resolve.h"
+#include "stub_extra.h"
 
 static void* setter(void* h) {
     usleep(20000);
@@ -119,6 +121,60 @@ int main() {
         }
     }
     printf("copy routing: routed=%u pending=%u\n", routed, pending);
+
+    // STUB tier: all 119 resolve; spot-check behaviors
+    unsigned srouted = 0, spending = 0;
+    for (unsigned i = 0; i < kImportCount; ++i) {
+        if (kImports[i].verdict != Verdict::Stub) {
+            continue;
+        }
+        if (resolve_stub(kImports[i].nid)) {
+            ++srouted;
+        } else {
+            ++spending;
+            printf("  UNROUTED STUB: %s\n", kImports[i].name);
+        }
+    }
+    printf("stub routing: routed=%u pending=%u\n", srouted, spending);
+    assert(spending == 0);
+
+    // find one socket + one toolkit-init NID from the table and exercise them
+    const char* sock_nid = nullptr;
+    const char* init_nid = nullptr;
+    const char* ctor_nid = nullptr;
+    for (unsigned i = 0; i < kImportCount; ++i) {
+        if (kImports[i].verdict != Verdict::Stub) {
+            continue;
+        }
+        if (!sock_nid && !strcmp(kImports[i].name, "socket")) {
+            sock_nid = kImports[i].nid;
+        }
+        if (!init_nid && strstr(kImports[i].name, "9Interface4initE")) {
+            init_nid = kImports[i].nid;
+        }
+        if (!ctor_nid && strstr(kImports[i].name, "C1Ev")) {
+            ctor_nid = kImports[i].nid;
+        }
+    }
+    assert(sock_nid && init_nid && ctor_nid);
+    assert(((int (*)())resolve_stub(sock_nid))() == -1 && *runtime_errno() == 97);
+    assert(((int (*)())resolve_stub(init_nid))() == -1);
+    ((void (*)())resolve_stub(ctor_nid))(); // must not crash
+    // dialogs
+    for (unsigned i = 0; i < kImportCount; ++i) {
+        if (!strcmp(kImports[i].name, "sceErrorDialogUpdateStatus")) {
+            assert(((int32_t (*)())resolve_stub(kImports[i].nid))() == 3);
+        }
+        if (!strcmp(kImports[i].name, "sceSaveDataDialogGetResult")) {
+            uint32_t res[18] = {0};
+            using GetRes = int32_t (*)(void*);
+            assert(((GetRes)resolve_stub(kImports[i].nid))(res) == 0);
+            assert(res[1] == 1); // USER_CANCELED
+        }
+        if (!strcmp(kImports[i].name, "sceNpTusCreateRequest")) {
+            assert(((int32_t(*)())resolve_stub(kImports[i].nid))() == (int32_t)0x80550006);
+        }
+    }
 
     printf("test_copy: ALL OK\n");
     return 0;
