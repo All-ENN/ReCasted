@@ -127,6 +127,70 @@ static void protect(void *p, size_t size, unsigned flags) {
     if (mprotect(p, size, mode)) fail("mprotect failed");
 #endif
 }
+/* rcps4: run init-array entries from rcps4-link.json (sibling of the boot file).
+ * Sony's newer libcs do real work there (e.g. the SceLibcHeap singleton setup);
+ * Bloodborne-era modules have empty arrays, so this is a no-op for them.
+ * Entries arrive relocated (absolute runtime addresses); a straggler that
+ * missed relocation reads as a tiny module offset (< 256 MiB, never a mapped
+ * address). Modules and meta entries share link order. */
+/* rcps4: init arrays from rcps4-link.json (sibling of the boot file).
+ * Sony's newer libcs do real work there (e.g. the SceLibcHeap singleton setup);
+ * Bloodborne-era modules have empty arrays, so this is a no-op for them.
+ * Entries arrive relocated (absolute runtime addresses); a straggler that
+ * missed relocation reads as a tiny module offset (< 256 MiB, never a mapped
+ * address). Modules and meta entries share link order. */
+#define RCPS4_MAX_MODULES 16
+static uint64_t meta_pre[RCPS4_MAX_MODULES], meta_pren[RCPS4_MAX_MODULES];
+static uint64_t meta_arr[RCPS4_MAX_MODULES], meta_arrn[RCPS4_MAX_MODULES];
+static uint64_t meta_n;
+static uint64_t json_num(const char **pp, const char *key) {
+    const char *at = strstr(*pp, key);
+    if (!at) return 0;
+    at = strchr(at, ':');
+    if (!at) return 0;
+    return (uint64_t)strtoull(at + 1, (char **)pp, 10);
+}
+static void load_init_meta(const char *boot_path) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s", boot_path);
+    char *slash = strrchr(path, '/');
+    if (slash) memcpy(slash + 1, "rcps4-link.json", 16);
+    else memcpy(path, "rcps4-link.json", 16);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    static char json[8192];
+    size_t n = fread(json, 1, sizeof(json) - 1, f);
+    fclose(f);
+    if (!n) return;
+    json[n] = 0;
+    const char *p = json;
+    while (meta_n < RCPS4_MAX_MODULES) {
+        const char *e = strstr(p, "\"file\"");
+        if (!e) break;
+        p = e;
+        meta_pre[meta_n] = json_num(&p, "\"preinit\"");
+        meta_pren[meta_n] = json_num(&p, "\"preinit_count\"");
+        meta_arr[meta_n] = json_num(&p, "\"init_array\"");
+        meta_arrn[meta_n] = json_num(&p, "\"init_count\"");
+        ++meta_n;
+    }
+}
+static void run_init_array(const char *label, unsigned char *base, uint64_t array, uint64_t count) {
+    if (!array || !count || count > 4096 || count % 8) return;
+    for (uint64_t at = 0; at < count; at += 8) {
+        uint64_t target;
+        memcpy(&target, base + array + at, 8);
+        if (!target) continue;
+        unsigned char *fn = target < (uint64_t)256 * 1024 * 1024
+                                ? base + target
+                                : (unsigned char *)(uintptr_t)target;
+        typedef int (ABI *InitArrayEntry)(uint64_t, void *, void *);
+        int result = ((InitArrayEntry)fn)(0, NULL, NULL);
+        printf("Module %s entry %llu at 0x%lx returned %d\n",
+               label, (unsigned long long)(at / 8), (unsigned long)target, result);
+        if (result) fail("module init-array entry failed");
+    }
+}
 static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argument) {
     if (id >= import_count) fail("bad import trap index");
     printf("STOP: first unsupported PS4 import: %s (index %u)\n", names[id], id);
@@ -513,6 +577,7 @@ int main(int argc, char **argv) {
     image = allocate(round_page(size));
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
+    load_init_meta(argv[1]); /* rcps4: rcps4-link.json next to the boot file */
     if (!cpu_only) {
         /* rcps4: SFO overrides this; Ratchet & Clank is only the fallback. */
         char title[128]="Ratchet & Clank", serial[16]="UNKNOWN", sfo[4096];
@@ -583,11 +648,14 @@ int main(int argc, char **argv) {
         runtime_set_procparam(image+procparam);
         /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */
         for (uint64_t m=0;m<module_count;++m) {
+            /* rcps4: Sony preinit-array, then DT_INIT, then init-array. */
+            if (m<meta_n) run_init_array("preinit",image+modules[m].base,meta_pre[m],meta_pren[m]);
             printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,modules[m].init,nb);
             typedef int (ABI *ModuleInit)(uint64_t,void *,void *);
             int result=((ModuleInit)(image+modules[m].init))(0,NULL,NULL);
             printf("Module %" PRIu64 " initializer returned %d\n",m,result);
             if (result) fail("module initializer failed");
+            if (m<meta_n) run_init_array("init",image+modules[m].base,meta_arr[m],meta_arrn[m]);
         }
     }
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);

@@ -8,6 +8,7 @@ BB_SKIP_GAME_CHECK=1 alone.
 Usage: python3 tools/rc_prepare.py <game-dir> <out-dir>
 """
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -21,6 +22,9 @@ BB = ROOT / "external" / "bloodborne_pc"
 ALLOW = {
     "CUSA01073": "9de90bfe9a4ea80202325259fb04f62c12bf52acb5b5c4d2c3c3bd8a4cfda958",
 }
+
+# Modules linked by link_modules.py (its DEFAULT_MODULES unless overridden).
+LINK_MODULES = ["libc.prx", "libSceFios2.prx"]
 
 sys.path.insert(0, str(BB / "scripts"))
 
@@ -45,6 +49,35 @@ def main():
                     "--out", str(out)], env=env, check=True)
     subprocess.run([sys.executable, str(BB / "scripts" / "link_modules.py"), str(game),
                     "--out", str(out)], env=env, check=True)
+    # rcps4-link.json: per-module init arrays for the probe (the stock BBPROBE5
+    # carries no dynamic info, and module images hold no ELF header, so the
+    # probe cannot find them at runtime on its own). Both pairs are recorded:
+    # DT_PREINIT_ARRAY/SZ (32/33 — Sony uses it for module init) and
+    # DT_INIT_ARRAY/SZ (25/27).
+    from prepare import parse_self, unpack  # noqa
+    meta = []
+    for filename in LINK_MODULES:
+        entry = {"file": filename, "preinit": 0, "preinit_count": 0,
+                 "init_array": 0, "init_count": 0}
+        try:
+            elf, header, ph, _, _ = parse_self((game / "sce_module" / filename).read_bytes())
+            dp = next(p for p in ph if p["type"] == 2)
+            for pos in range(dp["offset"], dp["offset"] + dp["filesz"], 16):
+                tag, value = unpack("<QQ", elf, pos)
+                if tag == 0:
+                    break
+                if tag == 25:
+                    entry["init_array"] = value
+                elif tag == 27:
+                    entry["init_count"] = value
+                elif tag == 32:
+                    entry["preinit"] = value
+                elif tag == 33:
+                    entry["preinit_count"] = value
+        except (ValueError, OSError, StopIteration):
+            pass
+        meta.append(entry)
+    (out / "rcps4-link.json").write_text(json.dumps(meta, indent=2) + "\n")
     print(f"OK: {title} image {image_hash[:12]}... -> {out}/boot-linked.bin")
 
 
