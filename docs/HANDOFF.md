@@ -101,12 +101,16 @@ This file is the volatile part: where the live debugging stands.
    path); AppContent profile (`content.bin` via `tools/rc_prepare.py`);
    4 symbol-forwarded APIs (+4 NID rows in bbport `import_names.inc`); GPU hook
    queue 64→4096; RecordChunk 128K→1M; EXT dispatch refill+poller
-   (`dispatch_refill.cpp`). Frontier is now FIRST FRAME: Render Thread in
-   `ClearColorMapArea`/`ClearShadowMapArea` → `0x16ec800` faults (`vmovss` at
-   `0x16ec8c0`, rax=`0x1083d71590`); unperturbed runs die in host heap
-   (`free(): invalid pointer` at Bink spawn) instead. NEXT: establish whether
-   `0x1083d71590` is mapped/trapped/protected at the fault (GPU-trap decline
-   vs stale pool pointer).
+   (`dispatch_refill.cpp`). RESOLVED 2026-10-16 night: the host abort was OUR
+   `sem_destroy` freeing a FOREIGN semaphore (Sony-native/static object from
+   guest `0x1fa65c0`, slot in libc BSS) — proven by a full 11G post-mortem core
+   (core_pattern redirected to /home to bypass the /tmp quota). Fix: ownership
+   set in `sync_extra.cpp`, foreign destroys ignored. Result: boot runs through
+   Bink/video into the TITLE MENU ("PRESS ANY BUTTON" over a 3D planet +
+   metallic logo = real vertices with lighting, plus Scaleform text).
+   Frontier is now INPUT: pad reads=0 so far; user has a non-DualShock gamepad
+   (game uses touchpad taps for map/cutscene-skip — our pad layer likely lacks
+   touchpad).
 
 ## Local bbport deltas (external/, gitignored — re-apply after fresh checkouts)
 
