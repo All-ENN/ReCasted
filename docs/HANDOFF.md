@@ -186,6 +186,22 @@ is fixed, then drop them).
   comes from elsewhere (or never). Next: env-gated cond wait/signal logging
   (handle + guest RA) + one loading run to see which cond the 8 Job Threads
   sleep on and whether it is ever signaled.
+  MOTION-PROOF 2026-10-17 (live play22 after in-place flip + 50s): struct
+  0x804a61d20 tail +0/+8 advanced 527744→1401291 (main's post-gate kicks),
+  head +4 advanced 2567741→2785280 (workers drained ~217K). Workers/queues/
+  conds are HEALTHY — pre-flip the queue was EMPTY (not 559K-full; cumulative
+  counters misread as pending), workers correctly parked. The 0x80179cd80
+  ring (A/B) stayed frozen throughout: decoy for this phase. trapwr stayed 0
+  even while draining: NOBODY writes the arena — not even post-flip — so the
+  awaited slot's producer is NOT a queue worker; done-marks come from the
+  dispatch path itself (reset -1 loop 0x80175d0d8 vs per-job done marks).
+  Refined root: dispatch/reset-vs-wait race on the slot arena under our
+  thread timing (reset wipes or dispatch skips index 122879/0x1dfff; ShadPS4
+  timing never hits it). GPU-restore theory DEAD (reverts were main's own
+  retry resets, caught by watchpoint). 1-byte flip necessary+sufficient 3x
+  (play18 file, play19-live, play22-live). TRUE-fix next: timestamped trace
+  of reset calls vs wait entries with slot index (one more instrumented run),
+  or accept the 1-byte hack (full level playable, no side effects seen).
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
 
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
