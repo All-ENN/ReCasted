@@ -108,9 +108,12 @@ This file is the volatile part: where the live debugging stands.
    set in `sync_extra.cpp`, foreign destroys ignored. Result: boot runs through
    Bink/video into the TITLE MENU ("PRESS ANY BUTTON" over a 3D planet +
    metallic logo = real vertices with lighting, plus Scaleform text).
-   Frontier is now INPUT: pad reads=0 so far; user has a non-DualShock gamepad
-   (game uses touchpad taps for map/cutscene-skip — our pad layer likely lacks
-   touchpad).
+   INGAME 2026-10-16 night: R&C garage scene renders fully (Ratchet+wrench,
+   vendor, dropship, "Head to the fairgrounds", correct lighting/materials)
+   at ~3fps on Iris Xe; Bink/post facility rewritten (side table + Sony magic
+   mimic + FreeBSD errno stored — the ud2 death was stale errno after
+   timeouts). OPEN: fullscreen speckle/dither (FSR 3.1 suspect — try
+   BB_UPSCALER=Off), fps (cold pipeline cache each run?), pad touchpad.
 
 ## Local bbport deltas (external/, gitignored — re-apply after fresh checkouts)
 
