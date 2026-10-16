@@ -321,6 +321,33 @@ static void fault(int sig, siginfo_t *info, void *context) {
     }
     /* GPU page tracking (write-protected guest pages) is resolved first. */
     /* GPU page tracking (write-protected guest pages) is resolved first. */
+    /* rcps4: trace CPU writes into the write-trapped job-progress arena
+     * (0x1105d4a000, observed r--s while main waits a -1.0 slot there). A
+     * write fault inside this range IS a producer attempt: log its RIP.
+     * Silence here during a hang = producers never write (dispatch side).
+     * Env-gated (RC_TRACE_TRAPWR=1), capped. Local-only, revertible. */
+    { static int trapwr_on = -1; static unsigned trapwr_n = 0;
+      if (trapwr_on < 0) {
+          const char *e = getenv("RC_TRACE_TRAPWR");
+          trapwr_on = e && e[0] == '1';
+      }
+      uintptr_t fa_ = (uintptr_t)info->si_addr;
+      if (trapwr_on > 0 && sig == SIGSEGV && fa_ >= 0x1105d4000ull &&
+          fa_ < 0x1105e0000ull && trapwr_n++ < 5000) {
+          ucontext_t *fuc = context;
+          uintptr_t frip = (uintptr_t)fuc->uc_mcontext.gregs[REG_RIP];
+          char msg[160]; int n_;
+          if (frip - (uintptr_t)image < 0x10000000)
+              n_ = snprintf(msg, sizeof(msg),
+                            "RC trapwr fault addr=%p from guest 0x%lx\n",
+                            (void*)fa_, (unsigned long)(frip - (uintptr_t)image));
+          else
+              n_ = snprintf(msg, sizeof(msg),
+                            "RC trapwr fault addr=%p from host %p\n",
+                            (void*)fa_, (void*)frip);
+          { ssize_t w_ = write(2, msg, (size_t)n_); (void)w_; }
+      }
+    }
     if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) return;
     /* A speculative guest memory read (runtime_memory.c) failed: resume its recovery point. */
     if ((sig == SIGSEGV || sig == SIGBUS) && runtime_fault_recover) {
