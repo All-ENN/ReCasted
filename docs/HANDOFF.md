@@ -88,6 +88,9 @@ This file is the volatile part: where the live debugging stands.
    + `scePlayGoGetProgress` under concurrent init traffic.
 3. Heap abort (second mode) is uninvestigated; our interposer (`tools/hostdbg`)
    found nothing of ours — suspect bbport/SDL/VMA side or fallout of (1).
-   NEXT: audit our direct-memory HLE (`sceKernelAllocate/Map/ReleaseDirectMemory`,
-   bbport `runtime_memory.c` compiled verbatim — check locking under concurrent
-   commit) as the single suspect behind BOTH death modes.
+   AUDIT 2026-10-16: HLE memory+sync exonerated (see SPEC frontier). B-flow reframed:
+   `0x16f9144` (check-#1 fail slot) calls A itself — SEGV is check-#1's direct effect.
+   NEXT: loop UNPERTURBED runs (stdout alloc/map log + `BB_WAIT_LOG`) until a bad one;
+   diff the init interleaving vs a good run. 6 consecutive good runs 2026-10-16 evening
+   (bad mode not currently reproducing — observation perturbs: breakpoints slow the main
+   thread and let the writer win).

@@ -214,8 +214,13 @@ modes (see below); valgrind/ASan are unusable here (both break the <1TiB low-mem
   `RenderGateway`, `Render Allocator Overflow`, …) + `memset` + tail chain (`0x1700fb0`,
   returns al). Arena memory = direct allocation type 0 (400MB @ offset 0; obj fields
   `+0x10=0x7fc00000` virtual / `+0x18=0x19000000` committed). Arena created by P1's gate check
-  `0x179c5b0` (`AssetHeap`/`DDLHeap`/`DynamicHeap` setup) via `0xe4a6c0`. Flaky leaf: the arena
-  commit path calls OUR HLE — `sceKernelAllocate/Map/ReleaseDirectMemory` (`0xe9ae10`) and
-  `scePlayGoGetProgress` (`0xe9ad00`) — under concurrent init traffic from many threads, so
-  check #1's success is timing-dependent. Prime suspect for both death modes: our direct-memory
-  HLE (thread-safety/failure modes under concurrent commit), not HLE call semantics.
+  `0x179c5b0` (`AssetHeap`/`DDLHeap`/`DynamicHeap` setup) via `0xe4a6c0`. AUDIT 2026-10-16
+  (`runtime_memory.c`, `runtime_mutex.c`, `runtime_thread.c` attr/affinity): HLE EXONERATED —
+  locking disciplined (rwlock + thread-local depth, consistent lock order), opaque host-sized
+  sync handles (no guest-memory writes), attr/affinity recorded-not-enforced (infallible);
+  no races or spurious failure modes (one trivial leak: `place()` keeps the mapping when
+  `vma_insert` fails). Reframed by full B disasm: B's check-#1 fail slot (`0x16f9144`) CALLS A
+  (`0x16f8ec0`) itself — the SEGV is the single-threaded effect of check-#1 failing, not a
+  cross-thread mystery. Remaining suspects are game-side: non-atomic arena bump
+  (`add %ecx,0x18(%r12)` etc. under concurrent commits) + the flag/ready protocol. NEXT: catch
+  a bad run with zero-perturbation logs and diff the interleaving vs a good run.
