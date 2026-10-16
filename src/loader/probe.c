@@ -256,7 +256,6 @@ static void fault(int sig, siginfo_t *info, void *context) {
         signal(sig, SIG_DFL);
         raise(sig);
     }
-    if (gpu_enabled) bbgpu_dump_guest_writes(context);
     /* Outside the image and any shared object (generated code, a freed mapping): the mapping
      * from /proc/self/maps, and the thread. */
     if (rip - (uintptr_t)image >= 0x10000000 && !(dladdr((void *)rip, &where) && where.dli_fname)) {
