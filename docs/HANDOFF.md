@@ -143,6 +143,11 @@ place, none committed — external/ is gitignored by design):
    (added at emission). Signature `u32 lane` → `Id lane` (dynamic lanes!).
    UPSTREAM-WORTHY (all backends, was silently wrong everywhere). No disk
    shader cache exists — fresh compile picks it up next run.
+5. `gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp`:
+   RC_TRACE_SMALLTEX=1 logs binds of textures ≤256px (guest addr + WxH +
+   fmt + pgm hash, consecutive repeats collapse) — hunting a per-frame
+   grain/noise texture for the speckle. Placed inside debug_native lambda
+   before its BB_SCENE_DEBUG guard (guard behavior untouched).
    VISUAL TEST 2026-10-17: grid changed character (black→whiter, 'stitches
    through objects') but persists — the shuffle delivers wrong data
    (cross-subgroup traffic dominates and/or mbcnt_hi=0 collapses upper-half
