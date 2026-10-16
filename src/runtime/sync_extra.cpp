@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <vector>
 #include <x86intrin.h>
 
 namespace rcps4::runtime {
@@ -186,6 +187,44 @@ int32_t evf_poll(void* h, uint64_t bits, uint32_t mode, uint64_t* result) {
 
 // --- heap-boxed semaphores / condattrs ---
 
+// Ownership set: only semaphores created by sem_create below may be freed.
+// The game also destroys FOREIGN objects here (Sony libc's native sem_init
+// results, static initializers): free()ing those aborts the host heap
+// ("free(): invalid pointer" from guest 0x1fa65c0 at Bink spawn). Foreign
+// destroys are ignored (teardown paths must not abort); consistent users see
+// no behavior change.
+namespace {
+pthread_mutex_t g_sem_own_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<sem_t*> g_sem_own;
+bool sem_own(sem_t* s) {
+    pthread_mutex_lock(&g_sem_own_lock);
+    bool found = false;
+    for (auto o : g_sem_own) {
+        if (o == s) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sem_own_lock);
+    return found;
+}
+void sem_own_add(sem_t* s) {
+    pthread_mutex_lock(&g_sem_own_lock);
+    g_sem_own.push_back(s);
+    pthread_mutex_unlock(&g_sem_own_lock);
+}
+void sem_own_del(sem_t* s) {
+    pthread_mutex_lock(&g_sem_own_lock);
+    for (auto it = g_sem_own.begin(); it != g_sem_own.end(); ++it) {
+        if (*it == s) {
+            g_sem_own.erase(it);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sem_own_lock);
+}
+} // namespace
+
 int sem_create(void** slot, int shared, unsigned value) {
     (void)shared; // process-private, like the game uses them
     if (!slot) {
@@ -199,6 +238,7 @@ int sem_create(void** slot, int shared, unsigned value) {
         free(s);
         return 12;
     }
+    sem_own_add(s);
     *slot = s;
     return 0;
 }
@@ -207,8 +247,13 @@ int sem_destroy(void** slot) {
     if (!slot || !*slot) {
         return 22;
     }
-    sem_destroy(static_cast<sem_t*>(*slot));
-    free(*slot);
+    sem_t* s = static_cast<sem_t*>(*slot);
+    if (!sem_own(s)) {
+        return 0; // foreign (Sony-native/static) object: must not free
+    }
+    sem_own_del(s);
+    sem_destroy(s);
+    free(s);
     *slot = nullptr;
     return 0;
 }
