@@ -37,10 +37,32 @@ int64_t runtime_file_open(const char* p, int f, int m) {
     int fd = ::open(h.c_str(), f, 0644);
     return fd < 0 ? -2 : fd + 100; // guest-style virtual fd
 }
-int64_t runtime_file_close(int) { return 0; }
-int64_t runtime_file_read(int, void*, uint64_t) { return -2; }
-int64_t runtime_file_write(int, const void*, uint64_t) { return -2; }
-int64_t runtime_file_lseek(int, int64_t, int) { return -2; }
+int64_t runtime_file_close(int fd) {
+    if (fd >= 100) {
+        ::close(fd - 100);
+    }
+    return 0;
+}
+int64_t runtime_file_read(int fd, void* b, uint64_t n) {
+    if (fd < 100) {
+        return -2;
+    }
+    ssize_t r = ::read(fd - 100, b, (size_t)n);
+    return r < 0 ? -2 : r;
+}
+int64_t runtime_file_write(int fd, const void* b, uint64_t n) {
+    if (fd < 100) {
+        return -2;
+    }
+    ssize_t r = ::write(fd - 100, b, (size_t)n);
+    return r < 0 ? -2 : r;
+}
+int64_t runtime_file_lseek(int fd, int64_t o, int w) {
+    if (fd < 100) {
+        return -2;
+    }
+    return (int64_t)::lseek(fd - 100, (off_t)o, w);
+}
 void runtime_file_configure(const char*, const char*) {}
 } // extern "C"
 
@@ -49,6 +71,8 @@ using namespace rcps4::runtime;
 // resolve_copy is declared in resolve_copy.h; pull it in for the routing check.
 #include "resolve_copy.h"
 #include "resolve_stub.h"
+#include "resolve_adapt.h"
+#include "playgo.h"
 #include "rcps4_resolve.h"
 #include "stub_extra.h"
 
@@ -100,6 +124,20 @@ int main() {
     // file wrapper error plumbing (fake layer returns -2 => ENOENT)
     g_root = "/tmp/opencode";
     assert(file_open("/nope", 0) == -1 && *runtime_errno() == 2);
+    // roundtrip through our wrappers + fake layer
+    {
+        assert(system("mkdir -p /tmp/opencode/data") == 0);
+        int fd = file_open("/data/rt.bin", 0101, 0644); // O_WRONLY|O_CREAT
+        assert(fd >= 0);
+        assert(file_write(fd, "hello", 5) == 5);
+        assert(file_close(fd) == 0);
+        fd = file_open("/data/rt.bin", 0);
+        assert(fd >= 0);
+        assert(file_lseek(fd, 1, 0) == 1);
+        char buf[8] = {0};
+        assert(file_read(fd, buf, 4) == 4 && !strcmp(buf, "ello"));
+        assert(file_close(fd) == 0);
+    }
 
     // select: empty set sleeps ~correctly
     struct timeval tv;
@@ -174,6 +212,40 @@ int main() {
         if (!strcmp(kImports[i].name, "sceNpTusCreateRequest")) {
             assert(((int32_t(*)())resolve_stub(kImports[i].nid))() == (int32_t)0x80550006);
         }
+    }
+
+    // ADAPT/Research: 5 PlayGo names resolve with real fully-installed semantics.
+    // Synthetic chunk.dat (count=5) stands in for the game file (test fake roots
+    // /app0 at /tmp/opencode/app0).
+    {
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd),
+                 "mkdir -p /tmp/opencode/app0/sce_sys && python3 -c "
+                 "\"open('/tmp/opencode/app0/sce_sys/playgo-chunk.dat','wb').write(bytes(10)+bytes([5,0]))\"");
+        assert(system(cmd) == 0);
+    }
+    {
+        unsigned pres = 0;
+        for (unsigned i = 0; i < kImportCount; ++i) {
+            if (kImports[i].verdict == Verdict::Research) {
+                assert(resolve_adapt(kImports[i].nid) && "playgo unresolved");
+                ++pres;
+            }
+        }
+        assert(pres == 5);
+        uint16_t ok_ids[2] = {0, 4};
+        uint16_t bad_ids[1] = {5};
+        PlayGoProgress pg = {0, 0};
+        int64_t eta = -1;
+        assert(playgo_get_progress(1, ok_ids, 2, &pg) == 0 && pg.progress_size == 1 && pg.total_size == 1);
+        assert(playgo_get_progress(1, bad_ids, 1, &pg) == (int32_t)0x80B2000C);
+        assert(playgo_get_progress(1, nullptr, 1, &pg) == (int32_t)0x80B2000A);
+        assert(playgo_get_progress(1, ok_ids, 0, &pg) == (int32_t)0x80B2000B);
+        assert(playgo_get_progress(1, ok_ids, 2, nullptr) == (int32_t)0x80B2000A);
+        assert(playgo_get_eta(7, ok_ids, 1, &eta) == 0 && eta == 0);
+        assert(playgo_prefetch(1, ok_ids, 2, 3) == 0);
+        assert(playgo_prefetch(1, ok_ids, 2, 9) == (int32_t)0x80B20010);
+        assert(playgo_close(1) == 0 && playgo_terminate() == 0);
     }
 
     printf("test_copy: ALL OK\n");
