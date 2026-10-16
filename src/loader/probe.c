@@ -782,11 +782,18 @@ int main(int argc, char **argv) {
      * lets producers win; Linux CFS does not. Demote main to SCHED_IDLE
      * (unprivileged, needs no sudo): producers at normal priority always run
      * first, and main still runs whenever nobody else is runnable. Placed
-     * after all loader/HLE init so setup runs at full speed. */
+     * after all loader/HLE init so setup runs at full speed.
+     * UPDATE: suspected in the 0x175d994 waiter hang — if a producer spins
+     * while waiting on main (kick handshake), IDLE main starves = priority
+     * inversion that stock ShadPS4 (no demotion) never has. Env-gated for A/B:
+     * RC_SCHED_IDLE=0 skips the demotion. */
     {
+        const char *idle_env = getenv("RC_SCHED_IDLE");
         struct sched_param idle_param;
         memset(&idle_param, 0, sizeof(idle_param));
-        if (sched_setscheduler(0, SCHED_IDLE, &idle_param) != 0)
+        if (idle_env && !strcmp(idle_env, "0"))
+            printf("rcps4: SCHED_IDLE demotion skipped (RC_SCHED_IDLE=0)\n");
+        else if (sched_setscheduler(0, SCHED_IDLE, &idle_param) != 0)
             perror("rcps4: SCHED_IDLE for main thread");
         else
             printf("rcps4: main thread at SCHED_IDLE (producers first)\n");

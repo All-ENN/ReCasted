@@ -156,6 +156,23 @@ is fixed, then drop them).
   open anomaly). Do NOT drop the waiter flip until that is root-caused; DO
   drop the vault NOPs once the waiter has a proper fix (shrink flip7.bin to
   the 1-byte flip first).
+  UPDATE 2026-10-17 (live hung process, no patches, RC_SCHED_IDLE=0): NO CPU
+  anomaly — const is -1.0 (0xbf800000), xmm0 is -1.0, spinning slot
+  R13+RBX*4 = 0x1105d4af00+0x1dfff*4 = 0x1105dc2efc reads genuinely -1.0, so
+  ZF=1 is CORRECT. The old fixed watch (0x1105d22efc=+0.0) was simply NOT the
+  spinning index. Real findings: (1) the progress page maps `r--s`
+  (1105d4a000-1105dc3000, bb-guest-memory, NO write perm — write-trapped);
+  (2) a live 0.0 write to the slot was REVERTED to -1.0 within seconds, so a
+  tracker restores stale bytes over producer writes (suspect: buffer-cache
+  readback/aliasing — GPU buffer over the same direct-memory range, stale
+  snapshot clobbers CPU jobs); (3) all 8 Job Threads + Havok/asset workers
+  parked in cond-wait (queue empty), Render Thread spins on a flag at
+  0x1700bc5 (consequence of main's stall), 2 Wwise audio threads burn CPU in
+  mutex trylock-spins (secondary). SCHED_IDLE acquitted (hang identical
+  without it). Next: find who binds/uploads/readbacks 0x1105d4a000-0x1105dc3000
+  in buffer_cache (env-gated bind logging + one loading run); then exclude job
+  memory from tracking or fix the aliasing. Meanwhile waiter_only.bin (1 byte)
+  is the standard patch — vault NOPs dropped.
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
 
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
