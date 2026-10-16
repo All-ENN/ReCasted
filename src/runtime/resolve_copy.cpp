@@ -91,6 +91,10 @@ const Route kRoutes[] = {
     {"sceKernelIsProspero", (void*)&is_prospero},
     {"sceKernelIsStack", (void*)&is_stack},
     {"sceKernelSetPrtAperture", (void*)&set_prt_aperture},
+    {"sceKernelConvertUtcToLocaltime", (void*)&time_utc_to_local},
+    {"sceKernelConvertLocaltimeToUtc", (void*)&time_local_to_utc},
+    {"__cxa_finalize", (void*)&cxa_finalize_nop},
+    {"sceLibcHeapGetTraceInfo", (void*)&heap_trace_nop},
 };
 
 const char* name_of(const char* nid) {

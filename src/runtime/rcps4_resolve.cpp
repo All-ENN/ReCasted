@@ -31,6 +31,8 @@ void* rcps4_resolve(const char* nid) {
     case Verdict::Adapt:
     case Verdict::Research:
         return resolve_adapt(nid);
+    case Verdict::Pending:
+        return nullptr; // deliberate trap (names the caller if it fires)
     case Verdict::Forward:
         return nullptr; // loader forwards via rcps4_forward_key() + stock runtime_resolve()
     }

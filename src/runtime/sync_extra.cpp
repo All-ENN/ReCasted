@@ -384,8 +384,7 @@ int32_t is_stack(void* addr, void** start, void** end) {
     return 0;
 }
 
-int32_t set_prt_aperture(int32_t id, uint64_t address, uint64_t size) {
-    // Mirrors ShadPS4's validation; no GPU VM in the translation model yet.
+int32_t set_prt_aperture(int32_t id, uint64_t address, uint64_t size) {    // Mirrors ShadPS4's validation; no GPU VM in the translation model yet.
     static const uint64_t kStart = 0x1000000000u;
     static const uint64_t kSize = 0xec00000000u;
     if (id < 0 || id >= 3) {
@@ -394,6 +393,47 @@ int32_t set_prt_aperture(int32_t id, uint64_t address, uint64_t size) {
     if (address < kStart || address + size > kStart + kSize) {
         return 22;
     }
+    return 0;
+}
+
+int time_utc_to_local(int64_t utc, void* out_tm) {
+    // Argument order is unverified, so memory is never touched: any arity and
+    // order is crash-free; lobby timestamps stay as the caller left them.
+    (void)utc;
+    (void)out_tm;
+    return 0;
+}
+
+int time_local_to_utc(const void* in_tm, int64_t* utc) {
+    (void)in_tm;
+    (void)utc;
+    return 0;
+}
+
+void cxa_finalize_nop(void* dso) {
+    // PRX teardown finalizers: leaking is safe, running them is not our job.
+    (void)dso;
+}
+
+int32_t heap_trace_nop(void* info) {
+    // sceLibcHeapGetTraceInfo fills a small struct during libc init and the
+    // caller dereferences field +16 unconditionally: it must be a real
+    // writable buffer. Layout (read off the init worker): +0 pointer (kept),
+    // +8 size-ish, +16 zeroed scratch. Buffers intentionally leak (init-once).
+    if (!info) {
+        return 22;
+    }
+    char* a = static_cast<char*>(calloc(1, 65536));
+    char* b = static_cast<char*>(calloc(1, 65536));
+    if (!a || !b) {
+        free(a);
+        free(b);
+        return 12;
+    }
+    uintptr_t* o = static_cast<uintptr_t*>(info);
+    o[0] = (uintptr_t)a;
+    o[1] = 65536;
+    o[2] = (uintptr_t)b;
     return 0;
 }
 

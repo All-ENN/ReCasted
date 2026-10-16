@@ -15,6 +15,8 @@ enum class Verdict : unsigned char {
     Research, // needs real semantics before implementing (PlayGo streaming)
     Forward, // implemented by stock bbport runtime: loader calls
              // runtime_resolve(rcps4_forward_key(nid)) — see forward.h
+    Pending, // known but unimplemented: loader installs its trap, which names
+             // the caller if it ever fires (Fios FH helpers, unwind, ...)
 };
 
 struct ImportEntry {

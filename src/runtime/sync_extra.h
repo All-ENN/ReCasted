@@ -43,5 +43,10 @@ int32_t is_neo_mode();
 int32_t is_prospero();
 int32_t is_stack(void* addr, void** start, void** end);
 int32_t set_prt_aperture(int32_t id, uint64_t address, uint64_t size);
+// PRX-internal cosmetics (lobby timestamps etc.): zero-fill, never crash.
+int time_utc_to_local(int64_t utc, void* out_tm);
+int time_local_to_utc(const void* in_tm, int64_t* utc);
+void cxa_finalize_nop(void* dso);
+int32_t heap_trace_nop(void* info);
 
 } // namespace rcps4::runtime
