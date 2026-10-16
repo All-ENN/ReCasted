@@ -4,3 +4,5 @@ game/
 AGENTS.md
 __pycache__/
 *.pyc
+out/
+libs/dl/
