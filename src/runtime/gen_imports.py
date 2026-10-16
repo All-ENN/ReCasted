@@ -33,8 +33,23 @@ STUB_PRX = {
     "libSceHttp.prx", "libSceSsl.prx", "libSceNetCtl.prx",
 }
 
-ADAPT_PRX = {"libSceGnmDriver.prx", "libSceVideoOut.prx"}  # new resolvers, same pipeline
+ADAPT_PRX = set()  # emptied 2026-10-16: all 50 Gnm/VideoOut names turned out
+# registered in bbport's vendored shadPS4 (multiline LIB_FUNCTIONs) with identical
+# NIDs (NID = f(name)), so bbgpu_resolve() takes Ratchet keys AS-IS. Kept as a
+# tier for genuinely new GPU entry points, should any appear.
 RESEARCH_PRX = {"libScePlayGo.prx"}  # real chunk-streaming semantics first
+
+
+def registry_nids():
+    """NIDs registered in bbport's vendored shadPS4 libs (multiline-safe)."""
+    import glob
+    found = set()
+    base = HERE / "../../external/bloodborne_pc/gpu/shadps4/core/libraries"
+    for path in glob.glob(str(base / "*" / "*.cpp")):
+        txt = re.sub(r"\s+", " ", Path(path).read_text(errors="replace"))
+        for m in re.finditer(r'LIB_FUNCTION\("([^"]+)"', txt):
+            found.add(m.group(1))
+    return found
 
 # libkernel/libScePosix socket calls: fail closed offline.
 SOCKET_NAMES = {
@@ -57,6 +72,7 @@ def covered_names():
 
 def main():
     covered = covered_names()
+    registry = registry_nids()
     entries = []
     seen = set()
     for line in (HERE / "nid_table.txt").read_text().splitlines():
@@ -66,8 +82,8 @@ def main():
         nid, _mod, prx, func = parts[0], parts[1], parts[2], parts[3]
         assert nid not in seen, f"duplicate NID {nid}"
         seen.add(nid)
-        if func in covered:
-            verdict = "Forward"  # stock bbport runtime via forward.h, zero changes
+        if func in covered or nid.split("#")[0] in registry:
+            verdict = "Forward"  # stock bbport runtime / bbgpu, zero changes
         elif prx in STUB_PRX or func in SOCKET_NAMES:
             verdict = "Stub"
         elif prx in ADAPT_PRX:

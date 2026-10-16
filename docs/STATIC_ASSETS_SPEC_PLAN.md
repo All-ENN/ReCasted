@@ -155,8 +155,11 @@ Done: 1 (inventory: `prepare.py`, 604 elf shaders, beacons, `toc` unpack + `layo
      sockets `libkernel`/`libSceNet` (~20: accept/bind/connect/recv… → fail closed),
      `NpTus/NpManager/NpWebApi` (signed-out), `ErrorDialog/SaveDataDialog` (auto-OK, bbport pattern),
      `GameLiveStreaming/VideoRecording` (init-OK/do-nothing). 11 `needed` modules import nothing.
-   * ADAPT: `libSceGnmDriver` 48 (workload/draw/dispatch/dingdong entry points — route into the
-     existing PM4 pipeline; add resolvers, no recompiler changes), `VideoOut` 7 (modes/gamma/caps),
+   * ADAPT: collapsed to Forward 2026-10-16 — all 50 Gnm/VideoOut names are registered
+     in bbport's vendored shadPS4 with identical NIDs (`NID = f(name)`), so `bbgpu_resolve()`
+     takes Ratchet keys as-is (24 matched single-line scan, remaining 26 only looked missing:
+     multiline `LIB_FUNCTION`s fooled the first grep). Zero new GPU code; the tier stays empty
+     for genuinely new entry points.
      Bloodborne hardcodes → Ratchet values (user name, `CUSA01073` save dirs, content profile,
      heap sizes from `pkg_settings.set`, new `gpu/games/ratchet.cpp` profile).
    * RESEARCH then implement: `PlayGo` 5 (`Close/GetEta/GetProgress/Prefetch/Terminate`) with REAL
