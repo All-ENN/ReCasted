@@ -1,0 +1,84 @@
+# HANDOFF — rcps4 session state (2026-10-16)
+
+Read `AGENTS.md` first, then `docs/STATIC_ASSETS_SPEC_PLAN.md` (§8 head + §8.5–§8.9).
+This file is the volatile part: where the live debugging stands.
+
+## Address bases (read this before comparing notes!)
+
+* Our numbers are eboot RVAs as-is (`PH0 vaddr 0x4000`, entry `0x1f70fa0`).
+  A Ghidra project loaded via OrbisLoader shows everything slid by **+0x1000000**
+  (entry `0x2f70fa0`); file offsets are identical, so translate by the delta.
+* Image base at runtime: `0x800000000`. Module bases in-image: `libc 0x4c50000`,
+  `Fios2 0x4d50000` (their internal vaddrs are module-relative).
+* Game check: CUSA01073, `APP_VER 01.09`, image hash `9de90bfe…cfda958`.
+
+## Key addresses (OUR base; +0x1000000 for the Ghidra view)
+
+* B checklist (flag gate + store call): `0x16f8fb0`; store call `0x16f9032` →
+  `0x16ee1c0`; flag (u16 ready-bits): eboot BSS `0x4bfcd10`.
+* A orchestrator (fault call): `0x16f8ec0`; fault call `0x16f8f39` →
+  `0x16ee3a0`; fault insn `+0xA`: `movl $0,0x6224(%rdi)`.
+* Shared object global: eboot BSS `0x4746420` (reader `0x16ee3a0`, writer
+  `0x16ee1c0+0x4E`, value `0x804746430` when stored).
+* Fail blocks: `0x16f9144…0x16f917d` (`xor eax; ret`); first fail slot retries A.
+* Check #1 (heap/array init): `0x16f3f50`; other named inits: `0x16eded0`
+  RenderAlloc, `0x17053d0` SkinningBuffer, `0x17c0e40` ShadowMap,
+  `0x16fb070` RenderState, `0x17ab720` GPULightEnv, `0x16f9820` RenderQuery,
+  `0x170e210/0x170a550/0x1709950/0x1709f90/0x1708540` shader systems,
+  `0x1706cb0` Luminance LUT, `0x1724160` font.
+
+## Proven facts
+
+* Boot works to render init: PRX inits return 0 (incl. our `DT_INIT_ARRAY`/
+  `PREINIT` support — Sony's newer libc needs it), entry runs, 8 job threads +
+  Render Thread, ~3GB direct memory, game files read, Vulkan init on Iris Xe,
+  first Gnm/VideoOut calls clean (`MapComputeQueue=1`, `VideoOutOpen=1`,
+  `RegisterBuffers=0`). Death is pre-first-submit.
+* Init order dependency: B-store must precede A-use of global `0x4746420`.
+  Watcher timeline (`process_vm_readv`, zero perturbation): flag flips
+  `00→01 01` ~0.8s in from another thread; store value observed in good runs.
+  Forcing the flag via a 6-byte spin-patch did NOT help.
+* Failure alternates: nil-struct SEGV at `0x16ee3aa` vs later host-heap abort.
+  Single CPU biases to SEGV. An unrelated flake (SDL joystick → libusb →
+  libudev fortify abort during GPU init) is suppressed with
+  `SDL_JOYSTICK_HIDAPI=0` — always export it for runs here.
+* HLE resolves everything; all 661 imports have verdicts
+  (Forward 471 / Stub 119 / Copy 60 / Research 5 / Pending 6).
+  Recompiler needs no validation (proven by playthrough).
+
+## User observations (recorded, open)
+
+* `pthread_self` is called near B (`0x17f8fb0` in Ghidra base): B may assert or
+  record its calling thread (main-thread check? owner pattern?). Relevant to
+  the ordering question — check when mapping B's callers.
+* `__stack_chk_fail` traps are everywhere (hardened build). Our
+  `__stack_chk_guard` forwarding works; no guard-related crash ever observed.
+
+## Environment notes (ThinkPad X13, i5-1145G7, Iris Xe, Mesa ANV)
+
+* Build: `bash src/loader/build.sh [cpu|gpu|all]` (default `out/`); GPU lib via
+  bbport `build.sh` with `CMAKE_PREFIX_PATH=/usr/local`; deps via
+  `libs/setup-deps.sh`. Full env rebuild ≈ `setup-deps` + bbport build + our build.
+* Run: `out/rcps4-build/rcps4-gpu <boot-linked.bin> --app0 game/CUSA01073
+  --user /tmp/... --timeout 120` with `SDL_JOYSTICK_HIDAPI=0`.
+  Regenerate images: `tools/rc_prepare.py game/CUSA01073 /tmp/.../x`.
+* Debug flags: `RC_TRACE_GPU=1` (GPU call log), `RC_TRACE_RESOLVE=1`,
+  `BB_FILE_TRACE / BB_SAVE_TRACE / BB_MOD_TRACE / BB_AUDIO_TRACE`,
+  `RC_ABORT_ON_FAULT=1` (core dump instead of exit).
+* Quotas: `/tmp` is tmpfs with a 6.2G user quota — a single core dump is 5.9G!
+  Default to `ulimit -c 0`; delete cores immediately after reading.
+  valgrind/ASan are unusable (break the <1TiB low-memory layout).
+  gdb/valgrind/PT observation perturbs thread timing and can flip the failure
+  mode; post-mortem cores and `process_vm_readv` watching do not.
+* Intel PT traces but the guest image needs care (filtered runs came back
+  empty; unfiltered 89MB decoded to 4GB+ — watch quota).
+
+## Open questions → options
+
+1. Which thread sets flag `0x4bfcd10`, and what SHOULD order B vs the writer
+   (missing/blocked sync in our HLE vs design timing)? Attribute via per-thread
+   CPU sampling at flip time, or audit OUR evf/sem/cond paths once more.
+2. Why does the forced-flag run still fault (store observed missing anyway)?
+   Re-verify with the watcher whether the store runs in that configuration.
+3. Heap abort (second mode) is uninvestigated; our interposer (`tools/hostdbg`)
+   found nothing of ours — suspect bbport/SDL/VMA side or fallout of (1).
