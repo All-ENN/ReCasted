@@ -146,6 +146,16 @@ Keep until that A/B (first: does boot reach menu without --patches?).
 
 ## Debts & next suspects (2026-10-16 night)
 
+- flip7.bin PATCHES ARE LOAD-BEARING (A/B 2026-10-16 night: boot without
+  --patches hangs on the black screen; with them it reaches menu/ingame).
+  Unbisected: the 6 vault-loader NOPs (0x1B5D943/96c/995/9f7/a20/a4e, force
+  asset-field loads on NULL lookup) vs the 0x175d994 waiter je→jne flip.
+  Root causes unknown: which asset lookup returns NULL (missing from our
+  TOC/DAG slice? then fix the slice, not the NOP!), and why the waiter spins
+  with ZF=1 on (0.0,-1.0) operands (single-stepped, CPU sane — open anomaly).
+  Do NOT drop the patches until both are root-caused.
+- dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
+
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
   dispatch slots, but the TRUE root (why boot-time init stores NULL on ANV
   despite valid queries) is unsolved; mixed-Hpp-layout theory documented in
