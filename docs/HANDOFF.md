@@ -143,6 +143,13 @@ place, none committed — external/ is gitignored by design):
    (added at emission). Signature `u32 lane` → `Id lane` (dynamic lanes!).
    UPSTREAM-WORTHY (all backends, was silently wrong everywhere). No disk
    shader cache exists — fresh compile picks it up next run.
+   VISUAL TEST 2026-10-17: grid changed character (black→whiter, 'stitches
+   through objects') but persists — the shuffle delivers wrong data
+   (cross-subgroup traffic dominates and/or mbcnt_hi=0 collapses upper-half
+   ids). Added BB_WRITELANE_MODE switch (0 ballot-scan / 1 keep-old /
+   2 own-value / else zero) so variants compare without rebuilds; mode 1
+   costs nothing (no subgroup traffic). No SPIR-V/validation complaints in
+   log — emission is valid.
 
 ## Patch-hack status (flip7.bin, /tmp only — BISECTED 2026-10-17)
 
