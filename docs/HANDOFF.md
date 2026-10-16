@@ -173,6 +173,16 @@ place, none committed — external/ is gitignored by design):
    (uv-based Bayer, animated) in a fullscreen post shader, not lane ops.
    Discriminator: resolution test (1280x720 output + restart + vista shot)
    — pitch scales with res => target-space shader pattern; fixed 8px screen
+   UPDATE: window-scale experiment (user) — dashes scale with content down to
+   1-2px, never vanish => in-frame (target-space). 720p restart skipped.
+   Eliminated since: denorm caps (ANV preserves) AND denorm emission (mode is
+   game-driven from shader regs); TAA-history (no convergence when still);
+   writelane value (modes 0/1/2 identical); exec-hi (HI=1 identical).
+   Inventory: 5/71 pixel shaders read time (000002/5/43/44/56); 000056 is the
+   only lane-op one. Open: volumetric 8x8-interleaved slices NaN-ing on Intel
+   (unifies hologram-ray NaN + grid; NaN mechanism unknown), or shader Bayer
+   stipple with broken amplitude. Discriminator: grid on LOADING screens
+   (no 3D) => output-side; clean => scene-side.
    => output-space. Side note (user): no compile stutter vs ShadPS4 here —
    our async pipeline path outpaces it on this title. Note: no disk
    shader cache — every run recompiles all pipelines from scratch (cold
