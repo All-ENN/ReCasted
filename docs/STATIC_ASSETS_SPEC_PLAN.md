@@ -133,11 +133,12 @@ Done: 1 (inventory: `prepare.py`, 604 elf shaders, beacons, `toc` unpack + `layo
 2 (measured `TOC`/`DAG` directly instead of porting), 3 (DAT1 slicer logic proven on samples),
 4 (deswizzle byte-exact on BC7). Loader boots the game (2026-10-16, `src/loader/probe.c` +
 `src/runtime` + stock objects + real `libbbgpu.so` built on this host after installing
-glslang/magic_enum/VMA/Zydis-shim/Khronos headers): libc/Fios2 init return 0, entry runs,
-8 job threads + Render Thread live, ~3GB direct memory, game files read — then death inside
-render init, before the first submit. Two alternating modes: nil-struct write
-(`movl $0,0x6224(NULL)` at eboot 0x16ee3aa) and host-heap double-free; valgrind memcheck
-running to pin the host-side culprit. Remaining:
+glslang/magic_enum/VMA/Zydis-shim/Khronos headers): libc/Fios2 init return 0 (incl. the
+`DT_INIT_ARRAY`/`PREINIT` support added for Sony's newer libc), entry runs, 8 job threads +
+Render Thread live, ~3GB direct memory, game files read, GPU inits on Iris Xe, first clean
+Gnm/VideoOut calls (`MapComputeQueue=1`, `VideoOutOpen=1`, `RegisterBuffers=0`, traced via
+`RC_TRACE_GPU`). Death is inside render init, before the first submit, in two alternating
+modes (see below); valgrind/ASan are unusable here (both break the <1TiB low-memory layout). Remaining:
 
 5. **Graph shader corpus:** DONE (one-shot: 7,506 blobs / 2,577 unique, no elf overlap).
 6. **Import-coverage gap: MEASURED (2026-10-16).** All 574 imports resolved to names

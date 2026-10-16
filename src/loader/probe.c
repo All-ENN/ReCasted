@@ -245,6 +245,18 @@ static void fault(int sig, siginfo_t *info, void *context) {
         snprintf(line, sizeof(line), "Fault (signal %d) at RIP %p, address %p\n", sig, (void *)rip, info->si_addr);
     { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
     if (gpu_enabled) bbgpu_dump_guest_writes(context);
+    /* rcps4: RC_ABORT_ON_FAULT=1 drops a core instead of exiting (post-mortem
+     * debugging without perturbing the run like a debugger would). */
+    const char *coredump = getenv("RC_ABORT_ON_FAULT");
+    if (coredump && coredump[0] == '1') {
+        sigset_t unblock;
+        sigemptyset(&unblock);
+        sigaddset(&unblock, sig);
+        pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
+        signal(sig, SIG_DFL);
+        raise(sig);
+    }
+    if (gpu_enabled) bbgpu_dump_guest_writes(context);
     /* Outside the image and any shared object (generated code, a freed mapping): the mapping
      * from /proc/self/maps, and the thread. */
     if (rip - (uintptr_t)image >= 0x10000000 && !(dladdr((void *)rip, &where) && where.dli_fname)) {
