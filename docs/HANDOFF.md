@@ -150,6 +150,14 @@ place, none committed — external/ is gitignored by design):
    2 own-value / else zero) so variants compare without rebuilds; mode 1
    costs nothing (no subgroup traffic). No SPIR-V/validation complaints in
    log — emission is valid.
+   TRANSITION CRASH 2026-10-17: street→garage dies in pipeline creation
+   (ErrorUnknown, exit 23) — same family as upstream issue #3603 (R&C 1.09 level
+   transitions; Xcedf Tessellation workaround; fixed upstream by PR #3926).
+   VERIFIED our tree already contains #3926 (walker + attribute.cpp naming),
+   so this is a different tess/driver failure (ours: driver rejects pipeline,
+   theirs: hull_shader assert). HI-bisect: play25/26 (HI=1) crashed; play27
+   (no HI) will tell HI-caused vs pre-existing. Note: R&C transition crashes
+   are common on shadPS4 0.12.0-era builds incl. Intel-specific flicker.
 
 ## Patch-hack status (flip7.bin, /tmp only — BISECTED 2026-10-17)
 
