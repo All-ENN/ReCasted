@@ -183,6 +183,12 @@ place, none committed — external/ is gitignored by design):
    (unifies hologram-ray NaN + grid; NaN mechanism unknown), or shader Bayer
    stipple with broken amplitude. Discriminator: grid on LOADING screens
    (no 3D) => output-side; clean => scene-side.
+   SYNC-SUBMIT TEST 2026-10-17: NEGATIVE — BB_ASYNC_SUBMIT=0, grid identical.
+   Async-scheduler race theory dead. Screenshot facility: REMOVED in bbport
+   (vk_presenter.cpp:126, bbgpu.cpp stubs) — no frame dumps available.
+   Open: skybox test (camera up: dashes on pure sky => post/composite layer;
+   clean sky => surface-level fog/SSAO/lighting), SSAO/shadow angle,
+   compute lane-op lowering coverage.
    KILL-RESOLVE TEST 2026-10-17: NEGATIVE — resolve shader neutralized
    in-memory (body[0]=s_endpgm via kill_resolve.bin: waiter flip + 0x2acbfa8),
    grid PERSISTS unchanged. Resolve shader innocent; all lane-op theories
