@@ -78,6 +78,9 @@ This file is the volatile part: where the live debugging stands.
 1. Which thread sets flag `0x4bfcd10`, and what SHOULD order B vs the writer
    (missing/blocked sync in our HLE vs design timing)? Attribute via per-thread
    CPU sampling at flip time, or audit OUR evf/sem/cond paths once more.
+   UPDATE 2026-10-16 evening: largely answered — the SEGV needed no flag writer at
+   all (thread-startup race, see SPEC frontier). Flag attribution still open but
+   no longer load-bearing for the SEGV.
 2. DONE 2026-10-16 — what pool check #1 (`0x16f3f50`) prepares: a render pool,
    two ~0x40000 allocs from the RenderAlloc arena (`0x48aee80`, names at
    `0x2a99ee0`), memory = direct type-0 400MB chunk, arena created by P1's
@@ -86,11 +89,16 @@ This file is the volatile part: where the live debugging stands.
    ends in heap abort) vs `check1 → … → TAIL-FAIL → fault` (bad run).
    Flaky leaf = arena commit path through OUR `sceKernelAllocate/Map/ReleaseDirectMemory`
    + `scePlayGoGetProgress` under concurrent init traffic.
+   UPDATE: SUPERSEDED — the failing leaf was G5 (`0xe97380` thread-pool create),
+   root-caused to the TCB-attach race and FIXED (create wrappers). The
+   direct-memory/commit path was exonerated along the way.
 3. Heap abort (second mode) is uninvestigated; our interposer (`tools/hostdbg`)
    found nothing of ours — suspect bbport/SDL/VMA side or fallout of (1).
    AUDIT 2026-10-16: HLE memory+sync exonerated (see SPEC frontier). B-flow reframed:
    `0x16f9144` (check-#1 fail slot) calls A itself — SEGV is check-#1's direct effect.
-   NEXT: loop UNPERTURBED runs (stdout alloc/map log + `BB_WAIT_LOG`) until a bad one;
-   diff the init interleaving vs a good run. 6 consecutive good runs 2026-10-16 evening
-   (bad mode not currently reproducing — observation perturbs: breakpoints slow the main
-   thread and let the writer win).
+   UPDATE 2026-10-16 evening: SEGV FIXED and moved out of this item — the abort is
+   now THE frontier (every run reaches it past render-init). NEXT: libSegFault
+   backtrace at the abort (worked before) to name the aborting component, then
+   drill there. 6 consecutive good runs 2026-10-16 evening were gdb-perturbed
+   (breakpoints slow the main thread and let the writer win); unperturbed runs
+   were 6/6 SEGV until the create-wrapper fix.

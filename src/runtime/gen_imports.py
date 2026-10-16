@@ -47,6 +47,15 @@ PENDING_NAMES = {
     "gmtime_s",
 }
 
+# Covered by bbport but routed to OUR wrappers anyway: thread creation must not
+# return before the child attached its TCB (bbport fills GuestThread.tcb
+# asynchronously in host_start; Ratchet's pool-create reads handle[0]
+# synchronously and treats NULL as failure -> render-init SEGV). See
+# resolve_copy.cpp (create_await_attach).
+COPY_OVERRIDE = {
+    "scePthreadCreate", "pthread_create", "pthread_create_name_np",
+}
+
 
 def registry_nids():
     """NIDs registered in bbport's vendored shadPS4 libs (multiline-safe)."""
@@ -92,6 +101,8 @@ def main():
         seen.add(nid)
         if func in PENDING_NAMES:
             verdict = "Pending"
+        elif func in COPY_OVERRIDE:
+            verdict = "Copy"  # covered, but needs our wrapper (see above)
         elif func in covered or nid.split("#")[0] in registry:
             verdict = "Forward"  # stock bbport runtime / bbgpu, zero changes
         elif prx in STUB_PRX or func in SOCKET_NAMES:

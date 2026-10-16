@@ -144,10 +144,12 @@ modes (see below); valgrind/ASan are unusable here (both break the <1TiB low-mem
 6. **Import-coverage gap: MEASURED (2026-10-16).** All 574 eboot imports (+87 linked-PRX
    extras, 661 total) resolved to names (`src/runtime/nid_table.txt`, via ShadPS4 `aerolib.inl`
    + ELF dynamic tables; `#suffixes` are packed lib/module IDs, not names).
-   Final distribution (`gen_imports.py` + `import_table.inc`): **Forward 471** (394 stock
+   Final distribution (`gen_imports.py` + `import_table.inc`): **Forward 468** (394 stock
    bbport tables via Bloodborne spellings + bbgpu registry as-is — zero changes),
-   **Stub 119**, **Copy 60** (20 already native, 32 routed bodies, 4 stateful pending,
-   plus PRX-extra trivia), **Research 5** (PlayGo, done), **Pending 6** (deliberate traps).
+   **Stub 119**, **Copy 63** (20 already native, 32 routed bodies, 4 stateful pending,
+   plus PRX-extra trivia, plus 3 thread-create wrappers: `scePthreadCreate`,
+   `pthread_create`, `pthread_create_name_np` — see frontier note below),
+   **Research 5** (PlayGo, done), **Pending 6** (deliberate traps).
    Layering rule (no rewrites): bbport `runtime_*.c` are compiled VERBATIM as the base layer;
    `rcps4_resolve` handles only the delta below and everything else falls through to
    bbport's `runtime_resolve` (same chaining pattern as `runtime.c` → … → `bbgpu_resolve`).
@@ -215,12 +217,17 @@ modes (see below); valgrind/ASan are unusable here (both break the <1TiB low-mem
   returns al). Arena memory = direct allocation type 0 (400MB @ offset 0; obj fields
   `+0x10=0x7fc00000` virtual / `+0x18=0x19000000` committed). Arena created by P1's gate check
   `0x179c5b0` (`AssetHeap`/`DDLHeap`/`DynamicHeap` setup) via `0xe4a6c0`. AUDIT 2026-10-16
-  (`runtime_memory.c`, `runtime_mutex.c`, `runtime_thread.c` attr/affinity): HLE EXONERATED —
-  locking disciplined (rwlock + thread-local depth, consistent lock order), opaque host-sized
-  sync handles (no guest-memory writes), attr/affinity recorded-not-enforced (infallible);
-  no races or spurious failure modes (one trivial leak: `place()` keeps the mapping when
-  `vma_insert` fails). Reframed by full B disasm: B's check-#1 fail slot (`0x16f9144`) CALLS A
-  (`0x16f8ec0`) itself — the SEGV is the single-threaded effect of check-#1 failing, not a
-  cross-thread mystery. Remaining suspects are game-side: non-atomic arena bump
-  (`add %ecx,0x18(%r12)` etc. under concurrent commits) + the flag/ready protocol. NEXT: catch
-  a bad run with zero-perturbation logs and diff the interleaving vs a good run.
+  (`runtime_memory.c`, `runtime_mutex.c`, `runtime_thread.c` attr/affinity): HLE memory+sync
+  EXONERATED (see above). ROOT-CAUSED + FIXED 2026-10-16 evening: the SEGV was a thread-startup
+  race in bbport's `create()` (`runtime_thread.c`): the GuestThread handle is published and
+  `create()` returns while the child still has to run `attach()` (which stores `t->tcb`, the
+  FIRST word of the handle). Ratchet's render-pool create (eboot `0xe9bd00`, reached from tail
+  gate G5 at `0x17010da`) reads handle[0] synchronously and treats NULL as failure → check #1
+  fails → B's fail slot (`0x16f9144`) calls A → nil SEGV at `0x16ee3aa`. Proven by 1-byte
+  flip-bisect (only the G5 flip converts SEGV→good) and by the fix. FIX (our layer, bbport
+  untouched): `scePthreadCreate`/`pthread_create`/`pthread_create_name_np` are now COPY with
+  wrappers (`resolve_copy.cpp: create_await_attach`) that yield until the child's TCB lands
+  (2s timeout falls back to stock behavior — never a regression). Result: 6/6 SEGV unperturbed
+  before → 3/3 past render-init after. Bloodborne never tripped because its engine never reads
+  the handle synchronously. New frontier: the host-heap abort right after (sysmodule loads +
+  50MB map, pre-first-submit) — untouched by this fix, investigated next.

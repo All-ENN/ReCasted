@@ -1,6 +1,7 @@
 #include "stub_extra.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,53 +11,90 @@ int32_t* runtime_errno();
 
 namespace rcps4::runtime {
 
-void stub_void() {}
+namespace {
+
+// RC_TRACE_STUB=1: log every stub call with the GUEST return address, so the
+// calling init site can be attributed offline (addr - 0x800000000 = eboot RVA).
+// Temporary init-path diagnosis; all logging is env-gated (zero cost otherwise).
+int stub_trace_on() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("RC_TRACE_STUB");
+        v = (e && e[0] == '1') ? 1 : 0;
+    }
+    return v;
+}
+#define STUB_HIT()                                                                          \
+    do {                                                                                    \
+        if (stub_trace_on()) {                                                              \
+            static unsigned n = 0;                                                          \
+            if (n++ < 2000) {                                                               \
+                fprintf(stderr, "RC stub %s from guest %p\n", __func__,                    \
+                        __builtin_return_address(0));                                       \
+            }                                                                               \
+        }                                                                                   \
+    } while (0)
+
+} // namespace
+
+void stub_void() { STUB_HIT(); }
 
 int stub_zero() {
+    STUB_HIT();
     return 0;
 }
 
 void* stub_null() {
+    STUB_HIT();
     return nullptr;
 }
 
 int stub_minus_one() {
+    STUB_HIT();
     return -1;
 }
 
 void stub_free(void* p) {
+    STUB_HIT();
     free(p);
 }
 
 int32_t stub_offline_net() {
+    STUB_HIT();
     *runtime_errno() = 101; // ENETUNREACH, same both OSs
     return -1;
 }
 
 int32_t stub_no_socket() {
+    STUB_HIT();
     *runtime_errno() = 97; // EAFNOSUPPORT
     return -1;
 }
 
 int32_t stub_signed_out() {
+    STUB_HIT();
     return (int32_t)0x80550006; // NP signed-out, games branch to offline path
 }
 
 void* stub_null_ntop() {
+    STUB_HIT();
     *runtime_errno() = 97;
     return nullptr;
 }
 
 int stub_zero_pton() {
+    STUB_HIT();
     *runtime_errno() = 22;
     return 0;
 }
 
 int32_t errdlg_update() {
+    STUB_HIT();
     return 3; // CommonDialog::Status::FINISHED
 }
 
 int32_t savedlg_getresult(void* result) {
+    STUB_HIT();
     // OrbisSaveDataDialogResult: {mode, result, buttonId, :32, dirName, param,
     // userData, reserved[32]} — 72 bytes total. USER_CANCELED is the safe answer:
     // the game dismisses without dereferencing dirName/param.

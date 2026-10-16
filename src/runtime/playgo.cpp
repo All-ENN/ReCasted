@@ -1,6 +1,8 @@
 #include "playgo.h"
 
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 extern "C" {
 int64_t runtime_file_open(const char* path, int flags, int mode);
@@ -88,6 +90,11 @@ int32_t playgo_get_progress(uint32_t handle, const uint16_t* ids, uint32_t n,
     }
     out->progress_size = 1;
     out->total_size = 1; // fully installed: progress >= total always holds
+    const char* e = getenv("RC_TRACE_STUB"); // same gate as stub call logging
+    if (e && e[0] == '1') {
+        fprintf(stderr, "RC stub playgo_get_progress n=%u from guest %p\n", n,
+                __builtin_return_address(0));
+    }
     return 0;
 }
 

@@ -1,15 +1,90 @@
 #include "resolve_copy.h"
 
+#include <cstdint>
 #include <cstring>
 #include <sched.h>
+#include <time.h>
 
 #include "posix_file.h"
 #include "rcps4_resolve.h" // kImports table for NID -> name
 #include "sync_extra.h"
 
+extern "C" {
+uintptr_t runtime_resolve(const char* name, int is_data);
+}
+
 namespace rcps4::runtime {
 
 namespace {
+
+// --- rcps4: thread-create must not return before the child attached its TCB.
+//
+// bbport publishes the GuestThread handle and returns from create() while the
+// child still has to run attach() (which stores t->tcb, the FIRST word of the
+// handle). Ratchet's render-pool create (eboot 0xe9bd00) reads handle[0]
+// synchronously right after creating and treats NULL as failure, which fails
+// render-init check #1 (0x16f3f50) -> B (0x16f8fb0) calls A (0x16f8ec0) ->
+// nil-struct SEGV at 0x16ee3aa. On the PS4 the TCB is valid at create-return;
+// wait for it here (bounded: attach is the child's first act, and on timeout
+// we fall back to stock behavior, never a regression).
+int32_t create_await_attach(int32_t r, void** out) {
+    if (r != 0 || !out || !*out) {
+        return r;
+    }
+    void* const* tcb = (void* const*)*out; // GuestThread.tcb, first word
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (__atomic_load_n(tcb, __ATOMIC_ACQUIRE) == nullptr) {
+        struct timespec t1;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        uint64_t ms = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000 +
+                      (uint64_t)(t1.tv_nsec - t0.tv_nsec) / 1000000;
+        if (ms > 2000) {
+            break;
+        }
+        sched_yield(); // let the child run attach()
+    }
+    return r;
+}
+
+using SceCreateFn = int32_t(void**, void**, void* (*)(void*), void*, const char*);
+using PosixCreateFn = int32_t(void**, void**, void* (*)(void*), void*);
+
+int32_t create_sce_wrap(void** out, void** attr, void* (*entry)(void*),
+                        void* arg, const char* name) {
+    static SceCreateFn* f = nullptr;
+    if (!f) {
+        f = (SceCreateFn*)runtime_resolve("6UgtwV+0zb4#p#J", 0); // stock spelling
+    }
+    if (!f) {
+        return (int32_t)0x80020016; // INVALID (unreachable: stock implements it)
+    }
+    return create_await_attach(f(out, attr, entry, arg, name), out);
+}
+
+int32_t create_posix_wrap(void** out, void** attr, void* (*entry)(void*),
+                          void* arg) {
+    static PosixCreateFn* f = nullptr;
+    if (!f) {
+        f = (PosixCreateFn*)runtime_resolve("OxhIB8LB-PQ#I#J", 0);
+    }
+    if (!f) {
+        return 22;
+    }
+    return create_await_attach(f(out, attr, entry, arg), out);
+}
+
+int32_t create_posix_name_wrap(void** out, void** attr, void* (*entry)(void*),
+                               void* arg, const char* name) {
+    static SceCreateFn* f = nullptr; // same arity as the sce create
+    if (!f) {
+        f = (SceCreateFn*)runtime_resolve("Jmi+9w9u0E4#I#J", 0);
+    }
+    if (!f) {
+        return 22;
+    }
+    return create_await_attach(f(out, attr, entry, arg, name), out);
+}
 
 // --- signature adapters (guest SysV == host SysV, only repacking) ---
 
@@ -59,8 +134,7 @@ struct Route {
 // NID spellings to import_names.inc upstream (one line each, implementations
 // exist but are static-unreachable today) or they get local mirrors.
 const Route kRoutes[] = {
-    {"open", (void*)&file_open},
-    {"read", (void*)&file_read},
+    {"open", (void*)&file_open},    {"read", (void*)&file_read},
     {"write", (void*)&file_write},
     {"close", (void*)&file_close},
     {"lseek", (void*)&file_lseek},
@@ -69,6 +143,9 @@ const Route kRoutes[] = {
     {"unlink", (void*)&file_unlink},
     {"select", (void*)&file_select},
     {"pthread_attr_setinheritsched", (void*)&attr_setinheritsched},
+    {"pthread_create", (void*)&create_posix_wrap},
+    {"pthread_create_name_np", (void*)&create_posix_name_wrap},
+    {"scePthreadCreate", (void*)&create_sce_wrap},
     {"pthread_setprio", (void*)&thread_setprio},
     {"pthread_setschedparam", (void*)&setschedparam_adapter},
     {"pthread_yield", (void*)&sched_yield_guest},
