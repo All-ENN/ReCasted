@@ -135,25 +135,27 @@ place, none committed — external/ is gitignored by design):
    includes are harmless. Cond-call logging in `src/runtime_mutex.c` added
    for the hang hunt, then REVERTED once the hang was understood.
 
-## Patch-hack status (flip7.bin, /tmp only — relevance UNPROVEN)
+## Patch-hack status (flip7.bin, /tmp only — BISECTED 2026-10-17)
 
 `flip7.bin` = 6× NOP over vault-loader `je` skips (0x1B5D943/96c/995/9f7/a20/a4e,
 ShadPS4's original targeted the 0x1B5D995 one for the new-game black screen)
-+ 1× je→jne at the 0x175d994 progress waiter. Neither the 1-je nor the 6-je
-runs unblocked the hang (it yielded only to the sem/errno fixes), so all 7 are
-suspected VESTIGIAL — but no clean A/B run without them has been done yet.
-Keep until that A/B (first: does boot reach menu without --patches?).
++ 1× je→jne at the 0x175d994 progress waiter. A/B 2026-10-17: `nop6.bin`
+(vault only, play17) HANGS before the level-loading screen; `waiter_only.bin`
+(waiter flip only, play18) reaches ingame — full Veldin renders, not just the
+garage. So the waiter flip is the load-bearing one; the 6 vault NOPs are
+VESTIGIAL for the new-game path (kept in flip7.bin until the waiter root cause
+is fixed, then drop them).
 
 ## Debts & next suspects (2026-10-16 night)
 
-- flip7.bin PATCHES ARE LOAD-BEARING (A/B 2026-10-16 night: boot without
-  --patches hangs on the black screen; with them it reaches menu/ingame).
-  Unbisected: the 6 vault-loader NOPs (0x1B5D943/96c/995/9f7/a20/a4e, force
-  asset-field loads on NULL lookup) vs the 0x175d994 waiter je→jne flip.
-  Root causes unknown: which asset lookup returns NULL (missing from our
-  TOC/DAG slice? then fix the slice, not the NOP!), and why the waiter spins
-  with ZF=1 on (0.0,-1.0) operands (single-stepped, CPU sane — open anomaly).
-  Do NOT drop the patches until both are root-caused.
+- waiter flip at 0x175d994 IS LOAD-BEARING (bisected 2026-10-17: nop6-only
+  hangs pre-loading-screen, waiter-only reaches full Veldin ingame); the 6
+  vault-loader NOPs (0x1B5D943/96c/995/9f7/a20/a4e) are VESTIGIAL for this path.
+  Root cause of the waiter spin still unknown: slot `0x1105d22efc` reads +0.0
+  vs const -1.0 yet ZF=1 after single-stepped vucomiss (CPU micro-test sane —
+  open anomaly). Do NOT drop the waiter flip until that is root-caused; DO
+  drop the vault NOPs once the waiter has a proper fix (shrink flip7.bin to
+  the 1-byte flip first).
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
 
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
