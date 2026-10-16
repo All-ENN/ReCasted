@@ -194,6 +194,17 @@ place, none committed — external/ is gitignored by design):
    Open: skybox test (camera up: dashes on pure sky => post/composite layer;
    clean sky => surface-level fog/SSAO/lighting), SSAO/shadow angle,
    compute lane-op lowering coverage.
+   GRID PAUSED 2026-10-17: ~12 theories eliminated (FSR, output dither,
+   MSAA, A2C-dir, denorm caps+emission, TAA-history, writelane 0/1/2, exec-hi,
+   resolve kill (pixel+compute, patch applied+verified), async-submit race,
+   uninit memory (zero_phys), noise.texture (path byte-exact; colorful
+   offline decode was a wrong-fmt guess — BC5 gives R=0/G=noise, game-declared
+   fmt rules at runtime anyway), output-space (scales with content)).
+   Standing: memtime-shader kills (000002/5/43/44, 4 driven runs), resolve+
+   pyramid dataflow trace, validation layers (not installed), smalltex infra
+   (vk_rasterizer RC_TRACE_SMALLTEX) banked for reuse. Pyramid builders
+   (cd7e7fc9/65d43c4f) inspected clean (plain sample/load/store, no lane ops).
+   Game fully playable; grid cosmetic. Resume on demand.
    KILL-RESOLVE TEST 2026-10-17: NEGATIVE — resolve shader neutralized
    in-memory (body[0]=s_endpgm via kill_resolve.bin: waiter flip + 0x2acbfa8),
    grid PERSISTS unchanged. Resolve shader innocent; all lane-op theories
