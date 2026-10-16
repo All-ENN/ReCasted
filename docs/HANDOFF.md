@@ -129,5 +129,54 @@ place, none committed — external/ is gitignored by design):
 2. `src/runtime_memory.c`: `pending[64]` → `pending[4096]` (GPU hook queue;
    Ratchet's bulk first-frame maps overflow 64).
 3. `gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h`:
+   `RecordChunk::Capacity` 128K → 8M (885K→1180K legit descriptor sets seen,
+   growing; Bloodborne never exceeds 128K). Oversize logging added for
+   diagnosis, then REMOVED (per-draw spam); the leftover execinfo/unistd
+   includes are harmless. Cond-call logging in `src/runtime_mutex.c` added
+   for the hang hunt, then REVERTED once the hang was understood.
+
+## Patch-hack status (flip7.bin, /tmp only — relevance UNPROVEN)
+
+`flip7.bin` = 6× NOP over vault-loader `je` skips (0x1B5D943/96c/995/9f7/a20/a4e,
+ShadPS4's original targeted the 0x1B5D995 one for the new-game black screen)
++ 1× je→jne at the 0x175d994 progress waiter. Neither the 1-je nor the 6-je
+runs unblocked the hang (it yielded only to the sem/errno fixes), so all 7 are
+suspected VESTIGIAL — but no clean A/B run without them has been done yet.
+Keep until that A/B (first: does boot reach menu without --patches?).
+
+## Debts & next suspects (2026-10-16 night)
+
+- dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
+  dispatch slots, but the TRUE root (why boot-time init stores NULL on ANV
+  despite valid queries) is unsolved; mixed-Hpp-layout theory documented in
+  SPEC. Revisit when touching libbbgpu builds.
+- libbbgpu built against /usr/include v341 while /usr/local has v365
+  (CMakeCache pins system FindVulkan); harmless today, fragile tomorrow.
+- SCHED_IDLE demotion of main (probe.c): experiment, never A/B tested;
+  may delay main past time-bounded events (suspect in one hang variant).
+  Revisit with a flag.
+- Cutscene auto-skips without user input (Tab not pressed): suspect our
+  auto-OK dialogs (errdlg FINISHED) or Bink-decoder fast path; save exists so
+  game continues. Low priority.
+- SSE4a emulator trap rate is low (<10M/run, only insertq #1 logged) — no
+  perf emergency; EXTRQ path never observed yet (edge semantics unverified).
+- If BB_UPSCALER=Off does NOT clear the fullscreen speckle: suspects are
+  (1) swapchain/output format + dither, (2) BC7/format decode of level
+  textures (menu/logo textures were correct), (3) missing mips (shimmer),
+  (4) TAA jitter without history, (5) INSERTQ edge semantics for non-L64/I48
+  sites corrupting vertex colors.
+
+Three minimal local-only changes in `external/bloodborne_pc` (all marked in
+place, none committed — external/ is gitignored by design):
+
+1. `src/import_names.inc` (+4 rows at end): Ratchet NID spellings for stock APIs
+   Bloodborne never imports — `w3PdaSTSwGE#p#k`/sceAudioOutOutputs,
+   `7jdAXK+2fMo#r#m`/sceAjmBatchJobRunSplitBufferRa,
+   `TywrFKCoLGY#K#L`/sceSaveDataInitialize3,
+   `0z45PIH+SNI#K#L`/sceSaveDataMount2. Lets `runtime_symbol()` match so our
+   symbol-forward in `resolve_copy.cpp` reaches the stock bodies.
+2. `src/runtime_memory.c`: `pending[64]` → `pending[4096]` (GPU hook queue;
+   Ratchet's bulk first-frame maps overflow 64).
+3. `gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h`:
    `RecordChunk::Capacity` 128K → 1M (Ratchet's first draws legitimately need
    more than 128K of RecordData; Bloodborne never exceeds it).
