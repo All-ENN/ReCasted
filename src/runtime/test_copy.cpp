@@ -72,9 +72,29 @@ using namespace rcps4::runtime;
 #include "resolve_copy.h"
 #include "resolve_stub.h"
 #include "resolve_adapt.h"
+#include "resolve_chain.h"
+#include "forward.h"
 #include "playgo.h"
 #include "rcps4_resolve.h"
 #include "stub_extra.h"
+
+// Fakes for the stock runtimes (test-only): sentinel addresses, arg recording.
+namespace {
+const char* g_last_rt_name = nullptr;
+int g_last_rt_data = -1;
+const char* g_last_gpu_name = nullptr;
+}
+extern "C" {
+uintptr_t runtime_resolve(const char* name, int is_data) {
+    g_last_rt_name = name;
+    g_last_rt_data = is_data;
+    return (name && strstr(name, "BOGUS")) ? 0 : 0x1000;
+}
+uintptr_t bbgpu_resolve(const char* name) {
+    g_last_gpu_name = name;
+    return (name && strstr(name, "BOGUS")) ? 0 : 0x2000;
+}
+}
 
 static void* setter(void* h) {
     usleep(20000);
@@ -214,8 +234,7 @@ int main() {
         }
     }
 
-    // ADAPT/Research: 5 PlayGo names resolve with real fully-installed semantics.
-    // Synthetic chunk.dat (count=5) stands in for the game file (test fake roots
+    // ADAPT/Research: 5 PlayGo names resolve with real fully-installed semantics.    // Synthetic chunk.dat (count=5) stands in for the game file (test fake roots
     // /app0 at /tmp/opencode/app0).
     {
         char cmd[256];
@@ -246,6 +265,43 @@ int main() {
         assert(playgo_prefetch(1, ok_ids, 2, 3) == 0);
         assert(playgo_prefetch(1, ok_ids, 2, 9) == (int32_t)0x80B20010);
         assert(playgo_close(1) == 0 && playgo_terminate() == 0);
+    }
+
+    // Loader chain order: ours -> stock(runtime_resolve, translated key) ->
+    // bbgpu (key as-is) -> 0.
+    {
+        const char* copy_nid = nullptr;    // routed COPY body
+        const char* fwd_nid = nullptr;     // Forward WITH bbkey
+        const char* direct_nid = nullptr;  // Forward WITHOUT bbkey (GPU registry)
+        for (unsigned i = 0; i < kImportCount; ++i) {
+            if (!copy_nid && kImports[i].verdict == Verdict::Copy &&
+                resolve_copy(kImports[i].nid)) {
+                copy_nid = kImports[i].nid;
+            }
+            if (!fwd_nid && kImports[i].verdict == Verdict::Forward &&
+                rcps4_forward_key(kImports[i].nid)) {
+                fwd_nid = kImports[i].nid;
+            }
+            if (!direct_nid && kImports[i].verdict == Verdict::Forward &&
+                !rcps4_forward_key(kImports[i].nid)) {
+                direct_nid = kImports[i].nid;
+            }
+        }
+        assert(copy_nid && fwd_nid && direct_nid);
+        g_last_rt_name = g_last_gpu_name = nullptr;
+        assert(::rcps4_loader_resolve(copy_nid, 0) != 0);
+        assert(!g_last_rt_name && !g_last_gpu_name); // ours first, stocks untouched
+        g_last_rt_name = g_last_gpu_name = nullptr;
+        g_last_rt_data = -1;
+        assert(::rcps4_loader_resolve(fwd_nid, 1) == 0x1000);
+        assert(g_last_rt_name && !strcmp(g_last_rt_name, rcps4_forward_key(fwd_nid)));
+        assert(g_last_rt_data == 1 && !g_last_gpu_name);
+        g_last_rt_name = g_last_gpu_name = nullptr;
+        assert(::rcps4_loader_resolve(direct_nid, 0) == 0x2000);
+        assert(!g_last_rt_name && g_last_gpu_name && !strcmp(g_last_gpu_name, direct_nid));
+        g_last_rt_name = g_last_gpu_name = nullptr;
+        assert(::rcps4_loader_resolve("BOGUS#x#y", 0) == 0);
+        assert(g_last_gpu_name); // fell through to the end
     }
 
     printf("test_copy: ALL OK\n");
