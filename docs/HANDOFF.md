@@ -183,6 +183,13 @@ place, none committed — external/ is gitignored by design):
    (unifies hologram-ray NaN + grid; NaN mechanism unknown), or shader Bayer
    stipple with broken amplitude. Discriminator: grid on LOADING screens
    (no 3D) => output-side; clean => scene-side.
+   KILL-RESOLVE TEST 2026-10-17: NEGATIVE — resolve shader neutralized
+   in-memory (body[0]=s_endpgm via kill_resolve.bin: waiter flip + 0x2acbfa8),
+   grid PERSISTS unchanged. Resolve shader innocent; all lane-op theories
+   dead with it. Per user: lower-level problem. Established grid facts:
+   3D-scene-only (loading/Bink/UI/splash clean), fullscreen, pre-UI,
+   shimmering, black dashes ~8px rows, never converges when still,
+   scales with frame content, independent of FSR/upscaler/writelane/HI.
    => output-space. Side note (user): no compile stutter vs ShadPS4 here —
    our async pipeline path outpaces it on this title. Note: no disk
    shader cache — every run recompiles all pipelines from scratch (cold
