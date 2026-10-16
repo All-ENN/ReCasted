@@ -177,6 +177,15 @@ is fixed, then drop them).
   unblocked by writing 0x75 over 0x175d994 via gdb (je→jne in place) — it went
   on to loading + ingame rendering (insertq hot loop) with sound. The waiter
   flip is sufficient AND necessary, applied even post-hoc.
+  KICK PATH MAPPED 2026-10-17 (static): 0x80179cd80-family are thin wrappers
+  (queue obj 0x8048b0320/358) over lock-free ring push 0x800e4b8b0/0x800e4ba30
+  (pure atomics, pow2 masking). Only 2 calls in path: 0x800e9b080 =
+  sceKernelMunmap trim-helper (checked, logs on 0x80020016) and 0x800e9ae10 =
+  arena reserve via sceKernelAllocateDirectMemory/MapDirectMemory. NO Sony
+  sync wakeup in the push path — workers park in OUR cond_wait, so the signal
+  comes from elsewhere (or never). Next: env-gated cond wait/signal logging
+  (handle + guest RA) + one loading run to see which cond the 8 Job Threads
+  sleep on and whether it is ever signaled.
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
 
 - dispatch refill poller (`dispatch_refill.cpp`): works around NULL EXT
