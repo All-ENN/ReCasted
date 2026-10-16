@@ -165,7 +165,16 @@ place, none committed — external/ is gitignored by design):
    — stability + grid verdict in one run.
    RESULT 2026-10-17: play28 (HI=1, same config) SURVIVED transitions —
    roulette confirmed, HI exonerated (no SPIR-V/validation complaints in any
-   log). Grid verdict with HI still open (awaiting screenshot). Note: no disk
+   log). Grid verdict with HI still open (awaiting screenshot).
+   HI RESULT 2026-10-17: grid IDENTICAL with HI=1 — exec-divergence theory
+   DEAD. Combined with identical modes 0/1/2: the grid is INDEPENDENT of all
+   lane-op lowering (writelane value, exec-hi fabrication all no-ops).
+   PIVOT: 8px-period pattern points at SHADER-COMPUTED ordered dither/stipple
+   (uv-based Bayer, animated) in a fullscreen post shader, not lane ops.
+   Discriminator: resolution test (1280x720 output + restart + vista shot)
+   — pitch scales with res => target-space shader pattern; fixed 8px screen
+   => output-space. Side note (user): no compile stutter vs ShadPS4 here —
+   our async pipeline path outpaces it on this title. Note: no disk
    shader cache — every run recompiles all pipelines from scratch (cold
    cache), which is also why run timing (and the roulette) varies.
    (no HI) will tell HI-caused vs pre-existing. Note: R&C transition crashes
