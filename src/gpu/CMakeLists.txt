@@ -26,14 +26,11 @@ find_package(Zydis REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 find_program(GLSLANG_COMPILER NAMES glslang glslangValidator REQUIRED)
 
-set(GR2 "${CMAKE_CURRENT_SOURCE_DIR}/../../external/shadPS4-GR2fork-EXODUS")
-set(BB "${CMAKE_CURRENT_SOURCE_DIR}/../../external/bloodborne_pc")
-
 set(SIRIT_USE_SYSTEM_SPIRV_HEADERS OFF CACHE BOOL "" FORCE)
-add_subdirectory(${BB}/gpu/third_party/sirit ${CMAKE_CURRENT_BINARY_DIR}/sirit EXCLUDE_FROM_ALL)
+add_subdirectory(third_party/sirit ${CMAKE_CURRENT_BINARY_DIR}/sirit EXCLUDE_FROM_ALL)
 
 # Host shaders compilation
-set(SHADER_SRC ${GR2}/src/video_core/host_shaders)
+set(SHADER_SRC ${CMAKE_CURRENT_SOURCE_DIR}/video_core/host_shaders)
 set(SHADER_INCLUDE ${CMAKE_CURRENT_BINARY_DIR}/include)
 set(SHADER_DIR ${SHADER_INCLUDE}/video_core/host_shaders)
 set(SHADER_HEADERS "")
@@ -65,28 +62,28 @@ foreach(BPP IN ITEMS 8 16 32 64 96 128)
 endforeach()
 add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS})
 
-file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS ${GR2}/src/video_core/*.cpp)
-file(GLOB_RECURSE RECOMPILER CONFIGURE_DEPENDS ${GR2}/src/shader_recompiler/*.cpp)
+file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/video_core/*.cpp)
+file(GLOB_RECURSE RECOMPILER CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shader_recompiler/*.cpp)
 list(FILTER VIDEO_CORE EXCLUDE REGEX "renderdoc\\.cpp$")
 list(FILTER VIDEO_CORE EXCLUDE REGEX "vk_presenter\\.cpp$")
 
 set(COMMON
-    ${GR2}/src/common/decoder.cpp
-    ${GR2}/src/common/error.cpp
-    ${GR2}/src/common/io_file.cpp
-    ${GR2}/src/common/native_clock.cpp
-    ${GR2}/src/common/number_utils.cpp
-    ${GR2}/src/common/path_util.cpp
-    ${GR2}/src/common/rdtsc.cpp
-    ${GR2}/src/common/spin_lock.cpp
-    ${GR2}/src/common/recursive_lock.cpp
-    ${GR2}/src/common/string_util.cpp
-    ${GR2}/src/common/thread.cpp
-    ${GR2}/src/common/signal_context.cpp
-    ${GR2}/src/common/slot_vector.cpp
+    common/decoder.cpp
+    common/error.cpp
+    common/io_file.cpp
+    common/native_clock.cpp
+    common/number_utils.cpp
+    common/path_util.cpp
+    common/rdtsc.cpp
+    common/spin_lock.cpp
+    common/recursive_lock.cpp
+    common/string_util.cpp
+    common/thread.cpp
+    common/signal_context.cpp
+    common/slot_vector.cpp
 )
 
-file(GLOB AVPLAYER CONFIGURE_DEPENDS ${GR2}/src/core/libraries/avplayer/*.cpp)
+file(GLOB AVPLAYER CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/core/libraries/avplayer/*.cpp)
 
 set(SHIM_SOURCES
     rcgpu.cpp
@@ -105,10 +102,10 @@ add_library(rcgpu SHARED
     ${COMMON}
     ${SHIM_SOURCES}
     ${AVPLAYER}
-    ${GR2}/src/core/libraries/gnmdriver/gnmdriver.cpp
-    ${GR2}/src/core/libraries/videoout/driver.cpp
-    ${GR2}/src/core/libraries/videoout/video_out.cpp
-    ${GR2}/src/core/libraries/videodec/video_utils.cpp
+    core/libraries/gnmdriver/gnmdriver.cpp
+    core/libraries/videoout/driver.cpp
+    core/libraries/videoout/video_out.cpp
+    core/libraries/videodec/video_utils.cpp
 )
 
 add_dependencies(rcgpu host_shaders)
@@ -117,11 +114,8 @@ target_include_directories(rcgpu PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/shim
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${SHADER_INCLUDE}
-    ${GR2}
-    ${GR2}/src
-    ${GR2}/externals/gcn/include
-    ${BB}/gpu/third_party/half/include
-    ${BB}/gpu/third_party/imgui
+    ${CMAKE_CURRENT_SOURCE_DIR}/externals/gcn/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/half/include
 )
 
 target_compile_definitions(rcgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
