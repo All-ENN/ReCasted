@@ -96,7 +96,8 @@ struct Image : public Common::LRUNode<> {
     Image& operator=(Image&&) = delete;
 
     bool Overlaps(VAddr addr, size_t size) const noexcept {
-        return info.guest_address < (addr + size) && addr < (info.guest_address + info.guest_size);
+        const u32 effective_size = mapped_size ? mapped_size : info.guest_size;
+        return info.guest_address < (addr + size) && addr < (info.guest_address + effective_size);
     }
 
     vk::Image GetImage() const {
@@ -187,6 +188,7 @@ public:
     vk::ImageAspectFlags aspect_mask = vk::ImageAspectFlagBits::eColor;
     vk::SampleCountFlags supported_samples = vk::SampleCountFlagBits::e1;
     ImageFlagBits flags = ImageFlagBits::Dirty;
+    u32 mapped_size = 0;
     VAddr track_addr = 0;
     VAddr track_addr_end = 0;
 

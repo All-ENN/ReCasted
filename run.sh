@@ -3,8 +3,10 @@ set -e
 ROOT="$(cd -- "$(dirname -- "$0")" && pwd)"
 export SDL_JOYSTICK_HIDAPI=0
 export RC_SCHED_IDLE=0
-export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-x11}"
-export RC_RENDERDOC="${RC_RENDERDOC:-1}"
+export RC_RENDERDOC="${RC_RENDERDOC:-0}"
+if [ "$RC_RENDERDOC" = "1" ]; then
+    export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-x11}"
+fi
 
 CMD=("$ROOT/out/rcps4-build/rcps4-gpu" \
     "$ROOT/out/rcps4-build/boot-linked.bin" \

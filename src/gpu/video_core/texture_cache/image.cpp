@@ -10,6 +10,7 @@
 #include "video_core/skipcache/skipcache.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "core/memory.h"
 
 #include <vk_mem_alloc.h>
 
@@ -136,6 +137,12 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     : runtime{&runtime_}, slot_image_views{&slot_image_views_}, info{info_} {
     if (info.pixel_format == vk::Format::eUndefined) {
         return;
+    }
+
+    auto* mem = Core::Memory::Instance();
+    mapped_size = mem ? mem->ClampRangeSize(info.guest_address, info.guest_size) : info.guest_size;
+    if (mapped_size == 0) {
+        mapped_size = info.guest_size;
     }
 
     image_uid = global_image_uid.Next();

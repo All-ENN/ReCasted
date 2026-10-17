@@ -297,7 +297,8 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     if (image.cpu_hash == 0) {
         // Initialize hash
         const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-        image.cpu_hash = XXH3_64bits(addr, image.info.guest_size);
+        const auto hash_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+        image.cpu_hash = XXH3_64bits(addr, hash_size);
     }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     image.MarkFastStateDirty();
@@ -331,7 +332,8 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
         std::scoped_lock lk{image.mutex};
 
         const auto image_begin = image.info.guest_address;
-        const auto image_end = image.info.guest_address + image.info.guest_size;
+        const auto eff_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+        const auto image_end = image.info.guest_address + eff_size;
         if (image.Overlaps(addr, size)) {
             // Modified region overlaps image, so the image was definitely accessed by this fault.
             // Untrack the image, so that the range is unprotected and the guest can write freely.
@@ -383,7 +385,8 @@ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
             // Read backing pages directly, without faulting through the guest readback path.
             // An unavailable baseline keeps the conservative GC behavior.
             const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-            image.gpu_hash = XXH3_64bits(addr, image.info.guest_size);
+            const auto hash_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+            image.gpu_hash = XXH3_64bits(addr, hash_size);
         }
         std::scoped_lock lk{image.mutex};
         image.flags |= ImageFlagBits::MaybeGpuDirty;
@@ -1407,7 +1410,8 @@ void TextureCache::UpdateImageSlow(ImageId image_id, u64 now_tick) {
     // paths hold while they mark the image dirty, so no dirty mark is overwritten.
     const auto tracked_ok = [&] {
         const VAddr begin = image.info.guest_address;
-        const VAddr end = begin + image.info.guest_size;
+        const auto track_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+        const VAddr end = begin + track_size;
         return !image.IsUntracked() && begin == image.track_addr && end == image.track_addr_end;
     };
     {
@@ -1757,12 +1761,13 @@ void TextureCache::RegisterImage(ImageId image_id) {
         .resources = image.info.resources,
         .size = image.info.size,
     };
+    const u32 reg_size = image.mapped_size ? image.mapped_size : info.guest_size;
     {
         // The coverage bit precedes the page table entry, which the unlocked
         // fault probe relies on.
         std::scoped_lock lk{cover_mutex_};
-        CoverSet(info.guest_address, info.guest_size);
-        ForEachPage(info.guest_address, info.guest_size, [this, image_id, info](u64 page) {
+        CoverSet(info.guest_address, reg_size);
+        ForEachPage(info.guest_address, reg_size, [this, image_id, info](u64 page) {
             page_table[page].entries.emplace_back(BucketEntry{
                 .key = u32(info.guest_address >> 8),
                 .size = info.guest_size,
@@ -1784,9 +1789,10 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     image.memory_usage_counter = nullptr;
     image_lru_cache.Free(image);
     total_used_memory -= Common::AlignUp(image.SizeBytes(), 1024);
+    const u32 reg_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
     {
         std::scoped_lock lk{cover_mutex_};
-        ForEachPage(image.info.guest_address, image.info.guest_size, [this, image_id](u64 page) {
+        ForEachPage(image.info.guest_address, reg_size, [this, image_id](u64 page) {
             const auto page_it = page_table.find(page);
             ASSERT_MSG(page_it, "Unregistering unregistered page={:#x}", page << Traits::PAGE_BITS);
             auto& entries = page_it->entries;
@@ -1795,7 +1801,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
                        page << Traits::PAGE_BITS);
             entries.erase(vector_it);
         });
-        CoverRecompute(image.info.guest_address, image.info.guest_size);
+        CoverRecompute(image.info.guest_address, reg_size);
     }
     if (findimg_range_inval) {
         InvalidateMemoForImage(image.info);
@@ -1888,14 +1894,15 @@ void TextureCache::TrackImage(ImageId image_id) {
         return;
     }
     const auto image_begin = image.info.guest_address;
-    const auto image_end = image.info.guest_address + image.info.guest_size;
+    const auto track_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+    const auto image_end = image_begin + track_size;
     if (image_begin == image.track_addr && image_end == image.track_addr_end) {
         return;
     }
 
     std::scoped_lock lk{image.mutex};
     if (image.IsUntracked()) {
-        page_manager.UpdatePageWatchers(image_begin, image.info.guest_size, PageOp::Track);
+        page_manager.UpdatePageWatchers(image_begin, track_size, PageOp::Track);
     } else {
         if (image_begin < image.track_addr) {
             page_manager.UpdatePageWatchers(image_begin, image.track_addr - image_begin,
@@ -1948,7 +1955,8 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
 void TextureCache::UntrackImageTail(ImageId image_id) {
     auto& image = slot_images[image_id];
     image.MarkFastStateDirty();
-    const auto image_end = image.info.guest_address + image.info.guest_size;
+    const auto track_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+    const auto image_end = image.info.guest_address + track_size;
     if (image.IsUntracked() || image.track_addr_end < image_end) {
         return;
     }
@@ -2072,7 +2080,8 @@ void TextureCache::GarbageCollectImages() {
         for (const auto& image_id : maybe_download) {
             const auto& image = slot_images[image_id];
             const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-            const u64 hash = XXH3_64bits(addr, image.info.guest_size);
+            const auto hash_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+            const u64 hash = XXH3_64bits(addr, hash_size);
             if (image.gpu_hash == hash) {
                 download_queue.push_back(image_id);
             } else {

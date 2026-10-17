@@ -3102,6 +3102,17 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
     return true;
 }
 
+bool Rasterizer::QueryMappedRange(VAddr addr, VAddr& lo, VAddr& hi) {
+    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    const auto it = mapped_ranges.find(addr);
+    if (it == mapped_ranges.end()) {
+        return false;
+    }
+    lo = it->lower();
+    hi = it->upper();
+    return true;
+}
+
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
     {
         std::scoped_lock lock{mapped_ranges_mutex};

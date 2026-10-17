@@ -130,6 +130,8 @@ public:
         }
     }
 
+    bool QueryMappedRange(VAddr addr, VAddr& lo, VAddr& hi);
+
     std::thread::id GetGpuCommandProcessorThread();
 #ifdef __linux__
     u32 GetGpuCommandProcessorThreadId();

@@ -72,18 +72,22 @@ struct PageManager::Impl {
             if (update_read) {
                 if (read_op == PageOp::Track) {
                     ASSERT_MSG(num_read_watchers == 0, "Too many watchers");
+                    num_read_watchers += 1;
                 } else if (read_op == PageOp::Untrack) {
-                    ASSERT_MSG(num_read_watchers > 0, "Not enough watchers");
+                    if (num_read_watchers > 0) {
+                        num_read_watchers -= 1;
+                    }
                 }
-                num_read_watchers += std::to_underlying(read_op);
             }
             if (update_write) {
                 if (write_op == PageOp::Track) {
                     ASSERT_MSG(num_write_watchers < 255, "Too many watchers");
+                    num_write_watchers += 1;
                 } else if (write_op == PageOp::Untrack) {
-                    ASSERT_MSG(num_write_watchers > 0, "Not enough watchers");
+                    if (num_write_watchers > 0) {
+                        num_write_watchers -= 1;
+                    }
                 }
-                num_write_watchers += std::to_underlying(write_op);
             }
             return Perms();
         }
@@ -145,9 +149,9 @@ struct PageManager::Impl {
         const u64 aligned_addr = page_start << PM_PAGE_BITS;
         const u64 aligned_end = page_end << PM_PAGE_BITS;
         if (!rasterizer->IsMapped(aligned_addr, aligned_end - aligned_addr)) {
-            LOG_WARNING(Render,
-                        "Tracking memory region {:#x} - {:#x} which is not fully GPU mapped.",
-                        aligned_addr, aligned_end);
+            LOG_DEBUG(Render,
+                      "Tracking memory region {:#x} - {:#x} which is not fully GPU mapped.",
+                      aligned_addr, aligned_end);
             EnsurePages(aligned_addr, aligned_end);
         }
 
@@ -438,7 +442,15 @@ struct SignalImpl : public PageManager::Impl {
         auto& impl = memory->GetAddressSpace();
         ASSERT_MSG(perms != Core::MemoryPermission::Write,
                    "Attempted to protect region as write-only which is not a valid permission");
-        impl.Protect(address, size, perms);
+        if (perms == Core::MemoryPermission::ReadWrite) {
+            impl.Protect(address, size, perms);
+        } else {
+            rasterizer->ForEachMappedRangeInRange(address, size, [&](const auto& mapped_range) {
+                const auto m_addr = mapped_range.lower();
+                const auto m_size = mapped_range.upper() - m_addr;
+                impl.Protect(m_addr, m_size, perms);
+            });
+        }
     }
 
     static bool GuestFaultSignalHandler(void* context, void* fault_address) {
