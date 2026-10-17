@@ -313,6 +313,166 @@ static int emulate_sse4a(ucontext_t *uc, uintptr_t rip) {
     }
     return 1;
 }
+#ifndef bit_SSE4a
+#define bit_SSE4a (1 << 6)
+#endif
+/* rcps4: AOT SSE4a patcher for Intel CPUs.
+ * AMD Jaguar code in PS4 binaries contains insertq instructions (e.g. 5 instances
+ * in R&C) that cause continuous SIGILL trap storms (~1.9M traps/sec) on Intel CPUs.
+ * This AOT patcher finds them in executable segments and rewrites them into near jumps
+ * to native trampolines using pinsrq and integer bit manipulation, preserving all host
+ * registers, flags, and SysV AMD64 Red Zone. */
+static void patch_sse4a(unsigned char *image, size_t size, Segment *segments, uint64_t ns,
+                        unsigned char *tramp_buf, size_t tramp_cap) {
+    unsigned a, b, c, d;
+    int has_sse4a = 0;
+    if (__get_cpuid(0x80000001u, &a, &b, &c, &d)) has_sse4a = (c & bit_SSE4a) != 0;
+    const char *env = getenv("RC_PATCH_SSE4A");
+    if (env) {
+        if (!strcmp(env, "0")) return;
+        if (!strcmp(env, "1")) has_sse4a = 0;
+    }
+    if (has_sse4a) {
+        printf("AOT SSE4a: host CPU has native SSE4a; skipping patching.\n");
+        return;
+    }
+
+    size_t tramp_offset = 0;
+    unsigned long long patch_count = 0;
+
+    for (uint64_t s = 0; s < ns; ++s) {
+        if (!(segments[s].flags & 1)) continue; /* executable segments only */
+        uint64_t seg_start = segments[s].address;
+        uint64_t seg_end = seg_start + segments[s].size;
+        if (seg_end > size) seg_end = size;
+        if (seg_start >= seg_end) continue;
+
+        for (uint64_t off = seg_start; off + 6 <= seg_end; ++off) {
+            unsigned char *p = image + off;
+            int rex = 0;
+            if (*p >= 0x40 && *p <= 0x4f) {
+                rex = *p++;
+                if (off + 7 > seg_end) continue;
+            }
+            if (p[0] != 0xf2 || p[1] != 0x0f || p[2] != 0x78) continue;
+            unsigned modrm = p[3];
+            int mod = modrm >> 6;
+            if (mod != 3) continue; /* register-to-register only */
+
+            int reg = ((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0);
+            int rm = (modrm & 7) | ((rex & 1) ? 8 : 0);
+            unsigned len = p[4] & 63;
+            unsigned idx = p[5] & 63;
+            if (!len) len = 64;
+
+            size_t inst_len = (p + 6) - (image + off);
+            if (inst_len < 5) continue;
+
+            if (tramp_offset + 128 > tramp_cap) {
+                fail("AOT SSE4a trampoline buffer exhausted");
+            }
+
+            unsigned char *t = tramp_buf + tramp_offset;
+            uintptr_t t_addr = (uintptr_t)t;
+            uintptr_t guest_inst = (uintptr_t)(image + off);
+            uintptr_t ret_addr = guest_inst + inst_len;
+
+            int64_t rel_to_tramp = (int64_t)t_addr - (int64_t)(guest_inst + 5);
+            if (rel_to_tramp < INT32_MIN || rel_to_tramp > INT32_MAX) {
+                fail("AOT SSE4a trampoline jump out of 32-bit range");
+            }
+
+            unsigned char *out = t;
+            /* lea rsp, [rsp - 128] */
+            *out++ = 0x48; *out++ = 0x8d; *out++ = 0x64; *out++ = 0x24; *out++ = 0x80;
+            /* pushfq */
+            *out++ = 0x9c;
+            /* push rax; push rcx; push rdx */
+            *out++ = 0x50; *out++ = 0x51; *out++ = 0x52;
+
+            /* movq rax, xmm_dst: 66 [REX.W] 0F 7E /r */
+            *out++ = 0x66;
+            *out++ = 0x48 | ((reg >= 8) ? 4 : 0);
+            *out++ = 0x0f; *out++ = 0x7e;
+            *out++ = 0xc0 | ((reg & 7) << 3); /* rax is 0 */
+
+            /* movq rcx, xmm_src: 66 [REX.W] 0F 7E /r */
+            *out++ = 0x66;
+            *out++ = 0x48 | ((rm >= 8) ? 4 : 0);
+            *out++ = 0x0f; *out++ = 0x7e;
+            *out++ = 0xc1 | ((rm & 7) << 3); /* rcx is 1 */
+
+            uint64_t mask = (len == 64) ? ~0ULL : ((1ULL << len) - 1ULL);
+            /* movabs rdx, mask: 48 ba <8 bytes> */
+            *out++ = 0x48; *out++ = 0xba;
+            memcpy(out, &mask, 8); out += 8;
+
+            /* and rcx, rdx: 48 21 d1 */
+            *out++ = 0x48; *out++ = 0x21; *out++ = 0xd1;
+
+            if (idx > 0) {
+                /* shl rcx, idx: 48 c1 e1 <idx> */
+                *out++ = 0x48; *out++ = 0xc1; *out++ = 0xe1; *out++ = (unsigned char)idx;
+            }
+
+            uint64_t keep_mask = ~(mask << idx);
+            /* movabs rdx, keep_mask: 48 ba <8 bytes> */
+            *out++ = 0x48; *out++ = 0xba;
+            memcpy(out, &keep_mask, 8); out += 8;
+
+            /* and rax, rdx: 48 21 d0 */
+            *out++ = 0x48; *out++ = 0x21; *out++ = 0xd0;
+
+            /* or rax, rcx: 48 09 c8 */
+            *out++ = 0x48; *out++ = 0x09; *out++ = 0xc8;
+
+            /* pinsrq xmm_dst, rax, 0: 66 [REX.W] 0F 3A 22 /r 00 */
+            *out++ = 0x66;
+            *out++ = 0x48 | ((reg >= 8) ? 4 : 0);
+            *out++ = 0x0f; *out++ = 0x3a; *out++ = 0x22;
+            *out++ = 0xc0 | ((reg & 7) << 3);
+            *out++ = 0x00;
+
+            /* pop rdx; pop rcx; pop rax */
+            *out++ = 0x5a; *out++ = 0x59; *out++ = 0x58;
+            /* popfq */
+            *out++ = 0x9d;
+            /* lea rsp, [rsp + 128] */
+            *out++ = 0x48; *out++ = 0x8d; *out++ = 0xa4; *out++ = 0x24;
+            *out++ = 0x80; *out++ = 0x00; *out++ = 0x00; *out++ = 0x00;
+
+            /* jmp ret_addr (rel32): e9 <rel32> */
+            uintptr_t curr_jmp = (uintptr_t)out;
+            int64_t rel_ret = (int64_t)ret_addr - (int64_t)(curr_jmp + 5);
+            if (rel_ret < INT32_MIN || rel_ret > INT32_MAX) {
+                fail("AOT SSE4a return jump out of 32-bit range");
+            }
+            int32_t rel_ret32 = (int32_t)rel_ret;
+            *out++ = 0xe9;
+            memcpy(out, &rel_ret32, 4); out += 4;
+
+            tramp_offset += (out - t);
+
+            /* Overwrite original instruction at image + off:
+             * e9 <rel32> followed by NOPs (0x90) */
+            int32_t rel_patch = (int32_t)rel_to_tramp;
+            unsigned char *patch_dst = image + off;
+            patch_dst[0] = 0xe9;
+            memcpy(patch_dst + 1, &rel_patch, 4);
+            for (size_t n = 5; n < inst_len; ++n) {
+                patch_dst[n] = 0x90;
+            }
+
+            patch_count++;
+            printf("AOT SSE4a patch #%llu: insertq xmm%d, xmm%d, %u, %u at image +0x%lx (trampoline +0x%lx)\n",
+                   patch_count, reg, rm, len, idx, (unsigned long)off, (unsigned long)(t - tramp_buf));
+
+            off += inst_len - 1;
+        }
+    }
+    printf("AOT SSE4a patching complete: %llu instructions patched, %zu bytes trampolines generated\n",
+           patch_count, tramp_offset);
+}
 static void fault(int sig, siginfo_t *info, void *context) {
     /* rcps4: AMD SSE4a faults resume here (probe.c emulation above). */
     if (sig == SIGILL) {
@@ -740,6 +900,8 @@ int main(int argc, char **argv) {
     unsigned char *traps = allocate(round_page((import_count + 1) * 32));
     unsigned char *data_traps = allocate((import_count + 1) * page_size);
     protect(data_traps, (import_count + 1) * page_size, 0);
+    size_t sse4a_tramp_cap = page_size;
+    unsigned char *sse4a_trampolines = allocate(sse4a_tramp_cap);
     for (uint64_t i = 0; i < import_count; ++i) {
         unsigned char *t = traps + i * 32;
         /* SysV: mov edi, index; movabs rax, handler; jmp rax. No fake return values. */
@@ -768,6 +930,8 @@ int main(int argc, char **argv) {
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
     if (!cpu_only) bbgpu_patch_image(image, size);
+    patch_sse4a(image, size, segments, ns, sse4a_trampolines, sse4a_tramp_cap);
+    protect(sse4a_trampolines, sse4a_tramp_cap, 5);
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;

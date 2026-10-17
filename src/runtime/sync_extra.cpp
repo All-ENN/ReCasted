@@ -61,8 +61,10 @@ void apply_clear(Flag* f, uint64_t want, uint32_t mode) {
 void wake_all(Flag* f) {
     for (Waiter* w = f->waiters; w; w = w->next) {
         if (!w->done && satisfied(f->bits, w->bits, w->mode)) {
+            if (w->result) {
+                *w->result = f->bits;
+            }
             apply_clear(f, w->bits, w->mode);
-            *w->result = f->bits;
             w->done = true;
             pthread_cond_signal(&w->cond);
             if (f->single) {
@@ -75,8 +77,10 @@ void wake_all(Flag* f) {
 int32_t wait_locked(Flag* f, uint64_t bits, uint32_t mode, uint64_t* result,
                     const uint32_t* timeout_us) {
     if (satisfied(f->bits, bits, mode)) {
+        if (result) {
+            *result = f->bits;
+        }
         apply_clear(f, bits, mode);
-        *result = f->bits;
         return 0;
     }
     Waiter w;
@@ -111,6 +115,10 @@ int32_t wait_locked(Flag* f, uint64_t bits, uint32_t mode, uint64_t* result,
             if (*link) {
                 *link = w.next;
             }
+            if (result) {
+                *result = f->bits;
+            }
+            pthread_cond_destroy(&w.cond);
             // rcps4: FreeBSD ETIMEDOUT is 60 (not Linux 110/62); the game
             // reads it back via __error() after timeouts, so set it too.
             *runtime_errno() = runtime_guest_errno(ETIMEDOUT);
@@ -125,6 +133,7 @@ int32_t wait_locked(Flag* f, uint64_t bits, uint32_t mode, uint64_t* result,
     if (*link) {
         *link = w.next;
     }
+    pthread_cond_destroy(&w.cond);
     return 0;
 }
 
@@ -168,7 +177,7 @@ int32_t evf_set(void* h, uint64_t bits) {
 int32_t evf_wait(void* h, uint64_t bits, uint32_t mode, uint64_t* result,
                  const uint32_t* timeout_us) {
     Flag* f = static_cast<Flag*>(h);
-    if (!f || !result) {
+    if (!f || bits == 0) {
         return 22;
     }
     pthread_mutex_lock(&f->lock);
@@ -179,14 +188,16 @@ int32_t evf_wait(void* h, uint64_t bits, uint32_t mode, uint64_t* result,
 
 int32_t evf_poll(void* h, uint64_t bits, uint32_t mode, uint64_t* result) {
     Flag* f = static_cast<Flag*>(h);
-    if (!f || !result) {
+    if (!f || bits == 0) {
         return 22;
     }
     pthread_mutex_lock(&f->lock);
     int32_t r;
+    if (result) {
+        *result = f->bits;
+    }
     if (satisfied(f->bits, bits, mode)) {
         apply_clear(f, bits, mode);
-        *result = f->bits;
         r = 0;
     } else {
         r = 35; // EAGAIN

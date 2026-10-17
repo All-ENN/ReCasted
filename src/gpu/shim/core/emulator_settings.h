@@ -1,0 +1,152 @@
+#pragma once
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include "common/types.h"
+
+enum AdaptiveSkipCachesMode : int {
+    SkipCachesDisabled = 0,
+    SkipCachesAdaptive = 1,
+    SkipCachesForced = 2,
+    SkipCachesValidateOnly = 3,
+};
+
+enum GpuReadbacksMode : int { Disabled, Relaxed, Precise };
+
+class EmulatorSettingsImpl {
+public:
+    static EmulatorSettingsImpl* GetInstance() { static EmulatorSettingsImpl s; return &s; }
+    static bool Flag(const char* name, const char* alt_name, bool fallback) {
+        const char* v = std::getenv(name);
+        if (!v && alt_name) v = std::getenv(alt_name);
+        return v ? (v[0] == '1' || v[0] == 'y' || v[0] == 't') : fallback;
+    }
+    static long Number(const char* name, const char* alt_name, long fallback) {
+        const char* v = std::getenv(name);
+        if (!v && alt_name) v = std::getenv(alt_name);
+        return v ? std::strtol(v, nullptr, 10) : fallback;
+    }
+
+    s32 GetGpuId() { static const auto value = s32(Number("RC_GPU_ID", "BB_GPU_ID", -1)); return value; }
+    std::filesystem::path GetSysModulesDir() { return ""; }
+    u32 GetInternalScreenWidth() { static const auto value = u32(Number("RC_INTERNAL_WIDTH", "BB_INTERNAL_WIDTH", 1280)); return value; }
+    u32 GetInternalScreenHeight() { static const auto value = u32(Number("RC_INTERNAL_HEIGHT", "BB_INTERNAL_HEIGHT", 720)); return value; }
+    std::string GetPresentMode() {
+        const char* v = std::getenv("RC_PRESENT_MODE");
+        if (!v) v = std::getenv("BB_PRESENT_MODE");
+        return v ? v : "Mailbox";
+    }
+    int GetRcasAttenuation() { static const auto value = int(Number("RC_RCAS_ATTENUATION", "BB_RCAS_ATTENUATION", 250)); return value; }
+    u32 GetReadbacksMode() { static const auto value = u32(Number("RC_READBACKS", "BB_READBACKS", GpuReadbacksMode::Relaxed)); return value; }
+    u32 GetVblankFrequency() {
+        static const u32 value = [] {
+            const long hz = Number("RC_VBLANK_HZ", "BB_VBLANK_HZ", 60);
+            return hz > 0 ? u32(hz) : 480u;
+        }();
+        return value;
+    }
+    bool IsUncappedVblank() {
+        static const bool value = [] {
+            const long hz = Number("RC_VBLANK_HZ", "BB_VBLANK_HZ", 60);
+            return hz <= 0 || hz > 120;
+        }();
+        return value;
+    }
+    u32 GetFrameLimit() {
+        static const u32 value = u32(std::max(0L, Number("RC_FPS_LIMIT", "BB_FPS_LIMIT", 0)));
+        return value;
+    }
+    bool IsCopyGpuBuffers() { static const auto value = Flag("RC_COPY_GPU_BUFFERS", "BB_COPY_GPU_BUFFERS", false); return value; }
+    bool IsDirectMemoryAccessEnabled() { static const auto value = Flag("RC_DIRECT_MEMORY_ACCESS", "BB_DIRECT_MEMORY_ACCESS", false); return value; }
+    bool IsDumpShaders() { static const auto value = Flag("RC_DUMP_SHADERS", "BB_DUMP_SHADERS", false); return value; }
+    bool IsFsrEnabled() { static const auto value = Flag("RC_FSR1", "BB_FSR1", false); return value; }
+    bool IsHdrAllowed() { static const auto value = Flag("RC_HDR", "BB_HDR", false); return value; }
+    bool IsNullGPU() { static const auto value = Flag("RC_NULL_GPU", "BB_NULL_GPU", false); return value; }
+    bool IsPatchShaders() { return false; }
+    bool IsPipelineCacheArchived() { return false; }
+    bool IsPipelineCacheEnabled() { static const auto value = Flag("RC_PIPELINE_CACHE", "BB_PIPELINE_CACHE", true); return value; }
+    bool IsRcasEnabled() { static const auto value = Flag("RC_RCAS", "BB_RCAS", true); return value; }
+    bool IsReadbackLinearImagesEnabled() { static const auto value = Flag("RC_READBACK_LINEAR", "BB_READBACK_LINEAR", true); return value; }
+    bool IsReadbackLinearImagesAsync() { return true; }
+    bool IsRenderdocEnabled() { return false; }
+    bool IsShaderCollect() { return false; }
+    bool IsUserfaultfdTracking() { return false; }
+    bool IsVkCrashDiagnosticEnabled() { return false; }
+    bool IsVkGuestMarkersEnabled() { static const auto value = Flag("RC_VK_MARKERS", "BB_VK_MARKERS", false); return value; }
+    bool IsVkHostMarkersEnabled() { static const auto value = Flag("RC_VK_MARKERS", "BB_VK_MARKERS", false); return value; }
+    bool IsVkValidationCoreEnabled() { return true; }
+    bool IsVkValidationEnabled() { static const auto value = Flag("RC_VK_VALIDATION", "BB_VK_VALIDATION", false); return value; }
+    bool IsVkValidationGpuEnabled() { return false; }
+    bool IsVkValidationSyncEnabled() { static const auto value = Flag("RC_VK_VALIDATION_SYNC", "BB_VK_VALIDATION_SYNC", false); return value; }
+    bool IsInlineFetchShader() { return false; }
+
+    // GR2fork-specific optimizations
+    u32 GetAdaptiveSkipCachesMode() { return AdaptiveSkipCachesMode::SkipCachesForced; }
+    bool IsTextureLruLazyTouch() { return true; }
+    bool IsGatherInputMemo() { return true; }
+    u32 GetTrackerLockSpinRounds() { return 32; }
+    bool IsGpuThreadCoreReserve() { static const auto value = Flag("RC_GPU_THREAD_CORE_RESERVE", "BB_GPU_THREAD_CORE_RESERVE", true); return value; }
+    bool IsOneThreadPerCore() { return false; }
+    bool IsVertexLayoutMemo() { return true; }
+    bool IsCoveredRangeSkip() { return true; }
+    bool IsResidencyBitmap() { return true; }
+    bool IsStreamBarrierSkip() { return true; }
+    bool IsCleanSyncPeek() { return true; }
+    bool IsReadbackOffload() { return false; }
+    u32 GetRingDrainFlushDraws() { return 64; }
+    u32 GetPendingPopThrottle() { return 64; }
+    u32 GetStreamCopyWorkers() { static const auto value = u32(Number("RC_STREAM_WORKERS", "BB_STREAM_WORKERS", 0)); return value; }
+    bool IsSpecFpCache() { return true; }
+    bool IsDynStateMemo() { return true; }
+    bool IsRuntimeInfoStampGate() { return true; }
+    bool IsOccludeAll() { return false; }
+    u32 GetFlushDrawInterval() { return 384; }
+    bool IsPipelineKeyStampReuse() { return true; }
+    bool IsShaderParamsMemo() { return true; }
+    u32 GetSpecFpCanonical() { return 2; }
+    bool IsTextureViewMemo() { return true; }
+    bool IsDescDeltaInplace() { return true; }
+    bool IsBindLinePrefetch() { return true; }
+    bool IsGuestCopyHoldSegment() { return true; }
+    bool IsFindimgTrustGen() { return true; }
+    bool IsFindimgRangeInvalidate() { return true; }
+    bool IsSpecFpSlotInplace() { return true; }
+    bool IsSpecFpFront() { return true; }
+    u32 GetFindimgMemoWays() { return 4; }
+    u32 GetFindimgMemoEntries() { return 4096; }
+    bool IsBindNoopMemo() { return true; }
+    u32 GetSpecKeyFast() { return 2; }
+    bool IsBackingWriteMemo() { return true; }
+    bool IsImageUpdateDirect() { return true; }
+    bool IsDescLayoutShare() { return true; }
+    bool IsRuntimeInfoInputMemo() { return true; }
+    bool IsKeyReuseHashDiff() { return true; }
+    bool IsDescDeltaPartial() { return true; }
+    u32 GetShaderParamsMemoEntries() { return 1024; }
+    bool IsDynStateStamp() { return true; }
+    bool IsStaticColorWriteMask() { return true; }
+    bool IsSpecKeyFused() { return true; }
+    bool IsParserRegRun() { return true; }
+    bool IsPushConstDedup() { return true; }
+    u32 GetStreamCopyIdleUs() { return 0; }
+    u32 GetStreamCopyLaneThreads() { return 2; }
+    bool IsTextureInvalidateFilter() { return true; }
+    bool IsRtStateStamp() { return true; }
+    bool IsPushVpMemo() { return true; }
+    bool IsRiMemoFusedCmp() { return true; }
+    bool IsBrMemFastState() { return true; }
+    bool IsDescHeapRecycle() { return true; }
+    bool IsPushDescFullLimit() { return true; }
+    u32 GetBindWritePlan() { return 1; }
+    bool IsFindimgMemoFirst() { return true; }
+    bool IsFindimgSlotHint() { return true; }
+    bool IsBindImageLean() { return true; }
+    bool IsDescDeltaFlat() { return true; }
+    u32 GetDrawGlueMemo() { return 1; }
+    bool IsImageFastState() { return true; }
+    bool IsGuestCopyLockBatch() { return true; }
+    bool IsSpecMruPermProbe() { return false; }
+};
+
+#define EmulatorSettings (*EmulatorSettingsImpl::GetInstance())

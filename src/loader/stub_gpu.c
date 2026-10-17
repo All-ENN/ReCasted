@@ -38,3 +38,30 @@ void bbgpu_patch_image(unsigned char *image, uint64_t size) {
     (void)image; (void)size;
 }
 unsigned bbgpu_symbol_count(void) { return 0; }
+
+void rcgpu_register_kernel(void) {}
+int rcgpu_init(const void *config) { (void)config; return 0; }
+uintptr_t rcgpu_resolve(const char *scoped_nid) { (void)scoped_nid; return 0; }
+int rcgpu_handle_fault(void *ucontext, void *address) {
+    (void)ucontext; (void)address; return 0;
+}
+void rcgpu_dump_guest_writes(void *ucontext) { (void)ucontext; }
+int rcgpu_text_input_begin(const char *a, const char *b) {
+    (void)a; (void)b; return 1;
+}
+int rcgpu_text_input_poll(char *out, uint64_t size) {
+    (void)out; (void)size; return 2;
+}
+int rcgpu_overlay_captures_input(void) { return 0; }
+void rcgpu_mouse_take(double *dx, double *dy, int *up, int *down) {
+    if (dx) *dx = 0;
+    if (dy) *dy = 0;
+    if (up) *up = 0;
+    if (down) *down = 0;
+}
+int rcgpu_mouse_captured(void) { return 0; }
+void rcgpu_mouse_look_enable(int enabled) { (void)enabled; }
+void rcgpu_patch_image(unsigned char *image, uint64_t size) {
+    (void)image; (void)size;
+}
+unsigned rcgpu_symbol_count(void) { return 0; }
