@@ -8,10 +8,15 @@ if [ "$RC_RENDERDOC" = "1" ]; then
     export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-x11}"
 fi
 
+if [ ! -f "$ROOT/out/rcps4-build/patches.bin" ]; then
+    python3 "$ROOT/tools/rc_patch.py" "$ROOT/out/rcps4-build/patches.bin"
+fi
+
 CMD=("$ROOT/out/rcps4-build/rcps4-gpu" \
     "$ROOT/out/rcps4-build/boot-linked.bin" \
     --app0 "$ROOT/game/CUSA01073" \
     --content-profile "$ROOT/out/rcps4-build/content.bin" \
+    --patches "$ROOT/out/rcps4-build/patches.bin" \
     --timeout 0 "$@")
 
 if [ "${MANGOHUD:-0}" = "1" ]; then

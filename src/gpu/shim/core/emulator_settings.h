@@ -57,6 +57,10 @@ public:
         static const u32 value = u32(std::max(0L, Number("RC_FPS_LIMIT", "BB_FPS_LIMIT", 0)));
         return value;
     }
+    s32 GetForceFlipRate() {
+        static const auto value = s32(Number("RC_FORCE_FLIP_RATE", "BB_FORCE_FLIP_RATE", 0));
+        return value;
+    }
     bool IsCopyGpuBuffers() { static const auto value = Flag("RC_COPY_GPU_BUFFERS", "BB_COPY_GPU_BUFFERS", false); return value; }
     bool IsDirectMemoryAccessEnabled() { static const auto value = Flag("RC_DIRECT_MEMORY_ACCESS", "BB_DIRECT_MEMORY_ACCESS", false); return value; }
     bool IsDumpShaders() { static const auto value = Flag("RC_DUMP_SHADERS", "BB_DUMP_SHADERS", false); return value; }
@@ -129,8 +133,8 @@ public:
     bool IsSpecKeyFused() { return true; }
     bool IsParserRegRun() { return true; }
     bool IsPushConstDedup() { return true; }
-    u32 GetStreamCopyIdleUs() { return 0; }
-    u32 GetStreamCopyLaneThreads() { return 2; }
+    u32 GetStreamCopyIdleUs() { static const auto value = u32(Number("RC_STREAM_COPY_IDLE_US", "BB_STREAM_COPY_IDLE_US", 0)); return value; }
+    u32 GetStreamCopyLaneThreads() { static const auto value = u32(Number("RC_STREAM_COPY_LANE_THREADS", "BB_STREAM_COPY_LANE_THREADS", 2)); return value; }
     bool IsTextureInvalidateFilter() { return true; }
     bool IsRtStateStamp() { return true; }
     bool IsPushVpMemo() { return true; }
@@ -146,7 +150,7 @@ public:
     u32 GetDrawGlueMemo() { return 1; }
     bool IsImageFastState() { return true; }
     bool IsGuestCopyLockBatch() { return true; }
-    bool IsSpecMruPermProbe() { return false; }
+    bool IsSpecMruPermProbe() { static const auto value = Flag("RC_SPEC_MRU_PERM_PROBE", "BB_SPEC_MRU_PERM_PROBE", true); return value; }
 };
 
 #define EmulatorSettings (*EmulatorSettingsImpl::GetInstance())

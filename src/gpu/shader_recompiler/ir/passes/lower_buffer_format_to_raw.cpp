@@ -89,21 +89,25 @@ static IR::Value LoadBufferFormat(IR::IREmitter& ir, const IR::Value handle, con
         UNREACHABLE_MSG("Unsupported buffer data format: {}", format_info.data_format);
     }
 
-    // Pad to 4 components and apply additional modifications.
-    boost::container::static_vector<IR::Value, 4> components;
-    for (u32 i = 0; i < 4; i++) {
-        if (i < format_info.num_components) {
-            const auto component =
-                IR::F32{format_info.num_components == 1 ? interpreted
-                                                        : ir.CompositeExtract(interpreted, i)};
-            components.push_back(
-                ApplyReadNumberConversion(ir, component, format_info.num_conversion));
-        } else {
-            components.push_back(ir.Imm32(0.f));
-        }
-    }
-    const auto swizzled = ApplySwizzle(ir, ir.CompositeConstruct(components), format_info.swizzle);
-    return swizzled;
+    // Fast-path 4-component reads with vec4 conversion, or pad to 4 components.
+    const auto converted = format_info.num_components == 4
+        ? ApplyReadNumberConversionVec4(ir, interpreted, format_info.num_conversion)
+        : [&] {
+            boost::container::static_vector<IR::Value, 4> components;
+            for (u32 i = 0; i < 4; i++) {
+                if (i < format_info.num_components) {
+                    const auto component =
+                        IR::F32{format_info.num_components == 1 ? interpreted
+                                                                : ir.CompositeExtract(interpreted, i)};
+                    components.push_back(
+                        ApplyReadNumberConversion(ir, component, format_info.num_conversion));
+                } else {
+                    components.push_back(ir.Imm32(0.f));
+                }
+            }
+            return ir.CompositeConstruct(components);
+        }();
+    return ApplySwizzle(ir, converted, format_info.swizzle);
 }
 
 static void StoreBufferFormat(IR::IREmitter& ir, const IR::Value handle, const IR::U32 address,
@@ -111,13 +115,16 @@ static void StoreBufferFormat(IR::IREmitter& ir, const IR::Value handle, const I
                               const FormatInfo& format_info) {
     // Extract actual number of components and apply additional modifications.
     const auto swizzled = ApplySwizzle(ir, value, format_info.swizzle.Inverse());
-    boost::container::static_vector<IR::Value, 4> components;
-    for (u32 i = 0; i < format_info.num_components; i++) {
-        const auto component = IR::F32{ir.CompositeExtract(swizzled, i)};
-        components.push_back(ApplyWriteNumberConversion(ir, component, format_info.num_conversion));
-    }
-    const auto real_value =
-        components.size() == 1 ? components[0] : ir.CompositeConstruct(components);
+    const auto real_value = format_info.num_components == 4
+        ? ApplyWriteNumberConversionVec4(ir, swizzled, format_info.num_conversion)
+        : [&] {
+            boost::container::static_vector<IR::Value, 4> components;
+            for (u32 i = 0; i < format_info.num_components; i++) {
+                const auto component = IR::F32{ir.CompositeExtract(swizzled, i)};
+                components.push_back(ApplyWriteNumberConversion(ir, component, format_info.num_conversion));
+            }
+            return components.size() == 1 ? components[0] : ir.CompositeConstruct(components);
+        }();
 
     switch (format_info.data_format) {
     case AmdGpu::DataFormat::FormatInvalid:

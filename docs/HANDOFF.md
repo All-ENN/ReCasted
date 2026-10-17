@@ -346,3 +346,18 @@ place, none committed — external/ is gitignored by design):
      - In `texture_cache.cpp`, `TrackImage`, `UntrackImageTail`, `RegisterImage`, `UnregisterImage`, hashing, and `Overlaps` check `mapped_size ? mapped_size : info.guest_size`, preventing false CPU invalidations and out-of-bounds hashing.
   Result: Zero unmapped tracking warnings, zero spurious page faults, zero false dirty texture re-uploads, smooth execution.
 
+- FRAMETIME SMOOTHING & CACHE OPTIMIZATIONS (2026-10-18):
+  1. Flip Rate Smoothing & 60 FPS Engine Tick:
+     - `src/gpu/shim/core/emulator_settings.h`: Added `GetForceFlipRate()` (`RC_FORCE_FLIP_RATE`, `BB_FORCE_FLIP_RATE`, default 0).
+     - `src/gpu/core/libraries/videoout/driver.cpp`: PresentThread now checks `effective_rate = (forced_rate >= 0) ? forced_rate : main_port.flip_rate;`. Eliminates 15 FPS / 67.4ms flip rate collapse.
+     - `tools/rc_patch.py`: Created patch generator in `BBPATCH2` format implementing the 60 FPS scale factor unlock (RVA `0x1723444`). Passed automatically via `run.sh --patches`.
+  2. Texture Cache & Invalidation Overhaul:
+     - `src/gpu/video_core/texture_cache/texture_cache.h`: Removed redundant `image.gpu_hash = 0;` from `TouchImage()`. Prevents infinite XXH3 rehashing loop across active frames.
+     - `src/gpu/video_core/texture_cache/texture_cache.cpp`:
+       - `MarkAsMaybeGpuDirty`: Added early exit `if (size != 0 && !CoverAny(addr, size)) return;` using residency bitmask, avoiding page-table walks for non-texture buffers.
+       - `InvalidateMemory` & `RefreshImage`: Invalidate `image.gpu_hash = 0` only when CPU memory genuinely changes.
+       - Throttled device memory usage polling in `GarbageCollectImages` to 1 in 64 ticks.
+  3. Pipeline & Staging Tuning:
+     - `src/gpu/shim/core/emulator_settings.h`: Enabled `IsSpecMruPermProbe()` by default (`RC_SPEC_MRU_PERM_PROBE=true`) for O(1) MRU shader permutation matching.
+     - `src/gpu/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp`: Relaxed ring & large buffer reclamation thresholds to reduce allocation pressure, and preserved at least one ring block in `TrimRing`.
+     - `src/gpu/shader_recompiler/`: Added fast paths for vector conversions and pure component swizzle.

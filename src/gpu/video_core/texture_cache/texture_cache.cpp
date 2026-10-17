@@ -337,6 +337,7 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
         if (image.Overlaps(addr, size)) {
             // Modified region overlaps image, so the image was definitely accessed by this fault.
             // Untrack the image, so that the range is unprotected and the guest can write freely.
+            image.gpu_hash = 0;
             image.flags |= ImageFlagBits::CpuDirty;
             image.MarkFastStateDirty();
             UntrackImage(image_id);
@@ -380,6 +381,9 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
 }
 
 void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
+    if (size != 0 && !CoverAny(addr, size)) {
+        return;
+    }
     ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
         if (image.gpu_hash == 0) {
             // Read backing pages directly, without faulting through the guest readback path.
@@ -1548,6 +1552,7 @@ void TextureCache::RefreshImage(Image& image) {
             return;
         }
         image.cpu_hash = hash;
+        image.gpu_hash = 0;
     }
 
     const u32 num_layers = image.info.resources.layers;
@@ -1974,7 +1979,7 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 }
 
 void TextureCache::GarbageCollectImages() {
-    if (instance.CanReportMemoryUsage()) {
+    if ((gc_tick & 63) == 0 && instance.CanReportMemoryUsage()) {
         total_used_memory = instance.GetDeviceMemoryUsage();
     }
     if (total_used_memory < trigger_gc_memory) {

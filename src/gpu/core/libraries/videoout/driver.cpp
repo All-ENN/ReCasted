@@ -366,7 +366,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
         // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
-        if (vblank_status.count % (main_port.flip_rate + 1) == 0) {
+        const int forced_rate = EmulatorSettings.GetForceFlipRate();
+        const int effective_rate = (forced_rate >= 0) ? forced_rate : main_port.flip_rate;
+        if (vblank_status.count % (effective_rate + 1) == 0) {
             const auto request = receive_request();
             if (!request) {
                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast

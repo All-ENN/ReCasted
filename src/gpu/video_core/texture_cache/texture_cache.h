@@ -532,7 +532,6 @@ private:
             // The guest fault paths set the CPU dirty bits under the image mutex.
             std::scoped_lock lk{image.mutex};
             image.flags &= ~ImageFlagBits::MaybeGpuDirty;
-            image.gpu_hash = 0;
         }
         if (lru_lazy_touch) {
             image.gc_tick_accessed_last = gc_tick;
