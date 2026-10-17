@@ -332,3 +332,17 @@ place, none committed — external/ is gitignored by design):
 3. `gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h`:
    `RecordChunk::Capacity` 128K → 1M (Ratchet's first draws legitimately need
    more than 128K of RecordData; Bloodborne never exceeds it).
+
+- GPU PAGE TRACKING & MAPPED RANGE CLAMPING (FIXED 2026-10-17):
+  Issue: Hundreds of `RC GPU <Warning> page_manager.cpp: UpdatePageWatchers: Tracking memory region <addr> - <addr> which is not fully GPU mapped` warnings per frame.
+  Mechanism: Streaming textures (e.g. 1024x1024 BC7) placed at the end of direct memory allocations had theoretical mip-pyramid sizes (0x156000) overshooting the end of the GPU allocation by up to 0x36000 bytes (54 pages). PageManager previously write-protected (`mprotect(PROT_READ)`) those unmapped pages. When CPU streaming threads wrote into the adjacent guest buffers, ~2,800 SIGSEGV page faults per second occurred, generating false `CpuDirty` marks that forced re-uploading 85.5 MB of textures every single frame. On discrete GPUs across PCIe, this saturated the bus and caused severe stuttering.
+  Fix:
+  1. `src/gpu/video_core/page_manager.cpp`:
+     - In `SignalImpl::Protect`, write-protection (`PROT_READ`) is strictly restricted to pages intersecting `mapped_ranges` via `rasterizer->ForEachMappedRangeInRange`. Memory outside GPU-mapped ranges is never write-protected.
+     - In `PageState::Update`, watcher counts on `Untrack` safely saturate at 0 instead of asserting or underflowing.
+     - In `UpdatePageWatchers`, page iteration is kept strictly symmetric between `Track` and `Untrack`.
+  2. `src/gpu/video_core/texture_cache/`:
+     - In `image.cpp` / `image.h`, images clamp to `mapped_size` via `Core::Memory::Instance()->ClampRangeSize`.
+     - In `texture_cache.cpp`, `TrackImage`, `UntrackImageTail`, `RegisterImage`, `UnregisterImage`, hashing, and `Overlaps` check `mapped_size ? mapped_size : info.guest_size`, preventing false CPU invalidations and out-of-bounds hashing.
+  Result: Zero unmapped tracking warnings, zero spurious page faults, zero false dirty texture re-uploads, smooth execution.
+
