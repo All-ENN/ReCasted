@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "sdl_window.h"
+#include "video_core/renderdoc.h"
 
 namespace Frontend {
 
@@ -182,6 +183,9 @@ bool WindowSDL::PollEvents() {
             }
         } else if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F1) {
             CaptureMouse(!mouse_captured.load(std::memory_order_relaxed));
+        } else if (event.type == SDL_EVENT_KEY_DOWN && (event.key.key == SDLK_F12 || event.key.key == SDLK_PRINTSCREEN)) {
+            VideoCore::TriggerCapture();
+            std::fprintf(stderr, ">>> [ReCasted] RenderDoc capture triggered (F12/PrintScreen)! <<<\n");
         } else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
             std::scoped_lock lock{mouse_mutex};
             if (event.wheel.y > 0) wheel_up += (int)event.wheel.y;

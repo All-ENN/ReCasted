@@ -232,24 +232,13 @@ int* PS4_SYSV_ABI __Error() {
 }
 } // namespace Libraries::Kernel
 
-namespace VideoCore {
-void LoadRenderDoc() {}
-void StartCapture() {}
-void EndCapture() {}
-void TriggerCapture() {}
-void SetOutputDir(const std::filesystem::path&, const std::string&) {}
-bool IsRenderDocLoaded() { return false; }
-void RequestScreenshot(ScreenshotRequest) {}
-u32 ConsumeGameOnlyScreenshotRequests() { return 0; }
-u32 ConsumeWithOverlaysScreenshotRequests() { return 0; }
-ScreenshotRequests ConsumeScreenshotRequests() { return {}; }
-} // namespace VideoCore
-
 extern "C" {
 
 int rcgpu_init(const RcGpuConfig* config) {
     g_sdk_version = config->sdk_version;
     if (config->user_dir) setenv("RC_GPU_USER_DIR", config->user_dir, 0);
+    VideoCore::LoadRenderDoc();
+    VideoCore::SetOutputDir(config->user_dir ? config->user_dir : "user/captures", "capture");
     Core::Emulator::FillElfInfo(*config);
     const std::string title = config->title ? config->title : "Ratchet & Clank";
     const s32 width = config->width ? config->width : 1280;

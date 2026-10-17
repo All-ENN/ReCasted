@@ -64,7 +64,6 @@ add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS})
 
 file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/video_core/*.cpp)
 file(GLOB_RECURSE RECOMPILER CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shader_recompiler/*.cpp)
-list(FILTER VIDEO_CORE EXCLUDE REGEX "renderdoc\\.cpp$")
 list(FILTER VIDEO_CORE EXCLUDE REGEX "vk_presenter\\.cpp$")
 
 set(COMMON

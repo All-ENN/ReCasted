@@ -310,19 +310,13 @@ is fixed, then drop them).
   textures (menu/logo textures were correct), (3) missing mips (shimmer),
   (4) TAA jitter without history, (5) INSERTQ edge semantics for non-L64/I48
   sites corrupting vertex colors.
-  SPECKLE SOLVED 2026-10-17 (static): pre-UI, fullscreen, shimmering, black
-  dashes in ~8px grid = the fullscreen resolve pixel shader (1 of 71 type-4
-  blobs, the ONLY one with wave64 lane ops: 36x v_mbcnt_lo + v_writelane +
-  image_load/store + s_memrealtime). Root: recompiler EmitWriteLane returns
-  literal ZERO (emit_spirv_warp.cpp:41-43) on ALL backends; shuffled neighbor
-  data reads as 0 in a wave64-tile pattern. No other game tickled it, so it
-  stayed a stub. LowerWave64BallotPass skips fragment (compute-only), ANV
-  sub32 vs GCN wave64 widens the damage. Eliminated along the way: FSR,
-  output dither (none), MSAA counts (negotiated), denorm/NaN caps (ANV
-  preserves), TAA-history (grid never converges when still). Real gap also
-  found (separate todo): alphaToCoverageEnable never set. Next: confirm menu
-  is clean (effect-specific?), then implement subgroup Ballot+Broadcast
-  WriteLane lowering (within-subgroup-correct, strictly better than zero).
+- SPECKLE SOLVED 2026-10-17 (TRUE ROOT CAUSE & FIX):
+  Visual artifact: horizontal black dashed 8px speckles covering sky and 3D scene.
+  Investigation via RenderDoc capture identified exact point of entry:
+  - Compute Pass #23 (EID 8196, shader 0x1fbf981c, 960x540 buffer cs_img3): initial 8px defects.
+  - Colour Pass #51 (EID 8215, shader 0x4595ddd5, 1920x1080 buffer cs_img8): upsamples/composites to full 1080p, multiplying defects across the entire screen.
+  Root cause: On PS4 GCN, compute workgroup of 64 threads runs in 1 wavefront of 64 threads in lockstep; GCN shaders never emit `s_barrier` for LDS (shared memory). On Intel Iris Xe (Mesa ANV), hardware subgroup size is 32 (or 16); the 64-thread workgroup is split into two independent subgroups. In `vk_pipeline_cache.cpp`, `.needs_lds_barriers` was hardcoded only for `eNvidiaProprietary` and `eMesaKosmickrisp`, completely omitting Intel (`eIntelOpenSourceMESA`). Consequently, `SharedMemoryBarrierPass` emitted only `OpMemoryBarrier(Subgroup)` instead of `OpControlBarrier(Workgroup)`. Subgroup 0 and Subgroup 1 raced when reading/writing LDS, causing 8-pixel wide missing data and dynamic shimmering.
+  Fix: In `src/gpu/video_core/renderer_vulkan/vk_pipeline_cache.cpp`, enabled `needs_lds_barriers` whenever `!instance.IsSubgroupSize64Supported() || instance.SubgroupSize() < 64` and specifically for Intel driver IDs. Now SPIR-V correctly emits `OpControlBarrier(Workgroup, Workgroup, AcquireRelease | WorkgroupMemory)`. Result: 100% clean, pristine 1080p rendering without a single speckle.
 
 Three minimal local-only changes in `external/bloodborne_pc` (all marked in
 place, none committed — external/ is gitignored by design):
