@@ -412,6 +412,24 @@ private:
     u64 vinput_calls_{};
     u64 vinput_sets_{};
 
+    // Vertex buffer binding memo: dedup cmdbuf.bindVertexBuffers calls within the same tick.
+    VertexInputs<vk::Buffer> vbuffer_buffers_;
+    VertexInputs<vk::DeviceSize> vbuffer_offsets_;
+    VertexInputs<vk::DeviceSize> vbuffer_sizes_;
+    VertexInputs<vk::DeviceSize> vbuffer_strides_;
+    u64 vbuffer_tick_{};
+    u64 vbuffer_foreign_gen_{};
+    bool vbuffer_valid_{};
+
+    // Index buffer binding memo: dedup cmdbuf.bindIndexBuffer calls within the same tick.
+    vk::Buffer ibuffer_buffer_{};
+    u64 ibuffer_offset_{};
+    u32 ibuffer_size_{};
+    vk::IndexType ibuffer_type_{};
+    u64 ibuffer_tick_{};
+    u64 ibuffer_foreign_gen_{};
+    bool ibuffer_valid_{};
+
     // vertex_layout_memo: the layout last built, and its key. The layout is a function of each
     // attribute's format, stride and step-rate type plus the two step rates, whatever pipeline
     // carries the fetch shader.

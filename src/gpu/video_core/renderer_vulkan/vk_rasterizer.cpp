@@ -1772,13 +1772,38 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
         host_strides.push_back(buffer.GetStride());
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    const auto num_buffers = guest_buffers.size();
-    if (instance.IsVertexInputDynamicState()) {
-        cmdbuf.bindVertexBuffers(0, num_buffers, host_buffers.data(), host_offsets.data());
-    } else {
-        cmdbuf.bindVertexBuffers2(0, num_buffers, host_buffers.data(), host_offsets.data(),
-                                  host_sizes.data(), host_strides.data());
+    auto& skipcache = Skipcache::Framework::Instance();
+    const u64 tick = scheduler.CurrentTick();
+    const u64 foreign_gen = skipcache.ForeignPipelineGen(0);
+    const bool is_dyn = instance.IsVertexInputDynamicState();
+
+    bool vbuffer_match = skipcache.Active() && vbuffer_valid_ && vbuffer_tick_ == tick &&
+                         vbuffer_foreign_gen_ == foreign_gen &&
+                         std::ranges::equal(host_buffers, vbuffer_buffers_) &&
+                         std::ranges::equal(host_offsets, vbuffer_offsets_);
+    if (vbuffer_match && !is_dyn) {
+        vbuffer_match = std::ranges::equal(host_sizes, vbuffer_sizes_) &&
+                        std::ranges::equal(host_strides, vbuffer_strides_);
+    }
+
+    if (!vbuffer_match) {
+        const auto cmdbuf = scheduler.CommandBuffer();
+        const auto num_buffers = guest_buffers.size();
+        if (is_dyn) {
+            cmdbuf.bindVertexBuffers(0, num_buffers, host_buffers.data(), host_offsets.data());
+        } else {
+            cmdbuf.bindVertexBuffers2(0, num_buffers, host_buffers.data(), host_offsets.data(),
+                                      host_sizes.data(), host_strides.data());
+        }
+        vbuffer_valid_ = skipcache.Active();
+        vbuffer_tick_ = tick;
+        vbuffer_foreign_gen_ = foreign_gen;
+        vbuffer_buffers_ = host_buffers;
+        vbuffer_offsets_ = host_offsets;
+        if (!is_dyn) {
+            vbuffer_sizes_ = host_sizes;
+            vbuffer_strides_ = host_strides;
+        }
     }
 }
 
@@ -1817,11 +1842,31 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
         index_buffer = null_buffer->Handle();
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    if (instance.IsMaintenance5Supported()) {
-        cmdbuf.bindIndexBuffer2KHR(index_buffer, buffer_offset, index_buffer_size, index_type);
-    } else {
-        cmdbuf.bindIndexBuffer(index_buffer, buffer_offset, index_type);
+    auto& skipcache = Skipcache::Framework::Instance();
+    const u64 tick = scheduler.CurrentTick();
+    const u64 foreign_gen = skipcache.ForeignPipelineGen(0);
+
+    const bool ibuffer_match = skipcache.Active() && ibuffer_valid_ && ibuffer_tick_ == tick &&
+                               ibuffer_foreign_gen_ == foreign_gen &&
+                               ibuffer_buffer_ == index_buffer &&
+                               ibuffer_offset_ == buffer_offset &&
+                               ibuffer_size_ == index_buffer_size &&
+                               ibuffer_type_ == index_type;
+
+    if (!ibuffer_match) {
+        const auto cmdbuf = scheduler.CommandBuffer();
+        if (instance.IsMaintenance5Supported()) {
+            cmdbuf.bindIndexBuffer2KHR(index_buffer, buffer_offset, index_buffer_size, index_type);
+        } else {
+            cmdbuf.bindIndexBuffer(index_buffer, buffer_offset, index_type);
+        }
+        ibuffer_valid_ = skipcache.Active();
+        ibuffer_tick_ = tick;
+        ibuffer_foreign_gen_ = foreign_gen;
+        ibuffer_buffer_ = index_buffer;
+        ibuffer_offset_ = buffer_offset;
+        ibuffer_size_ = index_buffer_size;
+        ibuffer_type_ = index_type;
     }
 }
 
