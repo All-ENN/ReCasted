@@ -243,17 +243,17 @@ public:
         const auto [start_mask, end_mask] = GetMasks(start_page, end_page);
         if (start_word == end_word) [[likely]] {
             return state[start_word] & (start_mask & end_mask);
-        } else {
-            if (state[start_word] & start_mask) {
+        }
+        if (state[start_word] & start_mask) {
+            return true;
+        }
+        if (end_word > start_word + 1) {
+            const u64 interior_mask = (u64{1} << end_word) - (u64{2} << start_word);
+            if (state.set_summary & interior_mask) {
                 return true;
             }
-            for (s64 i = start_word + 1; i < end_word; ++i) {
-                if (state[i]) {
-                    return true;
-                }
-            }
-            return state[end_word] & end_mask;
         }
+        return state[end_word] & end_mask;
     }
 
     /// Sums the GPU write sequences of the words covering a range. Each sequence only grows, so

@@ -247,6 +247,7 @@ private:
     FastPathStats fast_stats{};
 
     bool readback_offload{};
+    u64 readback_window_size{};
     std::mutex readback_mutex;
     std::condition_variable readback_cv;
     /// Readback windows with a submitted download that the faulting thread has yet to finish,
