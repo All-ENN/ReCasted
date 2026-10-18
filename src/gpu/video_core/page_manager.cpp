@@ -445,30 +445,9 @@ struct SignalImpl : public PageManager::Impl {
         if (perms == Core::MemoryPermission::ReadWrite) {
             impl.Protect(address, size, perms);
         } else {
-            static const bool exempt_scratch = []() {
-                const char* env = getenv("RC_EXEMPT_SCRATCH");
-                return !env || strcmp(env, "0") != 0;
-            }();
-            constexpr VAddr GUEST_SCRATCH_START = 0x1105000000ULL;
-            constexpr VAddr GUEST_SCRATCH_END   = 0x1106000000ULL;
             rasterizer->ForEachMappedRangeInRange(address, size, [&](const auto& mapped_range) {
                 const auto m_addr = mapped_range.lower();
                 const auto m_size = mapped_range.upper() - m_addr;
-                if (exempt_scratch) {
-                    const auto m_end = m_addr + m_size;
-                    if (m_addr >= GUEST_SCRATCH_START && m_end <= GUEST_SCRATCH_END) {
-                        return; // Inside scratch heap; keep ReadWrite to eliminate ~2,800 SIGSEGV/s
-                    }
-                    if (m_addr < GUEST_SCRATCH_END && m_end > GUEST_SCRATCH_START) {
-                        if (m_addr < GUEST_SCRATCH_START) {
-                            impl.Protect(m_addr, GUEST_SCRATCH_START - m_addr, perms);
-                        }
-                        if (m_end > GUEST_SCRATCH_END) {
-                            impl.Protect(GUEST_SCRATCH_END, m_end - GUEST_SCRATCH_END, perms);
-                        }
-                        return;
-                    }
-                }
                 impl.Protect(m_addr, m_size, perms);
             });
         }

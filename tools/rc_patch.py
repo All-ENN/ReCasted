@@ -20,6 +20,29 @@ if os.getenv("RC_60FPS", "0") == "1":
     # Illusion 60 FPS Unlock (0x01b23444 in XML - 0x400000 BASE = 0x1723444)
     patches.append((0x1723444, bytes.fromhex("4d69fc480100006641c7461e803f")))
 
+res_env = os.getenv("RC_RES", "").strip().lower()
+if res_env:
+    presets = {
+        "540p": (960, 540),
+        "720p": (1280, 720),
+        "900p": (1600, 900),
+        "1080p": (1920, 1080),
+        "1440p": (2560, 1440),
+        "2k": (2560, 1440),
+    }
+    if res_env in presets:
+        w, h = presets[res_env]
+    elif "x" in res_env:
+        parts = res_env.split("x")
+        w, h = int(parts[0]), int(parts[1])
+    else:
+        w, h = 1280, 720
+    print(f"Applying resolution patch: {w}x{h}")
+    # 0x01c4a9f2 - 0x400000 = 0x184a9f2: NOP the jb branch
+    patches.append((0x184a9f2, b"\x90\x90"))
+    # 0x01c4a9f4 - 0x400000 = 0x184a9f4: movabs rax, (h << 32) | w
+    patches.append((0x184a9f4, b"\x48\xb8" + struct.pack("<II", w, h)))
+
 
 out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "out" / "rcps4-build" / "patches.bin"
 out.parent.mkdir(parents=True, exist_ok=True)
