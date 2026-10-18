@@ -97,7 +97,7 @@ public:
     bool IsResidencyBitmap() { return true; }
     bool IsStreamBarrierSkip() { return true; }
     bool IsCleanSyncPeek() { return true; }
-    bool IsReadbackOffload() { return false; }
+    bool IsReadbackOffload() { static const auto value = Flag("RC_READBACK_OFFLOAD", "BB_READBACK_OFFLOAD", true); return value; }
     u32 GetRingDrainFlushDraws() { return 64; }
     u32 GetPendingPopThrottle() { return 64; }
     u32 GetStreamCopyWorkers() { static const auto value = u32(Number("RC_STREAM_WORKERS", "BB_STREAM_WORKERS", 0)); return value; }

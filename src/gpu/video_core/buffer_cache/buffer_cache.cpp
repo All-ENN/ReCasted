@@ -224,6 +224,10 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     const VAddr arena_base = arena->cpu_addr;
     const u64 total_size_bytes = CollectDownloads(arena, device_addr, size, copies);
     if (total_size_bytes == 0) {
+        memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+        if (is_write) {
+            memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+        }
         return;
     }
     const auto download =
@@ -298,6 +302,8 @@ bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
             if (!job.copies.empty()) {
                 scheduler.GetWorkSemaphore()->Wait(job.tick);
                 FinishReadback(job);
+            } else {
+                memory_tracker->UnmarkRegionAsGpuModified(window, READBACK_WINDOW_SIZE, false);
             }
         }
         bool resolved = true;
