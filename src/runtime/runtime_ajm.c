@@ -66,7 +66,7 @@ typedef struct {
     SidebandGapless gapless_init, gapless;
     uint64_t total_samples;
 } Instance;
-typedef struct { int used, registered[24]; Instance instances[MAX_INSTANCES+1]; } Context;
+typedef struct { int used, registered[24]; uint32_t next_instance_hint; Instance instances[MAX_INSTANCES+1]; } Context;
 typedef struct { int used, context, canceled; } Batch;
 
 static pthread_mutex_t lock=PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -201,16 +201,34 @@ static uint32_t at9_frame(Instance *in, const unsigned char **input, uint64_t *i
     uint64_t room=output_room(out)/(uint64_t)(channels*pcm_size(in->format));
     if (samples>room) samples=(uint32_t)room;
     /* Convert (and optionally de-interleave) into the requested encoding. */
-    unsigned char converted[256*8*4];
     int non_interleaved=(in->codec_flags>>8)&1;
-    for (uint32_t s=0;s<samples;++s) for (int c=0;c<channels;++c) {
-        int16_t v=pcm[(skip+s)*(uint32_t)channels+(uint32_t)c];
-        size_t index=non_interleaved ? (size_t)c*samples+s : (size_t)s*(size_t)channels+(size_t)c;
-        if (in->format==FORMAT_S16) memcpy(converted+index*2,&v,2);
-        else if (in->format==FORMAT_S32) { int32_t w=(int32_t)v<<16; memcpy(converted+index*4,&w,4); }
-        else { float f=(float)v/32768.0f; memcpy(converted+index*4,&f,4); }
+    if (!non_interleaved && in->format==FORMAT_S16) {
+        output_write(out,(const unsigned char *)(pcm+skip*(uint32_t)channels),
+                     (uint64_t)samples*(uint64_t)channels*2);
+    } else {
+        unsigned char converted[256*8*4];
+        if (in->format==FORMAT_S16) {
+            int16_t *dst=(int16_t *)converted;
+            for (uint32_t s=0;s<samples;++s) for (int c=0;c<channels;++c) {
+                size_t index=non_interleaved ? ((size_t)c*samples+s) : ((size_t)s*(size_t)channels+(size_t)c);
+                dst[index]=pcm[(skip+s)*(uint32_t)channels+(uint32_t)c];
+            }
+        } else if (in->format==FORMAT_S32) {
+            int32_t *dst=(int32_t *)converted;
+            for (uint32_t s=0;s<samples;++s) for (int c=0;c<channels;++c) {
+                size_t index=non_interleaved ? ((size_t)c*samples+s) : ((size_t)s*(size_t)channels+(size_t)c);
+                dst[index]=(int32_t)pcm[(skip+s)*(uint32_t)channels+(uint32_t)c]<<16;
+            }
+        } else {
+            float *dst=(float *)converted;
+            const float scale=1.0f/32768.0f;
+            for (uint32_t s=0;s<samples;++s) for (int c=0;c<channels;++c) {
+                size_t index=non_interleaved ? ((size_t)c*samples+s) : ((size_t)s*(size_t)channels+(size_t)c);
+                dst[index]=(float)pcm[(skip+s)*(uint32_t)channels+(uint32_t)c]*scale;
+            }
+        }
+        output_write(out,converted,(uint64_t)samples*(uint64_t)channels*(uint64_t)pcm_size(in->format));
     }
-    output_write(out,converted,(uint64_t)samples*(uint64_t)channels*(uint64_t)pcm_size(in->format));
     *samples_written=samples;
     in->gapless.skipped_samples+=(uint16_t)((uint32_t)frame-samples);
     if (in->gapless_init.total_samples) in->gapless.total_samples-=samples;
@@ -412,13 +430,21 @@ static ABI int32_t ajm_instance_create(uint32_t id, uint32_t codec, uint64_t fla
     pthread_mutex_lock(&lock);
     Context *c=context(id);
     int32_t r=!c ? ERR_INVALID_CONTEXT : !c->registered[codec] ? ERR_NOT_REGISTERED : ERR_OUT_OF_RESOURCES;
-    if (c && c->registered[codec]) for (uint32_t i=1;i<=MAX_INSTANCES;++i) if (!c->instances[i].used) {
-        Instance *in=&c->instances[i];
-        memset(in,0,sizeof(*in));
-        in->used=1; in->codec=(int)codec; in->channels_hint=(int)((flags>>3)&15); in->format=(int)((flags>>7)&7);
-        in->gapless_loop=(int)((flags>>10)&1); in->codec_flags=(uint32_t)(flags>>32);
-        if (in->format>FORMAT_FLOAT) { in->used=0; r=ERR_INVALID_PARAMETER; break; }
-        *out=i|(codec<<14); r=0; break;
+    if (c && c->registered[codec]) {
+        uint32_t hint=c->next_instance_hint ? c->next_instance_hint : 1;
+        for (uint32_t count=0;count<MAX_INSTANCES;++count) {
+            uint32_t i=hint+count;
+            if (i>MAX_INSTANCES) i-=MAX_INSTANCES;
+            if (!c->instances[i].used) {
+                c->next_instance_hint=(i<MAX_INSTANCES) ? (i+1) : 1;
+                Instance *in=&c->instances[i];
+                memset(in,0,sizeof(*in));
+                in->used=1; in->codec=(int)codec; in->channels_hint=(int)((flags>>3)&15); in->format=(int)((flags>>7)&7);
+                in->gapless_loop=(int)((flags>>10)&1); in->codec_flags=(uint32_t)(flags>>32);
+                if (in->format>FORMAT_FLOAT) { in->used=0; r=ERR_INVALID_PARAMETER; break; }
+                *out=i|(codec<<14); r=0; break;
+            }
+        }
     }
     pthread_mutex_unlock(&lock);
     return r;
@@ -428,7 +454,11 @@ static ABI int32_t ajm_instance_destroy(uint32_t id, uint32_t instance) {
     Context *c=context(id);
     Instance *in=c ? &c->instances[instance & MAX_INSTANCES] : NULL;
     int32_t r=!c ? ERR_INVALID_CONTEXT : !(instance & MAX_INSTANCES) || !in->used ? ERR_INVALID_INSTANCE : 0;
-    if (!r) { if (in->handle) Atrac9ReleaseHandle(in->handle); memset(in,0,sizeof(*in)); }
+    if (!r) {
+        if (in->handle) Atrac9ReleaseHandle(in->handle);
+        memset(in,0,sizeof(*in));
+        c->next_instance_hint=instance & MAX_INSTANCES;
+    }
     pthread_mutex_unlock(&lock);
     return r;
 }

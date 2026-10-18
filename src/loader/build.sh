@@ -17,14 +17,20 @@ INCL="$(pkg-config --cflags vulkan sdl3)"
 LIBS="$(pkg-config --libs vulkan sdl3)"
 
 for s in "$BB"/third_party/LibAtrac9/C/src/*.c; do
-    o="$OUT/atrac9/$(basename "${s%.c}").o"
-    [[ "$o" -nt "$s" ]] || "$CC" -std=c99 -O2 -g -w -c "$s" -o "$o"
+    base="$(basename "${s%.c}")"
+    o="$OUT/atrac9/$base.o"
+    EXTRA_FLAGS="-O3 -mavx2"
+    if [[ "$base" == "imdct" || "$base" == "decoder" ]]; then
+        EXTRA_FLAGS="-O3 -ffast-math -mavx2 -mfma -funroll-loops"
+    fi
+    [[ "$o" -nt "$s" ]] || "$CC" -std=c99 $EXTRA_FLAGS -g -w -c "$s" -o "$o"
 done
 ar rcs "$OUT/libatrac9.a" "$OUT"/atrac9/*.o
 
-cob() { # cob <src> — compile C if stale
+cob() { # cob <src> [cflags] — compile C if stale
     local o="$OUT/objs/$(basename "${1%.*}").o"
-    [[ "$o" -nt "$1" ]] || "$CC" -std=c11 -O2 -g -Wall -pthread -no-pie \
+    local flags="${2:--O2}"
+    [[ "$o" -nt "$1" ]] || "$CC" -std=c11 $flags -g -Wall -pthread -no-pie \
         $INCL -I"$ROOT/src" -I"$ROOT/src/runtime" -I"$BB" -c "$1" -o "$o"
 }
 cxxob() { # cxxob <src> — compile C++ if stale
@@ -42,7 +48,8 @@ for s in "$ROOT"/src/loader/probe.c "$ROOT"/src/loader/stub_gpu.c \
          "$ROOT"/src/runtime/runtime_content.c "$ROOT"/src/runtime/runtime_net.c \
          "$ROOT"/src/runtime/runtime_rtc.c "$ROOT"/src/runtime/runtime_savedata.c \
          "$ROOT"/src/runtime/runtime_time.c "$ROOT"/src/runtime/runtime.c \
-         "$ROOT"/src/runtime/runtime_ajm.c "$ROOT"/src/runtime/vulkan_smoke.c; do cob "$s"; done
+         "$ROOT"/src/runtime/vulkan_smoke.c; do cob "$s"; done
+cob "$ROOT/src/runtime/runtime_ajm.c" "-O3 -mavx2"
 for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/forward.cpp "$ROOT"/src/runtime/resolve_copy.cpp \
          "$ROOT"/src/runtime/resolve_stub.cpp "$ROOT"/src/runtime/resolve_adapt.cpp \
