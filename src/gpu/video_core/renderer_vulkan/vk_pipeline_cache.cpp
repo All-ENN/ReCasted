@@ -1110,7 +1110,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             return std::filesystem::path{env};
         }
         const auto& game_info = Common::ElfInfo::Instance();
-        std::string serial = game_info.GameSerial();
+        std::string serial{game_info.GameSerial()};
         if (serial.empty()) {
             serial = "CUSA01073";
         }
@@ -1123,7 +1123,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     if (std::filesystem::exists(cache_file)) {
         std::ifstream file(cache_file, std::ios::binary | std::ios::ate);
         if (file.is_open()) {
-            const auto size = file.tellg();
+            const size_t size = static_cast<size_t>(file.tellg());
             if (size > 32 && size < 512 * 1024 * 1024) {
                 initial_data.resize(size);
                 file.seekg(0, std::ios::beg);
@@ -1169,7 +1169,7 @@ void PipelineCache::SaveVkPipelineCache() {
         cache_file = std::filesystem::path{env};
     } else {
         const auto& game_info = Common::ElfInfo::Instance();
-        std::string serial = game_info.GameSerial();
+        std::string serial{game_info.GameSerial()};
         if (serial.empty()) {
             serial = "CUSA01073";
         }

@@ -385,13 +385,6 @@ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
         return;
     }
     ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
-        if (image.gpu_hash == 0) {
-            // Read backing pages directly, without faulting through the guest readback path.
-            // An unavailable baseline keeps the conservative GC behavior.
-            const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-            const auto hash_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
-            image.gpu_hash = XXH3_64bits(addr, hash_size);
-        }
         std::scoped_lock lk{image.mutex};
         image.flags |= ImageFlagBits::MaybeGpuDirty;
     });
@@ -2084,13 +2077,17 @@ void TextureCache::GarbageCollectImages() {
 
         for (const auto& image_id : maybe_download) {
             const auto& image = slot_images[image_id];
-            const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-            const auto hash_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
-            const u64 hash = XXH3_64bits(addr, hash_size);
-            if (image.gpu_hash == hash) {
-                download_queue.push_back(image_id);
+            if (image.gpu_hash != 0) {
+                const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
+                const auto hash_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+                const u64 hash = XXH3_64bits(addr, hash_size);
+                if (image.gpu_hash == hash) {
+                    download_queue.push_back(image_id);
+                } else {
+                    DeleteImage(image_id);
+                }
             } else {
-                DeleteImage(image_id);
+                download_queue.push_back(image_id);
             }
         }
     }

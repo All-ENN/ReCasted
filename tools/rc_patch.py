@@ -13,10 +13,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BASE = 0x400000
 
-patches = [
+import os
+
+patches = []
+if os.getenv("RC_60FPS", "0") == "1":
     # Illusion 60 FPS Unlock (0x01b23444 in XML - 0x400000 BASE = 0x1723444)
-    (0x1723444, bytes.fromhex("4d69fc480100006641c7461e803f")),
-]
+    patches.append((0x1723444, bytes.fromhex("4d69fc480100006641c7461e803f")))
+
 
 out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "out" / "rcps4-build" / "patches.bin"
 out.parent.mkdir(parents=True, exist_ok=True)
