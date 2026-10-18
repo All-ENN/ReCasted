@@ -143,6 +143,18 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
     memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
         ReadMemory(device_addr, size, true, false, assume_locks);
     });
+    if (size <= 8) {
+        ExtendWriteFault(device_addr);
+    }
+}
+
+void BufferCache::ExtendWriteFault(VAddr device_addr) {
+    const u64 window = EmulatorSettings.GetFaultWindow();
+    if (window <= BYTES_PER_PAGE) {
+        return;
+    }
+    const VAddr window_start = Common::AlignDown(device_addr, window);
+    memory_tracker->ExtendWriteFault(window_start, window);
 }
 
 void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is_write) {

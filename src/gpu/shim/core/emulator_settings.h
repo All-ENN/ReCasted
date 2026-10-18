@@ -151,6 +151,17 @@ public:
     bool IsImageFastState() { return true; }
     bool IsGuestCopyLockBatch() { return true; }
     bool IsSpecMruPermProbe() { static const auto value = Flag("RC_SPEC_MRU_PERM_PROBE", "BB_SPEC_MRU_PERM_PROBE", true); return value; }
+    u64 GetFaultWindow() {
+        static const auto value = [] {
+            const char* env = std::getenv("RC_FAULT_WINDOW");
+            if (env && env[0] == '0' && env[1] == '\0') {
+                return u64{0};
+            }
+            const u64 kib = env ? std::strtoull(env, nullptr, 10) : 1024;
+            return std::bit_ceil(std::clamp<u64>(kib, 4, 4096)) * 1024;
+        }();
+        return value;
+    }
 };
 
 #define EmulatorSettings (*EmulatorSettingsImpl::GetInstance())

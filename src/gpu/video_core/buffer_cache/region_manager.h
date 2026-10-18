@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <bit>
 #include <numeric>
 #include <utility>
 
@@ -268,6 +269,52 @@ public:
     }
 
     void Unlock(const Bounds& bounds) noexcept {
+        mutex.unlock();
+    }
+
+    void ExtendWriteFault(u64 offset, u64 size) {
+        const auto bounds = GetBounds(offset, size);
+        const auto [start_word, start_page, end_word, end_page] = bounds;
+        const auto [start_mask, end_mask] = GetMasks(start_page, end_page);
+
+        RegionBits write_prot;
+        write_prot.Fill(false);
+        RegionBits read_prot;
+        read_prot.Fill(false);
+        Bounds watcher_bounds = MIN_BOUNDS;
+        bool update_watchers = false;
+
+        mutex.lock();
+        for (u64 i = start_word; i <= end_word; ++i) {
+            u64 mask = ~0ULL;
+            if (i == start_word) mask &= start_mask;
+            if (i == end_word) mask &= end_mask;
+
+            const u64 target = (~cpu[i]) & (~gpu[i]) & mask;
+            if (!target) continue;
+
+            write_prot[i] = target;
+            if (i <= watcher_bounds.start_word) {
+                watcher_bounds.start_word = i;
+                watcher_bounds.start_page = std::countr_zero(target);
+            }
+            if (i >= watcher_bounds.end_word) {
+                watcher_bounds.end_word = i;
+                watcher_bounds.end_page = PAGES_PER_WORD - std::countl_zero(target) - 1;
+            }
+            update_watchers = true;
+
+            cpu[i] |= target;
+            const u64 summary_bit = u64{1} << i;
+            cpu.set_summary = cpu[i] ? (cpu.set_summary | summary_bit) : (cpu.set_summary & ~summary_bit);
+            cpu.clear_summary = cpu[i] != ~u64{0} ? (cpu.clear_summary | summary_bit)
+                                                  : (cpu.clear_summary & ~summary_bit);
+        }
+
+        if (update_watchers) {
+            tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot, read_prot,
+                                                 PageOp::Untrack, PageOp::None);
+        }
         mutex.unlock();
     }
 

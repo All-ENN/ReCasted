@@ -123,6 +123,13 @@ public:
         }
     }
 
+    /// Extends a write fault by unprotecting non-GPU-modified pages across a window
+    void ExtendWriteFault(VAddr window_addr, u64 size) noexcept {
+        IteratePages<false>(window_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
+            manager->ExtendWriteFault(offset, size);
+        });
+    }
+
     /// Call 'func' for each CPU modified range and unmark those pages as CPU modified
     void ForEachUploadRange(VAddr cpu_addr, u64 size, bool is_written, auto&& func) {
         IteratePages<true>(
