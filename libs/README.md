@@ -14,3 +14,7 @@ wipe or reboot does not force re-downloads:
 hand-written `ZydisConfig.cmake` shim (Fedora ships the lib without a CMake
 package), and the Python packages. Idempotent — safe to re-run.
 System-wide installs (`/usr/local`, dnf) survive reboots; only `/tmp` does not.
+
+## Vendored libraries
+
+- `libs/libatrac9/` — Alex Barney's LibAtrac9 (MIT, C99) with ReCasted SIMD vectorization (AVX2/FMA), one-time static table caching, and ATRAC handle pooling for HLE `sceAjm`.

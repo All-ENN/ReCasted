@@ -16,7 +16,7 @@ CXX="${CXX:-g++}"
 INCL="$(pkg-config --cflags vulkan sdl3)"
 LIBS="$(pkg-config --libs vulkan sdl3)"
 
-for s in "$BB"/third_party/LibAtrac9/C/src/*.c; do
+for s in "$ROOT"/libs/libatrac9/*.c; do
     base="$(basename "${s%.c}")"
     o="$OUT/atrac9/$base.o"
     EXTRA_FLAGS="-O3 -mavx2"
@@ -31,7 +31,7 @@ cob() { # cob <src> [cflags] — compile C if stale
     local o="$OUT/objs/$(basename "${1%.*}").o"
     local flags="${2:--O2}"
     [[ "$o" -nt "$1" ]] || "$CC" -std=c11 $flags -g -Wall -pthread -no-pie \
-        $INCL -I"$ROOT/src" -I"$ROOT/src/runtime" -I"$BB" -c "$1" -o "$o"
+        $INCL -I"$ROOT/src" -I"$ROOT/src/runtime" -I"$ROOT/libs/libatrac9" -I"$BB" -c "$1" -o "$o"
 }
 cxxob() { # cxxob <src> — compile C++ if stale
     local o="$OUT/objs/$(basename "${1%.*}").o"
