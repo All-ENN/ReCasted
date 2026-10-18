@@ -1035,6 +1035,13 @@ void Rasterizer::OnSubmit() {
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
+    if (pipeline_cache.IsPipelineCacheDirty()) {
+        static u64 last_vk_cache_save_frame = 0;
+        if (frame - last_vk_cache_save_frame >= 60 || pipeline_cache.GetNewPipelinesCount() >= 16) {
+            last_vk_cache_save_frame = frame;
+            pipeline_cache.SaveVkPipelineCache();
+        }
+    }
 }
 
 void Rasterizer::OnFence() {

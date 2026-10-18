@@ -3,10 +3,13 @@
 
 #include <bit>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <ranges>
 #include <xxhash.h>
 
+#include "common/elf_info.h"
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -1099,15 +1102,95 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         }
     }
     share_layouts = EmulatorSettings.IsDescLayoutShare();
-    WarmUp();
 
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+    static auto GetVkPipelineCachePath = []() -> std::filesystem::path {
+        const char* env = std::getenv("RC_VK_PIPELINE_CACHE_FILE");
+        if (!env) env = std::getenv("BB_VK_PIPELINE_CACHE_FILE");
+        if (env && env[0] != '\0') {
+            return std::filesystem::path{env};
+        }
+        const auto& game_info = Common::ElfInfo::Instance();
+        std::string serial = game_info.GameSerial();
+        if (serial.empty()) {
+            serial = "CUSA01073";
+        }
+        const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
+        return cache_dir / (serial + "_vk_pipeline.bin");
+    };
+
+    const auto cache_file = GetVkPipelineCachePath();
+    std::vector<u8> initial_data;
+    if (std::filesystem::exists(cache_file)) {
+        std::ifstream file(cache_file, std::ios::binary | std::ios::ate);
+        if (file.is_open()) {
+            const auto size = file.tellg();
+            if (size > 32 && size < 512 * 1024 * 1024) {
+                initial_data.resize(size);
+                file.seekg(0, std::ios::beg);
+                file.read(reinterpret_cast<char*>(initial_data.data()), size);
+                LOG_INFO(Render_Vulkan, "Loading VkPipelineCache from {} ({} bytes)",
+                         cache_file.string(), size);
+            }
+        }
+    }
+
+    const vk::PipelineCacheCreateInfo cache_ci = {
+        .initialDataSize = initial_data.size(),
+        .pInitialData = initial_data.empty() ? nullptr : initial_data.data(),
+    };
+    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(cache_ci);
+    if (cache_result != vk::Result::eSuccess && !initial_data.empty()) {
+        LOG_WARNING(Render_Vulkan, "Failed to load cached pipeline data ({}), creating clean cache",
+                    vk::to_string(cache_result));
+        auto [clean_res, clean_cache] = instance.GetDevice().createPipelineCacheUnique({});
+        cache = std::move(clean_cache);
+        cache_result = clean_res;
+    }
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+
+    WarmUp();
+    SaveVkPipelineCache();
 }
 
-PipelineCache::~PipelineCache() = default;
+void PipelineCache::SaveVkPipelineCache() {
+    if (!pipeline_cache) {
+        return;
+    }
+    auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+    if (result != vk::Result::eSuccess || data.size() <= 32) {
+        return;
+    }
+    const char* env = std::getenv("RC_VK_PIPELINE_CACHE_FILE");
+    if (!env) env = std::getenv("BB_VK_PIPELINE_CACHE_FILE");
+    std::filesystem::path cache_file;
+    if (env && env[0] != '\0') {
+        cache_file = std::filesystem::path{env};
+    } else {
+        const auto& game_info = Common::ElfInfo::Instance();
+        std::string serial = game_info.GameSerial();
+        if (serial.empty()) {
+            serial = "CUSA01073";
+        }
+        cache_file = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / (serial + "_vk_pipeline.bin");
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(cache_file.parent_path(), ec);
+    const auto tmp_file = cache_file.string() + ".tmp";
+    std::ofstream file(tmp_file, std::ios::binary | std::ios::trunc);
+    if (file.is_open()) {
+        file.write(reinterpret_cast<const char*>(data.data()), data.size());
+        file.close();
+        std::filesystem::rename(tmp_file, cache_file, ec);
+        LOG_INFO(Render_Vulkan, "Saved VkPipelineCache to {} ({} bytes)", cache_file.string(), data.size());
+        num_new_pipelines = 0;
+    }
+}
+
+PipelineCache::~PipelineCache() {
+    SaveVkPipelineCache();
+}
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
     ++graphics_lookups;

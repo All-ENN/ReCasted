@@ -235,6 +235,7 @@ public:
     void DumpDescHeapStats();
     void DumpSpecFpStats();
     void DumpSharpReadStats();
+    void SaveVkPipelineCache();
 
 private:
     bool RefreshGraphicsKey();
@@ -253,6 +254,9 @@ private:
 
     [[nodiscard]] bool IsPipelineCacheDirty() const {
         return num_new_pipelines > 0;
+    }
+    [[nodiscard]] u32 GetNewPipelinesCount() const {
+        return num_new_pipelines;
     }
 
 private:

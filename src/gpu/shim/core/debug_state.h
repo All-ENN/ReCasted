@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <span>
 #include <string>
 #include <utility>
@@ -23,11 +24,12 @@ public:
     std::pair<u32, u32> game_resolution{};
     std::pair<u32, u32> output_resolution{};
     bool is_using_fsr{};
-    void IncFlipFrameNum() {}
+    std::atomic<u32> frame_num{0};
+    void IncFlipFrameNum() { frame_num.fetch_add(1, std::memory_order_relaxed); }
     void IncDrawCall() noexcept {}
     void IncDispatch() noexcept {}
-    void IncGnmFrameNum() {}
-    u32 GetFrameNum() const { return 0; }
+    void IncGnmFrameNum() { frame_num.fetch_add(1, std::memory_order_relaxed); }
+    u32 GetFrameNum() const { return frame_num.load(std::memory_order_relaxed); }
     bool DumpingCurrentFrame() const { return false; }
     bool DumpingCurrentReg() { return false; }
     bool ShouldPauseInSubmit() const { return false; }

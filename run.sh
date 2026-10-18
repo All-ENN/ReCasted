@@ -7,6 +7,7 @@ export RC_RENDERDOC="${RC_RENDERDOC:-0}"
 if [ "$RC_RENDERDOC" = "1" ]; then
     export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-x11}"
 fi
+export RC_VK_PIPELINE_CACHE_FILE="${RC_VK_PIPELINE_CACHE_FILE:-$ROOT/out/rcps4-build/vk_pipeline.bin}"
 
 if [ ! -f "$ROOT/out/rcps4-build/patches.bin" ]; then
     python3 "$ROOT/tools/rc_patch.py" "$ROOT/out/rcps4-build/patches.bin"

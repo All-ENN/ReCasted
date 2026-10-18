@@ -61,6 +61,10 @@ struct GraphicsPipelineKey {
     }
 
     bool operator==(const GraphicsPipelineKey& key) const noexcept {
+        if (stage_hashes != key.stage_hashes || mrt_mask != key.mrt_mask ||
+            num_color_attachments != key.num_color_attachments) {
+            return false;
+        }
         return std::memcmp(this, &key, sizeof(key)) == 0;
     }
 
