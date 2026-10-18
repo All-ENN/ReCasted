@@ -34,8 +34,7 @@ using LockType = std::mutex;
 class RegionLock {
 public:
     void lock() noexcept {
-        // Budget first: at 0 this stays the plain blocking acquire, no extra trylock.
-        const u32 rounds = gpu_spin_rounds;
+        const u32 rounds = default_spin_rounds;
         if (rounds == 0) {
             inner_.lock();
             return;
@@ -43,19 +42,24 @@ public:
         if (inner_.try_lock()) {
             return;
         }
-        ++contended_;
+        const bool is_gpu = is_gpu_thread;
+        if (is_gpu) ++contended_;
         for (u32 r = 0; r < rounds; ++r) {
             for (int p = 0; p < SPINS_PER_ROUND; ++p) {
                 Common::CpuPause();
             }
             if (inner_.try_lock()) {
-                rounds_used_ += r + 1;
-                ++spun_;
+                if (is_gpu) {
+                    rounds_used_ += r + 1;
+                    ++spun_;
+                }
                 return;
             }
         }
-        rounds_used_ += rounds;
-        ++blocked_;
+        if (is_gpu) {
+            rounds_used_ += rounds;
+            ++blocked_;
+        }
         inner_.lock();
     }
 
@@ -74,8 +78,8 @@ public:
                      std::exchange(blocked_, u64{0}), std::exchange(rounds_used_, u64{0})};
     }
 
-    // Non-zero on the GPU command thread alone. See the counter invariant above.
-    static inline thread_local u32 gpu_spin_rounds{0};
+    static inline u32 default_spin_rounds{32};
+    static inline thread_local bool is_gpu_thread{false};
 
 private:
     static constexpr int SPINS_PER_ROUND = 16;

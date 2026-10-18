@@ -328,8 +328,8 @@ void Liverpool::Process(std::stop_token stoken) {
         Common::ExcludeReservedCoresFromAllOtherThreads();
         Common::StartPeriodicAffinityRewalk();
     }
-    // The only thread that spins on a contended tracker region lock.
-    VideoCore::RegionLock::gpu_spin_rounds = EmulatorSettings.GetTrackerLockSpinRounds();
+    VideoCore::RegionLock::default_spin_rounds = EmulatorSettings.GetTrackerLockSpinRounds();
+    VideoCore::RegionLock::is_gpu_thread = true;
 
     while (!stoken.stop_requested()) {
         {

@@ -89,7 +89,7 @@ public:
     u32 GetAdaptiveSkipCachesMode() { return AdaptiveSkipCachesMode::SkipCachesForced; }
     bool IsTextureLruLazyTouch() { return true; }
     bool IsGatherInputMemo() { return true; }
-    u32 GetTrackerLockSpinRounds() { return 32; }
+    u32 GetTrackerLockSpinRounds() { static const auto value = u32(Number("RC_TRACKER_SPIN", "BB_TRACKER_SPIN", 32)); return value; }
     bool IsGpuThreadCoreReserve() { static const auto value = Flag("RC_GPU_THREAD_CORE_RESERVE", "BB_GPU_THREAD_CORE_RESERVE", true); return value; }
     bool IsOneThreadPerCore() { return false; }
     bool IsVertexLayoutMemo() { return true; }
