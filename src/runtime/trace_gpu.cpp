@@ -23,8 +23,12 @@ uintptr_t real_addr(const char* func) {
     return 0;
 }
 
+#ifndef ABI
+#define ABI __attribute__((sysv_abi))
+#endif
+
 #define WRAP0(ret, name)                                   \
-    static ret w_##name() {                                \
+    static ret ABI w_##name() {                            \
         static uintptr_t f = 0;                            \
         if (!f) {                                          \
             f = real_addr(#name);                          \
@@ -33,13 +37,13 @@ uintptr_t real_addr(const char* func) {
             std::fprintf(stderr, "RC gpu %s: MISSING\n", #name); \
             return (ret)0x80d11000;                        \
         }                                                  \
-        ret r = ((ret (*)())f)();                          \
+        ret r = ((ret (ABI *)())f)();                      \
         std::fprintf(stderr, "RC gpu %s() = %d\n", #name, (int)r); \
         return r;                                          \
     }
 
 #define WRAPN(ret, name, ARGS, FWD)                          \
-    static ret w_##name(ARGS) {                            \
+    static ret ABI w_##name(ARGS) {                        \
         static uintptr_t f = 0;                            \
         if (!f) {                                          \
             f = real_addr(#name);                          \
@@ -48,7 +52,7 @@ uintptr_t real_addr(const char* func) {
             std::fprintf(stderr, "RC gpu %s: MISSING\n", #name); \
             return (ret)0x80d11000;                        \
         }                                                  \
-        ret r = ((ret (*)(ARGS))f)(FWD);                    \
+        ret r = ((ret (ABI *)(ARGS))f)(FWD);                \
         std::fprintf(stderr, "RC gpu %s() = %d\n", #name, (int)r); \
         return r;                                          \
     }

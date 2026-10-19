@@ -15,11 +15,15 @@ sudo dnf install -y --skip-unavailable \
     fmt-devel boost-devel robin-map-devel xxhash-devel \
     xbyak-devel zydis-devel spirv-headers-devel miniz-devel \
     libx11-devel libxcb-devel wayland-devel ffmpeg-devel \
-    gdb valgrind lz4-devel 2>&1 | tail -n 1
+    gdb valgrind lz4-devel \
+    mingw64-gcc mingw64-gcc-c++ mingw64-binutils mingw64-crt \
+    mingw64-headers mingw64-winpthreads mingw64-winpthreads-static \
+    mingw64-SDL3 mingw64-vulkan-headers mingw64-vulkan-loader \
+    mingw64-boost mingw64-zlib 2>&1 | tail -n 1
 
 echo "== git checkouts into libs/dl =="
 clone() {
-    if [[ -f "$DL/$2/CMakeLists.txt" || -f "$DL/$2/README.md" ]]; then
+    if [[ -f "$DL/$2/CMakeLists.txt" || -f "$DL/$2/README.md" || -f "$DL/$2/Makefile" ]]; then
         echo "have $2, skipping clone"
     else
         git -c credential.helper= clone --depth 1 "$1" "$DL/$2"
@@ -28,6 +32,11 @@ clone() {
 clone https://github.com/Neargye/magic_enum.git magic_enum
 clone https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git vma
 clone https://github.com/KhronosGroup/Vulkan-Headers.git vulkan-headers
+clone https://github.com/libsdl-org/SDL.git SDL3
+clone https://github.com/Tessil/robin-map.git robin-map
+clone https://github.com/Cyan4973/xxHash.git xxHash
+clone https://github.com/fmtlib/fmt.git fmt
+clone https://github.com/zyantific/zydis.git zydis
 
 echo "== install to /usr/local =="
 sudo cmake -S "$DL/magic_enum" -B "$DL/magic_enum/build" > /dev/null

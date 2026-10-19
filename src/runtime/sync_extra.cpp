@@ -3,6 +3,9 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE // pthread_getattr_np
 #endif
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <errno.h>
 #include <new>
 #include <pthread.h>
@@ -18,6 +21,9 @@
 extern "C" {
 int32_t* runtime_errno();
 int32_t runtime_guest_errno(int host_errno);
+#ifdef _WIN32
+void compat_sleep_ns(uint64_t ns);
+#endif
 }
 
 namespace rcps4::runtime {
@@ -139,7 +145,7 @@ int32_t wait_locked(Flag* f, uint64_t bits, uint32_t mode, uint64_t* result,
 
 } // namespace
 
-int32_t evf_create(void** out, const char* name, uint32_t attr, uint64_t init,
+int32_t ABI evf_create(void** out, const char* name, uint32_t attr, uint64_t init,
                    const void* opt) {
     (void)opt; // reserved, always NULL in practice
     (void)name;
@@ -157,12 +163,12 @@ int32_t evf_create(void** out, const char* name, uint32_t attr, uint64_t init,
     return 0;
 }
 
-int32_t evf_delete(void* h) {
+int32_t ABI evf_delete(void* h) {
     delete static_cast<Flag*>(h);
     return 0;
 }
 
-int32_t evf_set(void* h, uint64_t bits) {
+int32_t ABI evf_set(void* h, uint64_t bits) {
     Flag* f = static_cast<Flag*>(h);
     if (!f) {
         return 22;
@@ -174,7 +180,7 @@ int32_t evf_set(void* h, uint64_t bits) {
     return 0;
 }
 
-int32_t evf_wait(void* h, uint64_t bits, uint32_t mode, uint64_t* result,
+int32_t ABI evf_wait(void* h, uint64_t bits, uint32_t mode, uint64_t* result,
                  const uint32_t* timeout_us) {
     Flag* f = static_cast<Flag*>(h);
     if (!f || bits == 0) {
@@ -186,7 +192,7 @@ int32_t evf_wait(void* h, uint64_t bits, uint32_t mode, uint64_t* result,
     return r;
 }
 
-int32_t evf_poll(void* h, uint64_t bits, uint32_t mode, uint64_t* result) {
+int32_t ABI evf_poll(void* h, uint64_t bits, uint32_t mode, uint64_t* result) {
     Flag* f = static_cast<Flag*>(h);
     if (!f || bits == 0) {
         return 22;
@@ -282,7 +288,7 @@ SemState* sem_state_locked(void* handle) {
 }
 } // namespace
 
-int sem_create(void** slot, int shared, unsigned value) {
+int ABI sem_create(void** slot, int shared, unsigned value) {
     (void)shared; // process-private, like the game uses them
     if (!slot) {
         return 22;
@@ -321,7 +327,7 @@ int sem_create(void** slot, int shared, unsigned value) {
     return 0;
 }
 
-int sem_destroy(void** slot) {
+int ABI sem_destroy(void** slot) {
     if (!slot || !*slot) {
         return 22;
     }
@@ -344,7 +350,7 @@ int sem_destroy(void** slot) {
     return 0;
 }
 
-int sem_wait_slot(void* slot) {
+int ABI sem_wait_slot(void* slot) {
     if (!slot) {
         *runtime_errno() = 22;
         return 22;
@@ -372,7 +378,7 @@ int sem_wait_slot(void* slot) {
     return r;
 }
 
-int sem_timedwait_slot(void* slot, const struct timespec* abs_timeout) {
+int ABI sem_timedwait_slot(void* slot, const struct timespec* abs_timeout) {
     if (!slot || !abs_timeout) {
         *runtime_errno() = 22;
         return 22;
@@ -409,7 +415,7 @@ int sem_timedwait_slot(void* slot, const struct timespec* abs_timeout) {
     return r;
 }
 
-int sem_post_slot(void* slot) {
+int ABI sem_post_slot(void* slot) {
     if (!slot) {
         return 22;
     }
@@ -430,7 +436,7 @@ int sem_post_slot(void* slot) {
     return 0;
 }
 
-int condattr_create(void** slot) {
+int ABI condattr_create(void** slot) {
     if (!slot) {
         return 22;
     }
@@ -444,7 +450,7 @@ int condattr_create(void** slot) {
     return 0;
 }
 
-int condattr_destroy(void** slot) {
+int ABI condattr_destroy(void** slot) {
     if (!slot || !*slot) {
         return 22;
     }
@@ -467,7 +473,7 @@ pthread_mutex_t g_prio_lock = PTHREAD_MUTEX_INITIALIZER;
 
 } // namespace
 
-int thread_setprio(void* thread, int prio) {
+int ABI thread_setprio(void* thread, int prio) {
     if (!thread) {
         return 0;
     }
@@ -483,7 +489,7 @@ int thread_setprio(void* thread, int prio) {
     return 0; // recorded; host scheduling untouched (audio still works, just unprioritized)
 }
 
-int thread_getschedparam(void* thread, int* policy, int* param) {
+int ABI thread_getschedparam(void* thread, int* policy, int* param) {
     if (!policy || !param) {
         return 22;
     }
@@ -500,12 +506,12 @@ int thread_getschedparam(void* thread, int* policy, int* param) {
     return 0;
 }
 
-int thread_setschedparam(void* thread, int policy, int param) {
+int ABI thread_setschedparam(void* thread, int policy, int param) {
     (void)policy;
     return thread_setprio(thread, param);
 }
 
-int attr_setinheritsched(void* slot, int inherit) {
+int ABI attr_setinheritsched(void* slot, int inherit) {
     // Mirrors bbport ThreadAttr.inherit at the same slot convention; the attr
     // slots themselves stay bbport-owned, we only record the field.
     (void)slot;
@@ -513,7 +519,7 @@ int attr_setinheritsched(void* slot, int inherit) {
     return 0;
 }
 
-int attr_getschedparam_mirrored(void* slot, int* policy, int* param) {
+int ABI attr_getschedparam_mirrored(void* slot, int* policy, int* param) {
     // Same convention: policy/prio live in the bbport-owned slot; defaults match.
     (void)slot;
     if (!policy || !param) {
@@ -526,14 +532,18 @@ int attr_getschedparam_mirrored(void* slot, int* policy, int* param) {
 
 // --- machine answers ---
 
-uint64_t tsc_frequency() {
+uint64_t ABI tsc_frequency() {
     static uint64_t cached = 0;
     if (!cached) {
         struct timespec a, b;
         clock_gettime(CLOCK_MONOTONIC, &a);
         unsigned long long t0 = __rdtsc();
+#ifdef _WIN32
+        compat_sleep_ns(50000000ULL);
+#else
         struct timespec req = {.tv_sec = 0, .tv_nsec = 50000000L};
         nanosleep(&req, nullptr);
+#endif
         unsigned long long t1 = __rdtsc();
         clock_gettime(CLOCK_MONOTONIC, &b);
         uint64_t ns = (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000u +
@@ -543,15 +553,21 @@ uint64_t tsc_frequency() {
     return cached;
 }
 
-int32_t is_neo_mode() {
+int32_t ABI is_neo_mode() {
     return 0; // base title, no Pro modes
 }
 
-int32_t is_prospero() {
+int32_t ABI is_prospero() {
     return 0; // Orbis, stays at 30hz per eboot strings
 }
 
-int32_t is_stack(void* addr, void** start, void** end) {
+int32_t ABI is_stack(void* addr, void** start, void** end) {
+#ifdef _WIN32
+    ULONG_PTR lo_w = 0, hi_w = 0;
+    GetCurrentThreadStackLimits(&lo_w, &hi_w);
+    void* base = (void*)lo_w;
+    size_t size = (size_t)(hi_w - lo_w);
+#else
     pthread_attr_t a;
     if (pthread_getattr_np(pthread_self(), &a) != 0) {
         return 22;
@@ -560,6 +576,7 @@ int32_t is_stack(void* addr, void** start, void** end) {
     size_t size;
     pthread_attr_getstack(&a, &base, &size);
     pthread_attr_destroy(&a);
+#endif
     uintptr_t lo = (uintptr_t)base, hi = lo + size, p = (uintptr_t)addr;
     if (p < lo || p >= hi) {
         return 22;
@@ -573,7 +590,10 @@ int32_t is_stack(void* addr, void** start, void** end) {
     return 0;
 }
 
-int32_t set_prt_aperture(int32_t id, uint64_t address, uint64_t size) {    // Mirrors ShadPS4's validation; no GPU VM in the translation model yet.
+int32_t ABI set_prt_aperture(int32_t id, uint64_t address, uint64_t size) {    // Mirrors ShadPS4's validation; no GPU VM in the translation model yet.
+    fprintf(stderr, "Runtime: set_prt_aperture(id=%d, address=0x%llx, size=0x%llx)\n",
+            id, (unsigned long long)address, (unsigned long long)size);
+    fflush(stderr);
     static const uint64_t kStart = 0x1000000000u;
     static const uint64_t kSize = 0xec00000000u;
     if (id < 0 || id >= 3) {
@@ -585,7 +605,7 @@ int32_t set_prt_aperture(int32_t id, uint64_t address, uint64_t size) {    // Mi
     return 0;
 }
 
-int time_utc_to_local(int64_t utc, void* out_tm) {
+int ABI time_utc_to_local(int64_t utc, void* out_tm) {
     // Argument order is unverified, so memory is never touched: any arity and
     // order is crash-free; lobby timestamps stay as the caller left them.
     (void)utc;
@@ -593,18 +613,18 @@ int time_utc_to_local(int64_t utc, void* out_tm) {
     return 0;
 }
 
-int time_local_to_utc(const void* in_tm, int64_t* utc) {
+int ABI time_local_to_utc(const void* in_tm, int64_t* utc) {
     (void)in_tm;
     (void)utc;
     return 0;
 }
 
-void cxa_finalize_nop(void* dso) {
+void ABI cxa_finalize_nop(void* dso) {
     // PRX teardown finalizers: leaking is safe, running them is not our job.
     (void)dso;
 }
 
-int32_t heap_trace_nop(void* info) {
+int32_t ABI heap_trace_nop(void* info) {
     // sceLibcHeapGetTraceInfo fills a small struct during libc init and the
     // caller dereferences field +16 unconditionally: it must be a real
     // writable buffer. Layout (read off the init worker): +0 pointer (kept),

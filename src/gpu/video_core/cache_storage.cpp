@@ -101,6 +101,9 @@ void DataBase::Open() {
         cache_path = GetUserPath(PathType::CacheDir) /
                      std::filesystem::path{game_info.GameSerial()}.replace_extension(".zip");
 
+#ifndef MZ_ZIP_FLAG_READ_ALLOW_WRITING
+#define MZ_ZIP_FLAG_READ_ALLOW_WRITING 0x8000
+#endif
         if (!mz_zip_reader_init_file(&zip_ar, cache_path.string().c_str(),
                                      MZ_ZIP_FLAG_READ_ALLOW_WRITING) ||
             !mz_zip_validate_archive(&zip_ar, 0)) {

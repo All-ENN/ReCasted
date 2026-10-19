@@ -509,11 +509,15 @@ typedef struct _TEB {                             /* win32/win64 */
 static_assert(offsetof(TEB, DeallocationStack) ==
               0x1478); /* The only member we care about at the moment */
 
+#if !defined(__MINGW32__)
 typedef enum _QUEUE_USER_APC_FLAGS {
     QueueUserApcFlagsNone,
     QueueUserApcFlagsSpecialUserApc,
     QueueUserApcFlagsMaxValue
 } QUEUE_USER_APC_FLAGS;
+#else
+constexpr auto QueueUserApcFlagsSpecialUserApc = QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC;
+#endif
 
 typedef union _USER_APC_OPTION {
     ULONG_PTR UserApcFlags;

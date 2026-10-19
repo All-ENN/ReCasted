@@ -15,19 +15,25 @@
 // copy. We write libbbgpu's object, located via dlsym, using member offsets
 // from the SAME headers libbbgpu was built with (/usr/include v341 — NOT
 // /usr/local v365; mismatched layouts fill the wrong slots).
+#ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
+#endif
 #include <vulkan/vulkan.h>
 // Member offsets need the Hpp struct layout only (no dispatcher use).
 #include <vulkan/vulkan.hpp>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#include <unistd.h>
+#endif
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 static const char* kNames[] = {
     "vkCmdSetVertexInputEXT",
@@ -46,10 +52,14 @@ static const size_t kOffsets[] = {
 #define N_SLOTS (sizeof(kNames) / sizeof(*kNames))
 
 static void sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
     struct timespec t;
     t.tv_sec = ms / 1000;
     t.tv_nsec = (long)(ms % 1000) * 1000000L;
     nanosleep(&t, NULL);
+#endif
 }
 
 static unsigned fill_once(PFN_vkGetDeviceProcAddr get_proc, VkDevice dev,
@@ -85,26 +95,37 @@ static void* poller(void* p) {
     return NULL;
 }
 
+static void* resolve_symbol(const char* name) {
+#ifdef _WIN32
+    void* sym = (void*)GetProcAddress(GetModuleHandleA("vulkan-1.dll"), name);
+    if (!sym) sym = (void*)GetProcAddress(GetModuleHandleA("librcgpu.dll"), name);
+    if (!sym) sym = (void*)GetProcAddress(GetModuleHandleA(NULL), name);
+    return sym;
+#else
+    return dlsym(RTLD_DEFAULT, name);
+#endif
+}
+
 extern "C" void rcps4_refill_dispatch(void) {
     // VK_NO_PROTOTYPES: resolve the C entry points via the linked libvulkan.
     PFN_vkCreateInstance pCreateInstance =
-        (PFN_vkCreateInstance)dlsym(RTLD_DEFAULT, "vkCreateInstance");
+        (PFN_vkCreateInstance)resolve_symbol("vkCreateInstance");
     PFN_vkEnumeratePhysicalDevices pEnumPhys =
-        (PFN_vkEnumeratePhysicalDevices)dlsym(RTLD_DEFAULT, "vkEnumeratePhysicalDevices");
+        (PFN_vkEnumeratePhysicalDevices)resolve_symbol("vkEnumeratePhysicalDevices");
     PFN_vkGetPhysicalDeviceProperties pGetProps =
-        (PFN_vkGetPhysicalDeviceProperties)dlsym(RTLD_DEFAULT, "vkGetPhysicalDeviceProperties");
+        (PFN_vkGetPhysicalDeviceProperties)resolve_symbol("vkGetPhysicalDeviceProperties");
     PFN_vkEnumerateDeviceExtensionProperties pEnumExt =
-        (PFN_vkEnumerateDeviceExtensionProperties)dlsym(RTLD_DEFAULT, "vkEnumerateDeviceExtensionProperties");
+        (PFN_vkEnumerateDeviceExtensionProperties)resolve_symbol("vkEnumerateDeviceExtensionProperties");
     PFN_vkCreateDevice pCreateDevice =
-        (PFN_vkCreateDevice)dlsym(RTLD_DEFAULT, "vkCreateDevice");
+        (PFN_vkCreateDevice)resolve_symbol("vkCreateDevice");
     PFN_vkGetDeviceProcAddr pGetProc =
-        (PFN_vkGetDeviceProcAddr)dlsym(RTLD_DEFAULT, "vkGetDeviceProcAddr");
+        (PFN_vkGetDeviceProcAddr)resolve_symbol("vkGetDeviceProcAddr");
     if (!pCreateInstance || !pEnumPhys || !pGetProps || !pEnumExt ||
         !pCreateDevice || !pGetProc) {
         fprintf(stderr, "RC dispatch refill: loader symbols missing\n");
         return;
     }
-    unsigned char* disp = (unsigned char*)dlsym(RTLD_DEFAULT,
+    unsigned char* disp = (unsigned char*)resolve_symbol(
         "_ZN2vk6detail28defaultDispatchLoaderDynamicE");
     if (!disp) {
         fprintf(stderr, "RC dispatch refill: no dispatcher object\n");

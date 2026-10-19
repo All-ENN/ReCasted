@@ -10,10 +10,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
 #include <pthread.h>
 #include <time.h>
+#include <SDL3/SDL.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
+#endif
 
 #define USER_ID 1
 #define ORBIS_OK 0
@@ -74,7 +79,11 @@ static ABI int32_t system_param(int32_t id,int32_t *value) {
     case 1: *value=language(); break;           /* language (1 = English US, 8 = Russian) */
     case 2: *value=1; break;                    /* date format DD/MM/YYYY */
     case 3: *value=1; break;                    /* 24-hour clock */
+#ifdef _WIN32
+    case 4: *value=(int32_t)(compat_utc_offset(time(NULL))/60); break;
+#else
     case 4: { time_t now=time(NULL); struct tm t; localtime_r(&now,&t); *value=(int32_t)(t.tm_gmtoff/60); break; }
+#endif
     case 5: *value=0; break;                    /* summer time */
     case 7: *value=0; break;                    /* parental level off */
     case 1000: *value=1; break;                 /* enter button = cross */
@@ -89,7 +98,59 @@ static ABI int32_t system_status(unsigned char *status) {
 }
 static ABI int32_t system_event(void *event) { (void)event; return SYSTEM_NO_EVENT; }
 static ABI int32_t hide_splash(void) { note("SystemService: splash screen hidden"); return 0; }
-static ABI int32_t launch_browser(void) { note("SystemService: web browser request ignored (offline)"); return 0; }
+/* Quit to Desktop (scripts/quit_menu.py): the patched menus call the browser with these
+ * addresses. "bb:q" (title menu) closes the game; "bb:p" (System menu, in the world) marks the
+ * Exit Game that follows, and "bb:d" (its confirmation dialog) answers 1 to show the Quit to
+ * Desktop text and arms the quit. The game then saves and leaves the world, and closes as soon
+ * as it starts the intro logos (a menu/logo_ file opens) with no save data mounted, or when the
+ * title screen is built ("bb:t", with the intro skipped). An unanswered dialog disarms it after
+ * two minutes. */
+static int quit_pending, quit_waiting;
+static time_t quit_armed;
+static pthread_mutex_t quit_lock=PTHREAD_MUTEX_INITIALIZER;
+static void quit_game(void) {
+    note("Quit to Desktop");
+    SDL_Event quit={.type=SDL_EVENT_QUIT};
+    SDL_PushEvent(&quit);
+}
+static int quit_ready(void) { return quit_armed && time(NULL)-quit_armed<120; }
+void runtime_quit_on_open(const char *guest) {
+    if (!quit_armed || !guest || !strstr(guest,"/menu/logo_")) return;
+    pthread_mutex_lock(&quit_lock);
+    if (quit_ready()) {
+        quit_armed=0;
+        /* A save still writing finishes first (runtime_quit_on_save_done). */
+        if (runtime_savedata_mounted()) quit_waiting=1; else quit_game();
+    }
+    pthread_mutex_unlock(&quit_lock);
+}
+void runtime_quit_on_save_done(void) {
+    pthread_mutex_lock(&quit_lock);
+    if (quit_waiting && !runtime_savedata_mounted()) { quit_waiting=0; quit_game(); }
+    pthread_mutex_unlock(&quit_lock);
+}
+static ABI int32_t launch_browser(const char *url) {
+    if (url && !strcmp(url,"bb:q")) { quit_game(); return 0; }
+    if (url && !strcmp(url,"bb:p")) { quit_pending=1; return 0; }
+    if (url && !strcmp(url,"bb:d")) {
+        pthread_mutex_lock(&quit_lock);
+        const int armed=quit_pending;
+        quit_pending=0;
+        quit_armed=armed ? time(NULL) : 0;
+        pthread_mutex_unlock(&quit_lock);
+        return armed;
+    }
+    if (url && !strcmp(url,"bb:t")) {
+        pthread_mutex_lock(&quit_lock);
+        if (quit_ready() || quit_waiting) quit_game();
+        quit_armed=0;
+        quit_waiting=0;
+        pthread_mutex_unlock(&quit_lock);
+        return 0;
+    }
+    note("SystemService: web browser request ignored (offline)");
+    return 0;
+}
 
 /* ---- NetCtl / Net / Http / Ssl: no network ---- */
 static int32_t net_errno;
@@ -137,7 +198,11 @@ static ABI int32_t http_epoll(int32_t ctx,void **handle) {
 }
 static ABI int32_t http_wait(void *handle,void *events,int32_t max,int64_t timeout) {
     (void)handle; (void)events; (void)max;
+#ifdef _WIN32
+    if (timeout>0) compat_sleep_ns((uint64_t)timeout*1000);
+#else
     if (timeout>0) { struct timespec t={timeout/1000000,(timeout%1000000)*1000}; nanosleep(&t,NULL); }
+#endif
     return 0; /* no events: nothing is in flight */
 }
 
@@ -246,10 +311,12 @@ static ABI int32_t ime_init(const ImeParam *param, const void *extended) {
     utf16_to_utf8(param->title,128,prompt,sizeof(prompt));
     const char *preset=getenv("BB_IME_TEXT");
     if (preset) { ime_complete(0,preset); return 0; }
-    if (!bbgpu_text_input_begin(initial,prompt[0] ? prompt : "Text")) {
-        const char *name=getenv("BB_USER_NAME");
-        ime_complete(0,name ? name : initial[0] ? initial : "Hunter");
-    } else printf("Runtime: ImeDialog opened: type in the game window, Enter to confirm, Esc to cancel\n");
+    /* An empty field starts with the player name (launcher) or "Hunter": a controller alone
+     * can accept it (the port has no on-screen keyboard). */
+    const char *name=getenv("BB_USER_NAME");
+    const char *start=initial[0] ? initial : name && *name ? name : "Hunter";
+    if (!bbgpu_text_input_begin(start,prompt[0] ? prompt : "Text")) ime_complete(0,start);
+    else printf("Runtime: ImeDialog opened: shown on screen; keyboard Enter or Cross accepts, Esc or Circle cancels\n");
     return 0;
 }
 static ABI int32_t ime_status(void) {
@@ -277,6 +344,16 @@ static ABI int32_t trophy_handle(int32_t *handle) { if (!handle) return TROPHY_I
 static ABI int32_t trophy_register(int32_t ctx,int32_t handle,uint64_t options) { (void)ctx; (void)handle; (void)options; return 0; }
 static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *platinum) {
     (void)ctx; (void)handle;
+    /* <user>/trophies.log ("id unix-time" per line) is read by the launcher's Trophies page,
+     * also when the game was started without it (shortcut, Steam). */
+    if (id>=0 && id<128) {
+        char path[600];
+        snprintf(path,sizeof(path),"%s/trophies.log",runtime_file_user_dir());
+        pthread_mutex_lock(&lock);
+        FILE *log=fopen(path,"a");
+        if (log) { fprintf(log,"%d %lld\n",id,(long long)time(NULL)); fclose(log); }
+        pthread_mutex_unlock(&lock);
+    }
     printf("Runtime: trophy %d unlocked\n",id);
     if (platinum) *platinum=-1;
     return 0;
@@ -467,10 +544,28 @@ static const RuntimeExport exports[]={
     {"sceDiscMapIsRequestOnHDD",discmap_on_hdd}, {"sceDiscMap_8A828CAEE7EDD5E9",discmap_8a82},
     {"sceVoiceInit",ok_void}, {"sceVoiceEnd",ok_void},
 };
-uintptr_t runtime_services_resolve(const char *name) {
-    const uintptr_t online=runtime_net_resolve(name); /* BB_ONLINE=1: the online module first */
-    return online ? online : RUNTIME_LOOKUP(exports,name);
+/* Co-op (BB_ONLINE=1): network and PSN calls go to the shadNet libraries in bbgpu when they
+ * implement them. Trophies, voice and the store/profile dialogs stay here. */
+static int online_symbol(const char *symbol) {
+    static const char *const online[]={"sceNet","sceNp","sceHttp","sceSsl"};
+    static const char *const local[]={"sceNpTrophy","sceNpCommerce","sceNpProfileDialog"};
+    int match=0;
+    for (size_t i=0;i<sizeof(online)/sizeof(*online);++i)
+        if (!strncmp(symbol,online[i],strlen(online[i]))) match=1;
+    for (size_t i=0;i<sizeof(local)/sizeof(*local);++i)
+        if (!strncmp(symbol,local[i],strlen(local[i]))) match=0;
+    return match;
 }
-#else
-uintptr_t runtime_services_resolve(const char *name) { (void)name; return 0; }
-#endif
+uintptr_t runtime_services_resolve(const char *name) {
+    static int online=-1;
+    if (online<0) { const char *v=getenv("BB_ONLINE"); online=v && v[0]=='1'; }
+    if (online) {
+        const char *symbol=runtime_symbol(name);
+        if (symbol && online_symbol(symbol)) {
+            uintptr_t address=bbgpu_resolve(name);
+            if (address) return address;
+            printf("Co-op: %s has no online version; using the offline one\n",symbol);
+        }
+    }
+    return RUNTIME_LOOKUP(exports,name);
+}

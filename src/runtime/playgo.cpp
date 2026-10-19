@@ -59,13 +59,13 @@ int32_t check_ids(const uint16_t* ids, uint32_t n) {
 
 } // namespace
 
-int32_t playgo_close(uint32_t handle) {
+int32_t ABI playgo_close(uint32_t handle) {
     (void)handle; // stateless: nothing held
     return 0;
 }
 
-int32_t playgo_get_eta(uint32_t handle, const uint16_t* ids, uint32_t n,
-                       int64_t* eta) {
+int32_t ABI playgo_get_eta(uint32_t handle, const uint16_t* ids, uint32_t n,
+                           int64_t* eta) {
     (void)handle;
     if (!eta) {
         return kBadPointer;
@@ -78,8 +78,8 @@ int32_t playgo_get_eta(uint32_t handle, const uint16_t* ids, uint32_t n,
     return 0;
 }
 
-int32_t playgo_get_progress(uint32_t handle, const uint16_t* ids, uint32_t n,
-                            PlayGoProgress* out) {
+int32_t ABI playgo_get_progress(uint32_t handle, const uint16_t* ids, uint32_t n,
+                                PlayGoProgress* out) {
     (void)handle;
     if (!out) {
         return kBadPointer;
@@ -98,8 +98,8 @@ int32_t playgo_get_progress(uint32_t handle, const uint16_t* ids, uint32_t n,
     return 0;
 }
 
-int32_t playgo_prefetch(uint32_t handle, const uint16_t* ids, uint32_t n,
-                        int8_t locus) {
+int32_t ABI playgo_prefetch(uint32_t handle, const uint16_t* ids, uint32_t n,
+                            int8_t locus) {
     (void)handle;
     int32_t r = check_ids(ids, n);
     if (r) {
@@ -111,7 +111,7 @@ int32_t playgo_prefetch(uint32_t handle, const uint16_t* ids, uint32_t n,
     return 0; // local disk needs no prefetch
 }
 
-int32_t playgo_terminate() {
+int32_t ABI playgo_terminate() {
     return 0;
 }
 

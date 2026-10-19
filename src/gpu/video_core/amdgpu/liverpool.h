@@ -219,11 +219,15 @@ private:
                 return {};
             }
             void unhandled_exception() {
+#if __cpp_exceptions
                 try {
                     std::rethrow_exception(std::current_exception());
                 } catch (const std::exception& e) {
                     UNREACHABLE_MSG("Unhandled exception: {}", e.what());
                 }
+#else
+                std::terminate();
+#endif
             }
             void return_void() {}
             struct empty {};

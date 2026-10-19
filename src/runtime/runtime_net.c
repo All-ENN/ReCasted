@@ -2,6 +2,13 @@
  * (gpu/bbnet: libbbnet.so beside libbbgpu.so), loaded here on the first such import. Offline,
  * or when the module is missing or fails to start, they stay with the runtime's offline
  * versions (runtime_services.c). Trophies, voice and the store/profile dialogs always stay here. */
+#ifdef _WIN32
+#include "runtime.h"
+void runtime_net_configure(const char *app0, const char *serial, const char *title, const char *version) { (void)app0;(void)serial;(void)title;(void)version; }
+int runtime_net_enabled(void) { return 0; }
+int runtime_net_symbol(const char *symbol) { (void)symbol; return 0; }
+uintptr_t runtime_net_resolve(const char *name) { (void)name; return 0; }
+#else
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "gpu/bbnet/bbnet.h"
@@ -90,3 +97,4 @@ uintptr_t runtime_net_resolve(const char *name) {
     if (resolve && !address) printf("Online: %s has no online version; the offline one is used\n",symbol);
     return address;
 }
+#endif

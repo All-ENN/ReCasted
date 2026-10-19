@@ -1,6 +1,9 @@
 /* PS4 virtual memory: direct (physical) pool, flexible memory, reservations,
  * protection changes and queries. One sparse memfd backs the whole direct
  * pool, so any mapping of any physical range aliases the same storage.
+ * Windows: a pagefile-backed section plays the memfd's part, and the PS4 user range is
+ * reserved as one placeholder that views of the section replace (VirtualAlloc2/MapViewOfFile3,
+ * as shadPS4 does); see the "host mappings" section below.
  * Guest addresses are placed below 1 TiB (PS4 user range): GPU descriptors
  * encode 40-bit addresses, so host-default 0x7f... addresses would not fit. */
 #define _GNU_SOURCE
@@ -9,15 +12,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
-#include <stdatomic.h>
 #include <limits.h>
 #include <pthread.h>
 #include <time.h>
-#ifndef _WIN32
 #include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 /* sceKernelGetDirectMemorySize on retail PS4: 5056 MiB. BB_DMEM_MB raises it (the resolution
  * patches above 1080p need about 4 GiB more; run.sh sets it). */
 static uint64_t pool_size_bytes(void) {
@@ -35,6 +40,12 @@ static uint64_t pool_size_bytes(void) {
 #define PAGE UINT64_C(16384)
 #define USER_MIN UINT64_C(0x1000000000)
 #define USER_MAX UINT64_C(0xfc00000000)
+/* PS4 Orbis OS separates CPU flexible memory from GPU direct memory arenas.
+ * In Insomniac's engine, 2GB direct memory arena slots start at 0x1000000000
+ * (Slot 0 is hardcoded at 0x1000000000). To prevent libc/unhinted flexible
+ * memory from claiming 0x1000000000 and displacing Slot 0, flexible memory
+ * defaults to FLEX_BASE (128 GiB, safely above all arena slots < 0x1800000000). */
+#define FLEX_BASE UINT64_C(0x2000000000)
 #define LIMIT 4096
 #define INVALID ((int32_t)UINT32_C(0x80020016))
 #define NO_MEMORY ((int32_t)UINT32_C(0x8002000c))
@@ -72,59 +83,18 @@ static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock)
 static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&lock); }
 static Block blocks[LIMIT];
 static Vma *vmas; static size_t vma_count, vma_capacity;
+#ifndef _WIN32
 static int pool_fd=-1;
-/* bbport: direct memory in GPU-visible system memory the GPU library allocates (dma-buf chunks,
- * BB_GUEST_GPU_MEMORY=1): the GPU reads the game's data in place instead of the CPU copying it
- * into staging buffers first. Chunks are allocated when the game allocates direct memory in them;
- * a chunk the GPU library cannot provide stays in the memfd. */
-#define CHUNK (UINT64_C(256) << 20)
-typedef int (*GuestChunkAlloc)(uint64_t phys, uint64_t size);
-static GuestChunkAlloc chunk_alloc;
-static int *chunk_fds; /* per CHUNK of direct memory: -1 not decided, -2 memfd, -3 memfd the GPU
-                        * imported (host memory: VK_EXT_external_memory_host), else a dma-buf fd */
-#define CHUNK_IMPORTED (-3)
-/* Released memory in a chunk the GPU uses is cleared, not punched out: the GPU holds those pages. */
-#define GPU_CHUNK(fd) ((fd)>=0 || (fd)==CHUNK_IMPORTED)
-/* Drivers whose dma-buf maps at offset 0 only (NVIDIA): a chunk per direct allocation instead of
- * the CHUNK grid. The game maps each of its allocations once, whole, so its mappings and the
- * backing view start at offset 0 of their chunk. */
+#endif
 static unsigned char *backing_base; /* second view of the pool: host writes bypass guest/GPU page protection */
-static int whole_chunks;
-typedef struct { uint64_t phys, size; int fd; } Region;
-#define MAX_REGIONS 256
-static Region regions[MAX_REGIONS];
-static size_t region_count;
-/* The region holding phys (sorted by phys), or NULL; *next: start of the next region above. */
-static const Region *region_at(uint64_t phys, uint64_t *next) {
-    *next=POOL_SIZE;
-    for (size_t i=0;i<region_count;++i) {
-        if (phys<regions[i].phys) { *next=regions[i].phys; return NULL; }
-        if (phys<regions[i].phys+regions[i].size) return &regions[i];
-    }
-    return NULL;
-}
-static void add_region(uint64_t phys, uint64_t size) {
-    if (region_count==MAX_REGIONS) return;
-    int fd=chunk_alloc(phys,size);
-    if (fd>=0 && mmap(backing_base+phys,size,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)==MAP_FAILED) {
-        close(fd);
-        fd=-1;
-    }
-    size_t i=region_count;
-    while (i>0 && regions[i-1].phys>phys) { regions[i]=regions[i-1]; --i; }
-    regions[i]=(Region){phys,size,fd>=0 || fd==CHUNK_IMPORTED ? fd : -2};
-    ++region_count;
-}
 #define FLEX_SPAN (UINT64_C(1024) * 1024 * 1024)
 static uint64_t flex_bitmap[FLEX_SPAN/PAGE/64];
 /* GPU hooks (bbgpu): notified outside the lock, in order, after each operation. */
 typedef void (*GpuRange)(uintptr_t address, uint64_t size);
 static GpuRange hook_map, hook_unmap, hook_invalidate;
-static GpuRange hook_note_write; /* Data written into GPU memory (runtime_memory_note_write) */
+static GpuRange hook_note_write;
 enum { HOOK_MAP, HOOK_UNMAP, HOOK_INVALIDATE };
 typedef struct { int kind; uintptr_t address; uint64_t size; } PendingHook;
-// rcps4: 4096 entries (bulk first-frame maps; a single BatchMap can hold hundreds).
-// 4096 entries are 96 KiB of BSS; a mid-batch drain is still TODO.
 static PendingHook pending[4096]; static size_t pending_count;
 static size_t allocations, maps, flexible_maps, protects, queries;
 static uint64_t live_bytes, flexible_bytes;
@@ -135,6 +105,176 @@ static int host_prot(int prot) {
     /* GPU read/write bits (0x10/0x20) need host access for the future GPU backend. */
     return ((prot & 0x11) ? PROT_READ : 0) | ((prot & 0x22) ? PROT_WRITE|PROT_READ : 0) | ((prot & 4) ? PROT_EXEC|PROT_READ : 0);
 }
+#ifdef _WIN32
+/* ---- host mappings (Windows) ----
+ * [USER_MIN,USER_MAX) is covered by regions, each one placeholder or one view of the
+ * section. Mapping a range carves it out as a single placeholder first: views overlapping
+ * it are unmapped, placeholders coalesced and split, and the parts of views outside the
+ * range mapped again with the page protections they had (GPU page tracking included). */
+typedef struct { uintptr_t start, end; uint64_t phys; int mapped; } HostRegion;
+typedef struct { uintptr_t start, end; DWORD protect; } ProtRun;
+static HostRegion *regions; static size_t region_count, region_capacity;
+static HANDLE section;
+static DWORD win_prot(int prot) {
+    if (prot & PROT_EXEC) return (prot & PROT_WRITE) ? PAGE_EXECUTE_READWRITE : (prot & PROT_READ) ? PAGE_EXECUTE_READ : PAGE_EXECUTE;
+    if (prot & PROT_WRITE) return PAGE_READWRITE;
+    return (prot & PROT_READ) ? PAGE_READONLY : PAGE_NOACCESS;
+}
+static void win_fail(const char *what, uintptr_t address, uint64_t size) {
+    fprintf(stderr,"STOP: %s failed at %p (+0x%" PRIx64 "), error %lu\n",what,(void *)address,size,GetLastError());
+    exit(21);
+}
+static size_t region_index(uintptr_t a) { /* first region with end > a */
+    size_t lo=0, hi=region_count;
+    while (lo<hi) { size_t mid=(lo+hi)/2; if (regions[mid].end<=a) lo=mid+1; else hi=mid; }
+    return lo;
+}
+static void region_insert(size_t at, HostRegion r) {
+    if (region_count==region_capacity) {
+        size_t capacity=region_capacity ? region_capacity*2 : 256;
+        HostRegion *next=realloc(regions,capacity*sizeof(*regions));
+        if (!next) { fputs("Out of memory (host regions)\n",stderr); exit(1); }
+        regions=next; region_capacity=capacity;
+    }
+    memmove(regions+at+1,regions+at,(region_count-at)*sizeof(*regions));
+    regions[at]=r; ++region_count;
+}
+static void region_erase(size_t at, size_t n) {
+    memmove(regions+at,regions+at+n,(region_count-at-n)*sizeof(*regions)); region_count-=n;
+}
+/* The guest range is reserved before anything else can be placed there (runtime_start). */
+void runtime_memory_reserve(void) {
+    if (region_count) return;
+    if (!VirtualAlloc2(NULL,(void *)USER_MIN,USER_MAX-USER_MIN,MEM_RESERVE|MEM_RESERVE_PLACEHOLDER,PAGE_NOACCESS,NULL,0))
+        win_fail("reserving the PS4 address range (link with --disable-high-entropy-va)",USER_MIN,USER_MAX-USER_MIN);
+    region_insert(0,(HostRegion){USER_MIN,USER_MAX,0,0});
+}
+/* Guest memory committed only as the game maps it: the whole pool did not fit Windows' commit
+ * limit (RAM + page file) at once (pool()). */
+static int commit_on_map;
+static void commit_backing(uint64_t phys, uint64_t size) {
+    if (!commit_on_map || VirtualAlloc(backing_base+phys,size,MEM_COMMIT,PAGE_READWRITE)) return;
+    fprintf(stderr,"Runtime: cannot commit %" PRIu64 " MiB more guest memory (error %lu): Windows' "
+            "page file is too small for this resolution; let Windows manage its size, or use a "
+            "lower output resolution\n",size>>20,GetLastError());
+    win_fail("committing guest memory",(uintptr_t)(backing_base+phys),size);
+}
+static void view_map(const HostRegion *r, DWORD protect) {
+    DWORD initial=protect==PAGE_NOACCESS ? PAGE_READWRITE : protect, old;
+    commit_backing(r->phys,r->end-r->start);
+    if (!MapViewOfFile3(section,GetCurrentProcess(),(void *)r->start,r->phys,r->end-r->start,MEM_REPLACE_PLACEHOLDER,initial,NULL,0))
+        win_fail("MapViewOfFile3",r->start,r->end-r->start);
+    if (initial!=protect && !VirtualProtect((void *)r->start,r->end-r->start,protect,&old))
+        win_fail("VirtualProtect",r->start,r->end-r->start);
+}
+static size_t save_protections(uintptr_t start, uintptr_t end, ProtRun **runs, size_t count, size_t *capacity) {
+    for (uintptr_t at=start; at<end;) {
+        MEMORY_BASIC_INFORMATION m;
+        if (!VirtualQuery((void *)at,&m,sizeof(m))) win_fail("VirtualQuery",at,0);
+        uintptr_t next=(uintptr_t)m.BaseAddress+m.RegionSize;
+        if (next>end) next=end;
+        if (count==*capacity) { *capacity=*capacity ? *capacity*2 : 16; *runs=realloc(*runs,*capacity*sizeof(**runs)); }
+        (*runs)[count++]=(ProtRun){at,next,m.Protect};
+        at=next;
+    }
+    return count;
+}
+/* Leaves [a,b) as exactly one unmapped placeholder; returns its region index. */
+static size_t carve_host(uintptr_t a, uintptr_t b) {
+    size_t first=region_index(a), last=first;
+    if (first==region_count || regions[first].start>a) win_fail("guest range outside the reservation",a,b-a);
+    while (last<region_count && regions[last].start<b) ++last;
+    if (regions[last-1].end<b) win_fail("guest range outside the reservation",a,b-a);
+    uintptr_t lo=regions[first].start, hi=regions[last-1].end;
+    HostRegion left=regions[first], right=regions[last-1];
+    int keep_left=left.mapped && lo<a, keep_right=right.mapped && b<hi;
+    if (first==last-1 && !left.mapped && lo==a && hi==b) return first;
+    ProtRun *runs=NULL; size_t nruns=0, capacity=0, left_runs=0;
+    if (keep_left) left_runs=nruns=save_protections(lo,a,&runs,nruns,&capacity);
+    if (keep_right) nruns=save_protections(b,hi,&runs,nruns,&capacity);
+    for (size_t i=first;i<last;++i) if (regions[i].mapped) {
+        if (!UnmapViewOfFile2(GetCurrentProcess(),(void *)regions[i].start,MEM_PRESERVE_PLACEHOLDER))
+            win_fail("UnmapViewOfFile2",regions[i].start,regions[i].end-regions[i].start);
+    }
+    if (last-first>1 && !VirtualFree((void *)lo,hi-lo,MEM_RELEASE|MEM_COALESCE_PLACEHOLDERS))
+        win_fail("coalescing placeholders",lo,hi-lo);
+    region_erase(first,last-first);
+    region_insert(first,(HostRegion){lo,hi,0,0});
+    size_t at=first;
+    if (lo<a) {
+        if (!VirtualFree((void *)lo,a-lo,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) win_fail("splitting a placeholder",lo,a-lo);
+        regions[at].end=a;
+        region_insert(at+1,(HostRegion){a,hi,0,0});
+        if (keep_left) {
+            regions[at].phys=left.phys; regions[at].mapped=1;
+            view_map(&regions[at],PAGE_READWRITE);
+        }
+        ++at;
+    }
+    if (b<hi) {
+        if (!VirtualFree((void *)a,b-a,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) win_fail("splitting a placeholder",a,b-a);
+        regions[at].end=b;
+        region_insert(at+1,(HostRegion){b,hi,0,0});
+        if (keep_right) {
+            regions[at+1].phys=right.phys+(b-right.start); regions[at+1].mapped=1;
+            view_map(&regions[at+1],PAGE_READWRITE);
+        }
+    }
+    for (size_t i=0;i<nruns;++i) {
+        DWORD old;
+        if (runs[i].protect!=PAGE_READWRITE && !VirtualProtect((void *)runs[i].start,runs[i].end-runs[i].start,runs[i].protect,&old))
+            win_fail("restoring page protection",runs[i].start,runs[i].end-runs[i].start);
+    }
+    (void)left_runs;
+    free(runs);
+    return at;
+}
+static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
+    size_t i=carve_host(address,address+size);
+    if (reserved) return 0;
+    regions[i].phys=phys; regions[i].mapped=1;
+    view_map(&regions[i],win_prot(prot));
+    return 0;
+}
+static int host_unmap(uintptr_t address, uint64_t size) { carve_host(address,address+size); return 0; }
+static int host_protect(uintptr_t address, uint64_t size, int prot) {
+    DWORD protect=win_prot(prot), old;
+    uintptr_t end=address+size;
+    for (size_t i=region_index(address); i<region_count && regions[i].start<end; ++i) {
+        if (!regions[i].mapped) continue;
+        uintptr_t a=regions[i].start>address ? regions[i].start : address, b=regions[i].end<end ? regions[i].end : end;
+        if (!VirtualProtect((void *)a,b-a,protect,&old)) return -1;
+    }
+    return 0;
+}
+/* Released pages read as zero when reused, like the memfd's punched holes. */
+static void host_discard(uint64_t phys, uint64_t size) { commit_backing(phys,size); memset(backing_base+phys,0,size); }
+/* Direct memory occupies [0,POOL_SIZE) of the section, flexible memory [POOL_SIZE,+FLEX_SPAN). */
+static int pool(void) {
+    if (backing_base) return 0;
+    runtime_memory_reserve();
+    uint64_t bytes=POOL_SIZE+FLEX_SPAN;
+    /* BB_GUEST_COMMIT_ON_MAP=1: the fallback below from the start (tests). */
+    const char *on_map=getenv("BB_GUEST_COMMIT_ON_MAP");
+    if (on_map && on_map[0]=='1') SetLastError(ERROR_COMMITMENT_LIMIT);
+    else section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,SEC_COMMIT,bytes,NULL,NULL,0);
+    if (!section && (GetLastError()==ERROR_NO_SYSTEM_RESOURCES || GetLastError()==ERROR_COMMITMENT_LIMIT)) {
+        /* The pool is sized for the largest resolutions (BB_DMEM_MB, 12+ GiB) and committed at
+         * once it exceeded RAM + page file (error 1450) although the game maps much less: then
+         * it is reserved and committed as the game maps it (commit_backing). */
+        DWORD error=GetLastError();
+        section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,SEC_RESERVE,bytes,NULL,NULL,0);
+        if (section) {
+            commit_on_map=1;
+            printf("Runtime: %" PRIu64 " MiB of guest memory do not fit Windows' commit limit at once "
+                   "(error %lu): committed as the game maps it\n",bytes>>20,error);
+        }
+    }
+    if (!section) { fprintf(stderr,"Runtime: cannot create %" PRIu64 " MiB of guest memory (error %lu); is the page file large enough?\n",bytes>>20,GetLastError()); return -1; }
+    backing_base=MapViewOfFile3(section,GetCurrentProcess(),NULL,0,bytes,0,PAGE_READWRITE,NULL,0);
+    return backing_base ? 0 : -1;
+}
+#else
 /* Direct memory occupies [0,POOL_SIZE) of the memfd, flexible memory [POOL_SIZE,+FLEX_SPAN). */
 static int pool(void) {
     if (pool_fd>=0) return 0;
@@ -143,106 +283,21 @@ static int pool(void) {
     void *view=mmap(NULL,POOL_SIZE+FLEX_SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_NORESERVE,pool_fd,0);
     if (view==MAP_FAILED) return -1;
     backing_base=view;
-    chunk_fds=malloc((POOL_SIZE/CHUNK+1)*sizeof(int));
-    if (!chunk_fds) return -1;
-    for (uint64_t c=0;c<=POOL_SIZE/CHUNK;++c) chunk_fds[c]=-1;
     return 0;
 }
-/* Size of direct memory chunk c (the last one may be shorter). */
-static uint64_t chunk_size(uint64_t c) {
-    const uint64_t start=c*CHUNK;
-    return POOL_SIZE-start<CHUNK ? POOL_SIZE-start : CHUNK;
+void runtime_memory_reserve(void) {}
+static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
+    void *mapped = !reserved
+        ? mmap((void *)address,size,prot,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)phys)
+        : mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0);
+    return mapped==MAP_FAILED ? -1 : 0;
 }
-/* Decides where the chunks of [phys, phys+size) of direct memory live (lock held). */
-static void ensure_chunks(uint64_t phys, uint64_t size) {
-    if (!chunk_fds || phys>=POOL_SIZE) return;
-    if (whole_chunks) {
-        if (!chunk_alloc) return;
-        const uint64_t end=phys+size<POOL_SIZE ? phys+size : POOL_SIZE;
-        for (uint64_t at=phys;at<end;) {
-            uint64_t next;
-            const Region *r=region_at(at,&next);
-            if (r) { at=r->phys+r->size; continue; }
-            const uint64_t gap_end=next<end ? next : end;
-            add_region(at,gap_end-at);
-            at=gap_end;
-        }
-        return;
-    }
-    const uint64_t last=(phys+size-1<POOL_SIZE ? phys+size-1 : POOL_SIZE-1)/CHUNK;
-    for (uint64_t c=phys/CHUNK;c<=last;++c) {
-        if (chunk_fds[c]!=-1) continue;
-        int fd=chunk_alloc ? chunk_alloc(c*CHUNK,chunk_size(c)) : -1;
-        if (fd>=0 && mmap(backing_base+c*CHUNK,chunk_size(c),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)==MAP_FAILED) {
-            close(fd);
-            fd=-1;
-        }
-        chunk_fds[c]=fd>=0 || fd==CHUNK_IMPORTED ? fd : -2;
-    }
+static int host_unmap(uintptr_t address, uint64_t size) { return munmap((void *)address,size); }
+static int host_protect(uintptr_t address, uint64_t size, int prot) { return mprotect((void *)address,size,prot); }
+static void host_discard(uint64_t phys, uint64_t size) {
+    fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)phys,(off_t)size);
 }
-/* mmap of direct or flexible memory at phys, split where it crosses chunks. */
-static void *map_phys(uintptr_t address, uint64_t size, int prot, uint64_t phys) {
-    if (!chunk_fds || phys>=POOL_SIZE)
-        return mmap((void *)address,size,prot,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)phys);
-    ensure_chunks(phys,size);
-    for (uint64_t done=0;whole_chunks && done<size;) {
-        const uint64_t at=phys+done;
-        uint64_t next;
-        const Region *r=region_at(at,&next);
-        const uint64_t room=r ? r->phys+r->size-at : next-at, n=size-done<room ? size-done : room;
-        void *p = r && r->fd>=0
-            ? mmap((void *)(address+done),n,prot,MAP_SHARED|MAP_FIXED,r->fd,(off_t)(at-r->phys))
-            : mmap((void *)(address+done),n,prot,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)at);
-        if (p==MAP_FAILED) {
-            static int reported;
-            if (reported++ < 4)
-                fprintf(stderr,"Runtime: mapping direct memory %#" PRIx64 "+%#" PRIx64 " from %s failed: %s\n",
-                        at,n,r && r->fd>=0 ? "a GPU-visible dma-buf (whole-allocation chunk)" : "the memfd",strerror(errno));
-            return MAP_FAILED;
-        }
-        done+=n;
-        if (done==size) return (void *)address;
-    }
-    for (uint64_t done=0;done<size;) {
-        const uint64_t at=phys+done, c=at/CHUNK;
-        const uint64_t room=c*CHUNK+chunk_size(c)-at, n=size-done<room ? size-done : room;
-        void *p = chunk_fds[c]>=0
-            ? mmap((void *)(address+done),n,prot,MAP_SHARED|MAP_FIXED,chunk_fds[c],(off_t)(at-c*CHUNK))
-            : mmap((void *)(address+done),n,prot,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)at);
-        if (p==MAP_FAILED) {
-            static int reported;
-            if (reported++ < 4)
-                fprintf(stderr,"Runtime: mapping direct memory %#" PRIx64 "+%#" PRIx64 " from %s failed: %s\n",
-                        at,n,chunk_fds[c]>=0 ? "a GPU-visible dma-buf chunk" : "the memfd",strerror(errno));
-            return MAP_FAILED;
-        }
-        done+=n;
-    }
-    return (void *)address;
-}
-/* Returns released physical memory to zero: hole punching in the memfd, a clear in a chunk. */
-static void zero_phys(uint64_t phys, uint64_t size) {
-    for (uint64_t done=0;done<size;) {
-        const uint64_t at=phys+done;
-        if (!chunk_fds || at>=POOL_SIZE) {
-            fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)at,(off_t)(size-done));
-            return;
-        }
-        if (whole_chunks) {
-            uint64_t next;
-            const Region *r=region_at(at,&next);
-            const uint64_t room=r ? r->phys+r->size-at : next-at, n=size-done<room ? size-done : room;
-            if (r && GPU_CHUNK(r->fd)) memset(backing_base+at,0,n);
-            else fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)at,(off_t)n);
-            done+=n;
-            continue;
-        }
-        const uint64_t c=at/CHUNK, room=c*CHUNK+chunk_size(c)-at, n=size-done<room ? size-done : room;
-        if (GPU_CHUNK(chunk_fds[c])) memset(backing_base+at,0,n);
-        else fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)at,(off_t)n);
-        done+=n;
-    }
-}
+#endif
 static void queue_hook(int kind, uintptr_t address, uint64_t size) {
     GpuRange hook = kind==HOOK_MAP ? hook_map : kind==HOOK_UNMAP ? hook_unmap : hook_invalidate;
     if (!hook) return;
@@ -277,7 +332,7 @@ static uint64_t flex_alloc(uint64_t size) {
 }
 static void flex_free(uint64_t phys, uint64_t size) {
     flex_set((phys-POOL_SIZE)/PAGE,size/PAGE,0);
-    fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)phys,(off_t)size);
+    host_discard(phys,size);
 }
 static size_t vma_index(uintptr_t a) { /* first VMA with end > a */
     size_t lo=0, hi=vma_count;
@@ -344,9 +399,6 @@ static void drop_range(uintptr_t start, uintptr_t end) {
     }
     vma_erase(i,n);
 }
-/* bbport: write traps (runtime_memory_trap, below), kept across the game's own changes. */
-static void trap_reapply(uintptr_t start, uintptr_t end);
-static void trap_forget(uintptr_t start, uintptr_t end);
 /* Places a host mapping; with MAP_FIXED it replaces what the guest had there. */
 static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t alignment,
                      int kind, int type, uint64_t phys) {
@@ -355,15 +407,13 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
         if (!address || address%PAGE) return INVALID;
         if ((flags & MAP_NO_OVERWRITE) && overlaps(address,address+size,1)) return NO_MEMORY;
     } else {
+        if (kind==KIND_FLEXIBLE && (!address || address<FLEX_BASE)) address=FLEX_BASE;
         address=find_free(address,size,alignment);
         if (!address) return NO_MEMORY;
     }
-    void *mapped = kind!=KIND_RESERVED
-        ? map_phys(address,size,host_prot(prot),phys)
-        : mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0);
-    if (mapped==MAP_FAILED) return NO_MEMORY;
+    if (host_map(address,size,host_prot(prot),kind==KIND_RESERVED,phys)) return NO_MEMORY;
+    void *mapped=(void *)address;
     drop_range(address,address+size);
-    trap_forget(address,address+size); /* a new mapping starts without traps */
     if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys})) return NO_MEMORY;
     if (kind==KIND_FLEXIBLE) flexible_bytes+=size;
     if (kind!=KIND_RESERVED) queue_hook(HOOK_MAP,address,size);
@@ -411,7 +461,6 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
         if (!overlap) break;
     }
     blocks[slot] = (Block){start, size, type, 1}; *out = (int64_t)start;
-    ensure_chunks(start,size);
     ++allocations; live_bytes += size;
     write_unlock();
     printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
@@ -427,12 +476,12 @@ static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags,
     return result;
 }
 static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
+    void *requested = out ? *out : NULL;
     write_lock();
     int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
     write_unlock();
     flush_hooks();
-    if (!result) printf("Runtime: mapped direct memory %p, size=%" PRIu64 ", prot=0x%x\n", *out, size, prot);
-    else printf("Runtime: mapping direct memory %#" PRIx64 ", size=%" PRIu64 " failed (error %#x)\n", (uint64_t)physical, size, (unsigned)result);
+    if (!result) printf("Runtime: mapped direct memory %p (hint %p), size=%" PRIu64 ", prot=0x%x\n", *out, requested, size, prot);
     return result;
 }
 static ABI int32_t direct_map_named(void **out, uint64_t size, int prot, int flags, int64_t physical,
@@ -449,10 +498,9 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
         }
     for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i) {
         uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
-        if (munmap((void *)a,b-a)) return INVALID;
+        if (host_unmap(a,b-a)) return INVALID;
     }
     drop_range(start,end);
-    trap_forget(start,end);
     return 0;
 }
 static ABI int32_t direct_unmap(void *address, uint64_t size) {
@@ -493,7 +541,7 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
         if (right.size) for (int j=0;j<LIMIT;++j) if (!blocks[j].used) { blocks[j]=right; break; }
         live_bytes-=e-a;
     }
-    zero_phys(start,size); /* zero on reuse */
+    host_discard(start,size); /* zero on reuse */
     write_unlock();
     flush_hooks();
     return 0;
@@ -508,11 +556,12 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
     return result;
 }
 static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
+    void *requested = inout ? *inout : NULL;
     write_lock();
     int32_t result=map_flexible_locked(inout,size,prot,flags);
     write_unlock();
     flush_hooks();
-    if (!result) printf("Runtime: mapped flexible memory %p, size=%" PRIu64 ", prot=0x%x\n", *inout, size, prot);
+    if (!result) printf("Runtime: mapped flexible memory %p (hint %p), size=%" PRIu64 ", prot=0x%x\n", *inout, requested, size, prot);
     else fprintf(stderr,"Runtime: flexible map of %" PRIu64 " bytes failed (0x%x), in use=%" PRIu64 "\n",
                  size, (unsigned)result, flexible_bytes);
     return result;
@@ -521,26 +570,6 @@ static ABI int32_t map_flexible_named(void **inout, uint64_t size, int prot, int
     (void)name; return map_flexible(inout,size,prot,flags);
 }
 static ABI int32_t release_flexible(void *address, uint64_t size) { return direct_unmap(address,size); }
-/* POSIX mmap: the game's libc grows its malloc heap with anonymous private mappings once the
- * heap it started with is full (seen after minutes of area streaming). They come from flexible
- * memory as sceKernelMapFlexibleMemory does; files are not mapped. MAP_FAILED (-1) and errno on
- * failure, as POSIX. */
-static _Atomic uint64_t heap_growths;
-uint64_t runtime_heap_growths(void) { return atomic_load(&heap_growths); }
-static ABI void *posix_mmap(void *addr, uint64_t size, int prot, int flags, int fd, int64_t offset) {
-    atomic_fetch_add(&heap_growths,1);
-    enum { MAP_ANON_FLAG=0x1000, POSIX_ENOMEM=12, POSIX_ENODEV=19, POSIX_EINVAL=22 };
-    if (!(flags & MAP_ANON_FLAG) || fd!=-1 || offset) { *runtime_errno()=POSIX_ENODEV; return (void *)-1; }
-    if (!size) { *runtime_errno()=POSIX_EINVAL; return (void *)-1; }
-    void *out=(flags & MAP_FIXED_FLAG) ? addr : NULL;
-    const int32_t result=map_flexible(&out,align_up(size,PAGE),prot & 0x37,flags & MAP_FIXED_FLAG);
-    uint64_t sites[3];
-    runtime_guest_call_sites(sites);
-    printf("Runtime: mmap %#" PRIx64 " bytes for the game (its heap grows) from +%#" PRIx64 " < +%#" PRIx64 " < +%#" PRIx64 "\n",
-           size,sites[0],sites[1],sites[2]);
-    if (result) { *runtime_errno()=result==NO_MEMORY ? POSIX_ENOMEM : POSIX_EINVAL; return (void *)-1; }
-    return out;
-}
 static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_t alignment) {
     if (!alignment) alignment=PAGE;
     if (!inout || !size || size%PAGE || !valid_alignment(alignment)) return INVALID;
@@ -557,8 +586,7 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     uintptr_t end=start+align_up(size,PAGE);
     start&=~(uintptr_t)(PAGE-1);
     if ((prot & ~0x37) || !covered(start,end,0)) return INVALID;
-    if (mprotect((void *)start,end-start,host_prot(prot))) return INVALID;
-    trap_reapply(start,end); /* pages with write traps stay read-only */
+    if (host_protect(start,end-start,host_prot(prot))) return INVALID;
     int error; size_t i=carve(start,end,&error);
     if (error) return NO_MEMORY;
     for (; i<vma_count && vmas[i].start<end; ++i) { vmas[i].prot=prot; if (type>=0) vmas[i].type=type; }
@@ -631,7 +659,11 @@ static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, in
         case 4: result=protect_locked((uintptr_t)e->start,e->length,(uint8_t)e->prot,e->type); break;
         default: result=INVALID;
         }
-        if (result) break;
+        if (result) {
+            fprintf(stderr, "Runtime: batch_map entry %d/%d op=%d start=%p len=%" PRIu64 " off=0x%" PRIx64 " prot=0x%x FAILED (0x%x)\n",
+                    done, count, e->operation, e->start, e->length, e->offset, e->prot, (unsigned)result);
+            break;
+        }
     }
     write_unlock();
     flush_hooks();
@@ -650,7 +682,6 @@ static const RuntimeExport exports[]={
     {"sceKernelMprotect",kernel_mprotect}, {"sceKernelQueryMemoryProtection",query_protection},
     {"sceKernelVirtualQuery",virtual_query}, {"sceKernelGetDirectMemoryType",direct_memory_type},
     {"sceKernelBatchMap",batch_map}, {"sceKernelBatchMap2",batch_map2},
-    {"mmap",posix_mmap},
 };
 uintptr_t runtime_memory_resolve(const char *name) {
     /* Direct-memory NIDs are exercised by test_runtime.c before names are loaded. */
@@ -668,6 +699,15 @@ static uintptr_t low_next=LOW_MIN;
 void *runtime_low_map(size_t size, int prot) {
     size=align_up(size,PAGE);
     write_lock();
+#ifdef _WIN32
+    void *p=NULL;
+    while (!p && low_next+size<=USER_MIN) {
+        p=VirtualAlloc((void *)low_next,size,MEM_RESERVE|MEM_COMMIT,win_prot(prot));
+        low_next+=size+UINT64_C(65536); /* unmapped gap catches overruns; allocation granularity */
+    }
+    write_unlock();
+    return p;
+#else
     void *p=MAP_FAILED;
     while (low_next+size<=USER_MIN) {
         p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
@@ -676,6 +716,7 @@ void *runtime_low_map(size_t size, int prot) {
     }
     write_unlock();
     return p==MAP_FAILED ? NULL : p;
+#endif
 }
 /* ---- GPU library interface (gpu/shim/bbgpu.cpp) ---- */
 /* Optimizations switched off at run time (diagnostics): the number in the file named by
@@ -695,34 +736,26 @@ void *runtime_low_map(size_t size, int prot) {
  * 1073741824 the lock-free UpdateImage path for clean, tracked images. */
 /* Bits 32 and up: the draw pipeline and related GPU thread work (gpu/shim/bbport_toggles.h). */
 uint64_t runtime_disabled_optimizations;
-/* bbport: a second number in BB_TOGGLE_FILE: temporary experiment bits (BbToggle::Experiment). */
-uint64_t runtime_experiment_bits;
 /* Speculative readers of guest memory (GPU draw-preparation workers) register a recovery
  * point: a fault on that thread jumps back to it instead of terminating (probe.c). */
 __thread sigjmp_buf *runtime_fault_recover;
 static void *toggle_watcher(void *path) {
     for (unsigned long long last=ULLONG_MAX;;) {
         FILE *f=fopen(path,"r");
-        unsigned long long value=0, experiment=0;
-        if (f) { if (fscanf(f,"%llu %llu",&value,&experiment)<1) value=0; fclose(f); }
-        __atomic_store_n(&runtime_experiment_bits,(uint64_t)experiment,__ATOMIC_RELEASE);
+        unsigned long long value=0;
+        if (f) { if (fscanf(f,"%llu",&value)!=1) value=0; fclose(f); }
         if (value!=last) {
             __atomic_store_n(&runtime_disabled_optimizations,(uint64_t)value,__ATOMIC_RELEASE);
             printf("Runtime: disabled optimizations mask=%llu\n",value);
             last=value;
         }
+#ifdef _WIN32
+        compat_sleep_ns(250000000);
+#else
         struct timespec t={0,250000000}; nanosleep(&t,NULL);
+#endif
     }
     return NULL;
-}
-/* bbport: the GPU library provides direct memory chunks (see CHUNK). */
-void runtime_memory_set_guest_chunk_whole(int whole) { whole_chunks=whole; }
-/* bbport: the host address of direct memory phys in the backing view (host memory import). */
-void *runtime_memory_backing_pointer(uint64_t phys) { return backing_base ? backing_base+phys : NULL; }
-void runtime_memory_set_guest_chunk_allocator(int (*alloc)(uint64_t phys, uint64_t size)) {
-    write_lock();
-    chunk_alloc=alloc;
-    write_unlock();
 }
 void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalidate) {
     const char *toggles=getenv("BB_TOGGLE_FILE");
@@ -734,10 +767,6 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
     write_unlock();
     flush_hooks();
 }
-/* The CPU is about to write [address, address+size) without the guest's code doing it
- * (a file read into it): the GPU side is told first (Rasterizer::InvalidateMemory), for the parts
- * the GPU can access, as a driver is told of a resource update. Its write tracking then has
- * nothing to catch there. */
 void runtime_memory_set_note_write_hook(GpuRange note) { hook_note_write=note; }
 void runtime_memory_note_write(uintptr_t address, uint64_t size) {
     GpuRange hook=hook_note_write ? hook_note_write : hook_invalidate;
@@ -754,167 +783,11 @@ void runtime_memory_note_write(uintptr_t address, uint64_t size) {
     read_unlock();
     for (int i=0;i<n;++i) hook(starts[i],ends[i]-starts[i]);
 }
-/* bbport BB_GUEST_IN_PLACE without page protection: pages whose CPU writes the GPU side must hear
- * of (a VRAM copy of them, a texture made from them), one bit per 4 KiB page below 2^40. The GPU
- * side sets and clears them where it used to protect; the writers it cannot see coming (libc
- * imports, file reads, hooked game code) check them after writing and tell it, as a driver is
- * told of a resource update. */
-#define WATCH_LIMIT (1ull<<40)
-static _Atomic(uint64_t) *write_watch;
-static GpuRange hook_cpu_write;
-void runtime_memory_set_cpu_write_hook(GpuRange hook) {
-    if (!write_watch) {
-        void *bits=mmap(NULL,WATCH_LIMIT>>15,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
-        if (bits==MAP_FAILED) { perror("bbport: write watch bitmap"); return; }
-        write_watch=bits;
-    }
-    hook_cpu_write=hook;
-}
-void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch) {
-    if (!write_watch || !size || address>=WATCH_LIMIT) return;
-    uint64_t first=address>>12, last=(address+size-1)>>12;
-    if (last>=(WATCH_LIMIT>>12)) last=(WATCH_LIMIT>>12)-1;
-    for (uint64_t word=first>>6; word<=last>>6; ++word) {
-        const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
-        const uint64_t mask=(hi==63 ? ~0ull : (2ull<<hi)-1) & ~((1ull<<lo)-1);
-        if (watch) atomic_fetch_or_explicit(&write_watch[word],mask,memory_order_release);
-        else atomic_fetch_and_explicit(&write_watch[word],~mask,memory_order_release);
-    }
-}
-void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) {
-    if (!write_watch || !size || address>=WATCH_LIMIT || address+size>WATCH_LIMIT) return;
-    const uint64_t first=address>>12, last=(address+size-1)>>12;
-    for (uint64_t word=first>>6; word<=last>>6; ++word) {
-        const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
-        const uint64_t mask=(hi==63 ? ~0ull : (2ull<<hi)-1) & ~((1ull<<lo)-1);
-        if (atomic_load_explicit(&write_watch[word],memory_order_acquire) & mask) {
-            hook_cpu_write(address,size);
-            return;
-        }
-    }
-}
-/* bbport: write traps the GPU side keeps on guest pages, by reason (bits: a VRAM copy of the page,
- * an image made from it, ...). A page with any reason is read-only for the game even where its
- * own protection allows writes; the fault goes to the GPU library's handlers, and each clears
- * only its own reason. One owner for these protections: the layer's VRAM copies and the texture
- * cache trap the same pages, and one's unprotect must not drop the other's trap. Reasons from 16 up
- * trap reads too (no access: the page's data is newer elsewhere, a VRAM copy). Lock order: the
- * runtime's lock, then trap_mutex (as kernel_mprotect, which keeps the traps). */
-#define TRAP_LIMIT (1ull<<40)
-#define TRAP_NO_ACCESS 0xf0u
-static uint8_t *trap_reasons; /* one byte per 4 KiB page below TRAP_LIMIT (reserved, not committed) */
-static pthread_mutex_t trap_mutex=PTHREAD_MUTEX_INITIALIZER;
-/* A page's trap level: 0 none, 1 read-only, 2 no access. */
-static int trap_level(uint8_t reasons) { return !reasons ? 0 : (reasons & TRAP_NO_ACCESS) ? 2 : 1; }
-/* The pages [a, b) to the game's protection, without write at level 1, without access at 2
- * (runtime lock held). */
-static void trap_apply(uintptr_t a, uintptr_t b, int level) {
-    for (size_t i=vma_index(a); i<vma_count && vmas[i].start<b; ++i) {
-        if (vmas[i].kind==KIND_RESERVED) continue;
-        const uintptr_t s=vmas[i].start>a ? vmas[i].start : a, e=vmas[i].end<b ? vmas[i].end : b;
-        const int prot=host_prot(vmas[i].prot);
-        mprotect((void *)s,e-s,level==2 ? PROT_NONE : level ? (prot & ~PROT_WRITE) : prot);
-    }
-}
-/* No traps in [start, end) any more: a mapping replaced or gone (runtime lock held). */
-static void trap_forget(uintptr_t start, uintptr_t end) {
-    if (!trap_reasons || start>=TRAP_LIMIT) return;
-    if (end>TRAP_LIMIT) end=TRAP_LIMIT;
-    pthread_mutex_lock(&trap_mutex);
-    memset(trap_reasons+(start>>12),0,((end+4095)>>12)-(start>>12));
-    pthread_mutex_unlock(&trap_mutex);
-}
-/* Pages with traps in [start, end) read-only (or no access) again after the game changed their
- * protection (runtime lock held). */
-static void trap_reapply(uintptr_t start, uintptr_t end) {
-    if (!trap_reasons || start>=TRAP_LIMIT) return;
-    if (end>TRAP_LIMIT) end=TRAP_LIMIT;
-    pthread_mutex_lock(&trap_mutex);
-    uintptr_t run=0; int run_level=0;
-    for (uintptr_t p=start>>12; p<(end+4095)>>12; ++p) {
-        const int level=trap_level(trap_reasons[p]);
-        if (run && level!=run_level) { trap_apply(run,p<<12,run_level); run=0; }
-        if (level && !run) { run=p<<12; run_level=level; }
-    }
-    if (run) trap_apply(run,end,run_level);
-    pthread_mutex_unlock(&trap_mutex);
-}
-void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int on) {
-    if (!size || address>=TRAP_LIMIT) return;
-    if (!trap_reasons) {
-        void *bytes=mmap(NULL,TRAP_LIMIT>>12,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
-        if (bytes==MAP_FAILED) { perror("bbport: write trap table"); return; }
-        uint8_t *expected=NULL;
-        if (!__atomic_compare_exchange_n(&trap_reasons,&expected,(uint8_t *)bytes,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
-            munmap(bytes,TRAP_LIMIT>>12);
-    }
-    uintptr_t end=address+size>TRAP_LIMIT ? TRAP_LIMIT : address+size;
-    read_lock();
-    pthread_mutex_lock(&trap_mutex);
-    /* Runs of pages whose trap level changes, one mprotect each. */
-    uintptr_t run=0; int run_level=0;
-    const uintptr_t first=address>>12, last=(end-1)>>12;
-    for (uintptr_t p=first; p<=last; ++p) {
-        const uint8_t old=trap_reasons[p], now=on ? (uint8_t)(old|reason) : (uint8_t)(old & ~reason);
-        if (old!=now) trap_reasons[p]=now;
-        const int level=trap_level(now), change=trap_level(old)!=level;
-        if (run && (!change || level!=run_level)) { trap_apply(run,p<<12,run_level); run=0; }
-        if (change && !run) { run=p<<12; run_level=level; }
-    }
-    if (run) trap_apply(run,(last+1)<<12,run_level);
-    pthread_mutex_unlock(&trap_mutex);
-    read_unlock();
-}
-/* bbport: a libc write about to land on pages with write traps: the GPU side is told first and
- * lifts its traps, instead of the write faulting (a fault handler waits for the draws the GPU
- * thread has queued; libc copies into small textures every frame made the game's frames late).
- * Its announcement after the write (runtime_memory_note_cpu_write) stays as it was. */
-void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
-    const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
-    if (!table || !size || address>=TRAP_LIMIT || !hook_cpu_write) return;
-    uint64_t last=(address+size-1)>>12;
-    if (last>=(TRAP_LIMIT>>12)) last=(TRAP_LIMIT>>12)-1;
-    for (uint64_t p=address>>12; p<=last; ++p)
-        if (__atomic_load_n(&table[p],__ATOMIC_RELAXED)) { hook_cpu_write(address,size); return; }
-}
-unsigned runtime_memory_trap_reasons(uintptr_t address) {
-    const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
-    return table && address<TRAP_LIMIT ? __atomic_load_n(&table[address>>12],__ATOMIC_ACQUIRE) : 0;
-}
-/* bbport: where direct memory at a guest address lives (BB_GUEST_IN_PLACE: the GPU uses the game's
- * memory where it is): its offset in direct memory and the end of the mapping, which is contiguous
- * there. 0 for anything else (flexible memory, reserved or unmapped addresses). */
-int runtime_memory_direct_phys(uintptr_t address, uint64_t *phys, uintptr_t *end) {
-    read_lock();
-    const size_t i=vma_index(address);
-    const int ok = i<vma_count && vmas[i].start<=address && address<vmas[i].end && vmas[i].kind==KIND_DIRECT;
-    if (ok) {
-        *phys=vmas[i].phys+(address-vmas[i].start);
-        *end=vmas[i].end;
-    }
-    read_unlock();
-    return ok;
-}
-/* bbport: protection and direct memory type of the mapping at address (type -1: not direct
- * memory); 0 when nothing is mapped there. */
-int runtime_memory_vma_info(uintptr_t address, int *prot, int *type, uintptr_t *end) {
-    read_lock();
-    const size_t i=vma_index(address);
-    const int ok = i<vma_count && vmas[i].start<=address && vmas[i].kind!=KIND_RESERVED;
-    if (ok) {
-        *prot=vmas[i].prot;
-        *type=vmas[i].kind==KIND_DIRECT ? vmas[i].type : -1;
-        *end=vmas[i].end;
-    }
-    read_unlock();
-    return ok;
-}
-/* Writes through the backing view; 0 when part of the range has no backing. */
 /* Guest-visible writes from the GPU side (fence labels, WriteData, downloads): every byte is
- * stored once. glibc's memcpy copies 4-7 bytes as two overlapping 4-byte stores (the same
+ * stored once. CRT/glibc memcpy copies 4-7 bytes as two overlapping 4-byte stores (the same
  * 4 bytes twice for a 4-byte label): a thread preempted between them stored the label again
- * after the guest had seen it and freed the block that held it (a free-list link ending in
- * 0x00000004: guest fault 0x263b8e7). Aligned 2, 4 and 8-byte pieces are single stores. */
+ * after the guest had seen it and freed the block that held it. Aligned 2, 4 and 8-byte
+ * pieces are single atomic stores. */
 static void store_once(unsigned char *dst, const unsigned char *src, uint64_t n) {
     if (n > 64) { memcpy(dst,src,n); return; }
     while (n) {
@@ -925,6 +798,7 @@ static void store_once(unsigned char *dst, const unsigned char *src, uint64_t n)
         else { __atomic_store_n(dst,*src,__ATOMIC_RELEASE); ++dst; ++src; --n; }
     }
 }
+/* Writes through the backing view; 0 when part of the range has no backing. */
 int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
     read_lock();
     int ok=1;
@@ -960,6 +834,19 @@ void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size) {
     }
     read_unlock();
 }
+void *runtime_memory_backing_pointer(uint64_t phys) { return backing_base ? backing_base+phys : NULL; }
+const uint64_t *runtime_memory_generation(void) { return &table_generation; }
+int runtime_memory_direct_phys(uintptr_t address, uint64_t *phys, uintptr_t *end) {
+    read_lock();
+    const size_t i=vma_index(address);
+    const int ok = i<vma_count && vmas[i].start<=address && address<vmas[i].end && vmas[i].kind==KIND_DIRECT;
+    if (ok) {
+        *phys=vmas[i].phys+(address-vmas[i].start);
+        *end=vmas[i].end;
+    }
+    read_unlock();
+    return ok;
+}
 /* Per-thread cache of recently found regions for the GPU's per-draw queries:
  * entries hold for as long as the table generation they were read at. */
 typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
@@ -980,8 +867,6 @@ static void cache_region(size_t i) {
     if (i==vma_count || (generation & 1)) return;
     region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
 }
-/* The mapping table's generation (odd while it changes): callers cache regions against it. */
-const uint64_t *runtime_memory_generation(void) { return &table_generation; }
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
@@ -1021,7 +906,7 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int 
         uintptr_t b=vmas[i].end<address+size ? vmas[i].end : address+size;
         int guest=host_prot(vmas[i].prot);
         int want=(read ? PROT_READ : 0)|(write ? PROT_WRITE|PROT_READ : 0)|(guest & PROT_EXEC);
-        mprotect((void *)a,b-a,guest & want);
+        host_protect(a,b-a,guest & want);
     }
     read_unlock();
 }
@@ -1040,9 +925,4 @@ void runtime_memory_report(void) {
     printf("Runtime: flexible maps=%zu, in use=%" PRIu64 ", protects=%zu, queries=%zu, regions=%zu\n",
            flexible_maps, flexible_bytes, protects, queries, vma_count);
 }
-#else
-void *runtime_low_map(size_t size, int prot) { (void)size; (void)prot; return NULL; }
-uintptr_t runtime_memory_resolve(const char *name) { (void)name; return 0; }
-int runtime_memory_is_mapped(uintptr_t address, uint64_t size) { (void)address; (void)size; return 0; }
-void runtime_memory_report(void) { puts("Runtime: Windows direct-memory backend not implemented"); }
-#endif
+

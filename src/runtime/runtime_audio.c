@@ -13,6 +13,9 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#ifdef _WIN32
+#include "compat_win.h"
+#endif
 #include <SDL3/SDL.h>
 
 #define PORTS 25
@@ -52,8 +55,14 @@ static size_t buffers_out, ports_opened;
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000u+(uint64_t)t.tv_nsec; }
 static void sleep_until(uint64_t deadline) {
+    uint64_t now = now_ns();
+    if (deadline <= now) return;
+#ifdef _WIN32
+    compat_sleep_ns(deadline - now);
+#else
     struct timespec t={(time_t)(deadline/1000000000u),(long)(deadline%1000000000u)};
-    while (clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,NULL)) {}
+    while (clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,NULL) == EINTR) {}
+#endif
 }
 static int sdl_audio(void) {
     if (sdl_ready<0) {
@@ -201,7 +210,12 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
                 p->adjust_ns=p->window_min>low+2*(int)bytes ? (int64_t)(period/32) : p->window_min<low ? -(int64_t)(period/32) : 0;
                 p->window_count=0;
             }
-            p->next_deadline_ns+=(uint64_t)p->adjust_ns;
+            if (p->adjust_ns < 0) {
+                uint64_t sub = (uint64_t)(-p->adjust_ns);
+                p->next_deadline_ns = p->next_deadline_ns > sub ? p->next_deadline_ns - sub : 0;
+            } else {
+                p->next_deadline_ns += (uint64_t)p->adjust_ns;
+            }
             SDL_PutAudioStreamData(p->stream,converted,(int)bytes);
         }
         ++buffers_out;

@@ -28,6 +28,7 @@
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
 #ifdef _WIN32
+#include "compat_win.h"
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -55,8 +56,12 @@ static uint64_t module_count;
 static int entered_game;
 static int gpu_enabled;
 int vulkan_smoke(void);
-
-static void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
+static void fail(const char *message) {
+    fprintf(stderr, "ERROR: %s\n", message);
+    FILE *log = fopen("rcps4_error.log", "a");
+    if (log) { fprintf(log, "ERROR: %s\n", message); fclose(log); }
+    exit(1);
+}
 
 /* The game's code was compiled for the PS4's CPU (AMD Jaguar) and runs as it is: AVX, BMI1
  * (andn/bextr/blsr/tzcnt), MOVBE, LZCNT and POPCNT, thousands of each in eboot.bin. A CPU without
@@ -313,6 +318,7 @@ static int emulate_sse4a(ucontext_t *uc, uintptr_t rip) {
     }
     return 1;
 }
+#endif
 #ifndef bit_SSE4a
 #define bit_SSE4a (1 << 6)
 #endif
@@ -473,6 +479,96 @@ static void patch_sse4a(unsigned char *image, size_t size, Segment *segments, ui
     printf("AOT SSE4a patching complete: %llu instructions patched, %zu bytes trampolines generated\n",
            patch_count, tramp_offset);
 }
+#ifdef _WIN32
+static void describe_address(char *out, size_t size, uintptr_t address) {
+    HMODULE module=NULL;
+    char name[MAX_PATH]="?";
+    if (image && address-(uintptr_t)image<0x20000000) { snprintf(out,size,"guest offset 0x%" PRIxPTR,address-(uintptr_t)image); return; }
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)address,&module) && module) {
+        GetModuleFileNameA(module,name,sizeof(name));
+        const char *base=strrchr(name,'\\');
+        snprintf(out,size,"%s+0x%" PRIxPTR,base ? base+1 : name,address-(uintptr_t)module);
+        return;
+    }
+    snprintf(out,size,"%p",(void *)address);
+}
+static int fatal_reported;
+static LONG fatal_exception(EXCEPTION_POINTERS *info) {
+    if (__atomic_exchange_n(&fatal_reported,1,__ATOMIC_ACQ_REL)) { Sleep(INFINITE); }
+    const EXCEPTION_RECORD *record=info->ExceptionRecord;
+    const CONTEXT *c=info->ContextRecord;
+    char where[MAX_PATH+64];
+    describe_address(where,sizeof(where),(uintptr_t)c->Rip);
+    FILE *log = fopen("rcps4_crash.log", "w");
+    if (record->ExceptionCode==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
+        fprintf(stderr,"Fault: %s access to %p at %s (thread %lu)\n",
+                record->ExceptionInformation[0]==1 ? "write" : record->ExceptionInformation[0]==8 ? "execute" : "read",
+                (void *)record->ExceptionInformation[1],where,GetCurrentThreadId());
+        if (log) fprintf(log,"Fault: %s access to %p at %s (thread %lu)\n",
+                record->ExceptionInformation[0]==1 ? "write" : record->ExceptionInformation[0]==8 ? "execute" : "read",
+                (void *)record->ExceptionInformation[1],where,GetCurrentThreadId());
+    } else {
+        fprintf(stderr,"Fault: exception 0x%08lx at %s (thread %lu)\n",record->ExceptionCode,where,GetCurrentThreadId());
+        if (log) fprintf(log,"Fault: exception 0x%08lx at %s (thread %lu)\n",record->ExceptionCode,where,GetCurrentThreadId());
+    }
+    fprintf(stderr,"  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n",
+            c->Rax,c->Rbx,c->Rcx,c->Rdx,c->Rsi,c->Rdi,c->Rbp,c->Rsp);
+    if (log) fprintf(log,"  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n",
+            c->Rax,c->Rbx,c->Rcx,c->Rdx,c->Rsi,c->Rdi,c->Rbp,c->Rsp);
+    if (gpu_enabled) bbgpu_dump_guest_writes(info);
+    uintptr_t rbp=(uintptr_t)c->Rbp;
+    for (int depth=0; depth<24 && rbp; ++depth) {
+        uintptr_t frame[2];
+        SIZE_T got=0;
+        if (!ReadProcessMemory(GetCurrentProcess(),(void *)rbp,frame,sizeof(frame),&got) || got!=sizeof(frame) || frame[0]<=rbp) break;
+        describe_address(where,sizeof(where),frame[1]);
+        fprintf(stderr,"  #%d %s\n",depth,where);
+        if (log) fprintf(log,"  #%d %s\n",depth,where);
+        rbp=frame[0];
+    }
+    if (log) fclose(log);
+    fflush(NULL);
+    TerminateProcess(GetCurrentProcess(),3);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
+    const EXCEPTION_RECORD *record=info->ExceptionRecord;
+    DWORD code=record->ExceptionCode;
+    if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
+        if (gpu_enabled && bbgpu_handle_fault(info,(void *)record->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
+        if (runtime_fault_recover) {
+            unsigned long long *buffer=*runtime_fault_recover;
+            runtime_fault_recover=NULL;
+            CONTEXT *c=info->ContextRecord;
+            c->Rsp=((c->Rsp-128)&~(DWORD64)15)-40;
+            c->Rcx=(DWORD64)(uintptr_t)buffer;
+            c->Rdx=1;
+            c->Rip=(DWORD64)(uintptr_t)bb_longjmp;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    if (code==EXCEPTION_ACCESS_VIOLATION || code==EXCEPTION_ILLEGAL_INSTRUCTION || code==EXCEPTION_PRIV_INSTRUCTION ||
+        code==EXCEPTION_STACK_OVERFLOW || code==EXCEPTION_INT_DIVIDE_BY_ZERO || code==EXCEPTION_DATATYPE_MISALIGNMENT ||
+        code==0xC0000008) {
+        return fatal_exception(info);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG WINAPI unhandled_fault(EXCEPTION_POINTERS *info) { return fatal_exception(info); }
+uint32_t runtime_thread_tcb_offset(void);
+static uint64_t patch_tcb_loads(const Segment *segments, uint64_t count) {
+    static const unsigned char load[]={0x65,0x48,0x8b,0x04,0x25,0,0,0,0};
+    uint32_t displacement=runtime_thread_tcb_offset();
+    uint64_t patched=0;
+    for (uint64_t s=0;s<count;++s) {
+        if (!(segments[s].flags&1) || segments[s].size<sizeof(load)) continue;
+        unsigned char *at=image+segments[s].address, *end=at+segments[s].size-sizeof(load);
+        for (; at<=end; ++at)
+            if (at[0]==0x65 && !memcmp(at,load,sizeof(load))) { memcpy(at+5,&displacement,4); ++patched; at+=sizeof(load)-1; }
+    }
+    return patched;
+}
+#else
 static void fault(int sig, siginfo_t *info, void *context) {
     /* rcps4: AMD SSE4a faults resume here (probe.c emulation above). */
     if (sig == SIGILL) {
@@ -578,7 +674,6 @@ static void fault(int sig, siginfo_t *info, void *context) {
     }
     _exit(128 + sig);
 }
-#endif
 /* Watchdog: dump RIP and the rbp frame chain of every thread (guest offsets
  * when inside the image). Reads use process_vm_readv so bad frames cannot fault. */
 static uintptr_t exe_base;
@@ -624,6 +719,7 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
     usleep(100000);
     _exit(128 + sig);
 }
+#endif
 /* param.sfo lookup: string or integer value of key, 0 when absent. */
 static int sfo_value(const char *path, const char *key, char *text, size_t text_size, uint32_t *number) {
     FILE *f=fopen(path,"rb");
@@ -708,9 +804,34 @@ void runtime_restart(void) {
 #endif
 }
 
+#ifdef _WIN32
+static void cleanup_timer(void) {
+    timeEndPeriod(1);
+}
+#endif
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-#ifndef _WIN32
+    setvbuf(stderr, NULL, _IONBF, 0);
+#ifdef _WIN32
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        freopen("CONOUT$", "w", stdout);
+        freopen("CONOUT$", "w", stderr);
+        freopen("CONIN$", "r", stdin);
+    }
+    timeBeginPeriod(1);
+    atexit(cleanup_timer);
+    ULONG_PTR stack_low = 0, stack_high = 0;
+    GetCurrentThreadStackLimits(&stack_low, &stack_high);
+    if (stack_low && stack_high > stack_low) {
+        VirtualAlloc((void *)stack_low, stack_high - stack_low, MEM_COMMIT, PAGE_READWRITE);
+    }
+    SYSTEM_INFO system_info; GetSystemInfo(&system_info); page_size = system_info.dwPageSize;
+    AddVectoredExceptionHandler(1, vectored_fault);
+    SetUnhandledExceptionFilter(unhandled_fault);
+    runtime_memory_reserve();
+    runtime_thread_tcb_offset();
+#else
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
     mallopt(M_ARENA_MAX,1);
@@ -762,7 +883,7 @@ int main(int argc, char **argv) {
     }
     bbgpu_register_kernel();
 #ifdef _WIN32
-    SYSTEM_INFO system_info; GetSystemInfo(&system_info); page_size = system_info.dwPageSize;
+    (void)timeout_seconds;
 #else
     page_size = (size_t)sysconf(_SC_PAGESIZE);
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
@@ -931,6 +1052,9 @@ int main(int argc, char **argv) {
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
     if (!cpu_only) bbgpu_patch_image(image, size);
     patch_sse4a(image, size, segments, ns, sse4a_trampolines, sse4a_tramp_cap);
+#ifdef _WIN32
+    printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
+#endif
     protect(sse4a_trampolines, sse4a_tramp_cap, 5);
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
@@ -978,6 +1102,7 @@ int main(int argc, char **argv) {
      * while waiting on main (kick handshake), IDLE main starves = priority
      * inversion that stock ShadPS4 (no demotion) never has. Env-gated for A/B:
      * RC_SCHED_IDLE=0 skips the demotion. */
+#ifndef _WIN32
     {
         const char *idle_env = getenv("RC_SCHED_IDLE");
         struct sched_param idle_param;
@@ -989,6 +1114,7 @@ int main(int argc, char **argv) {
         else
             printf("rcps4: main thread at SCHED_IDLE (producers first)\n");
     }
+#endif
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
 #ifdef _WIN32

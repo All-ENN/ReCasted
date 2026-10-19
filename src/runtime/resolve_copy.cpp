@@ -49,10 +49,15 @@ int32_t create_await_attach(int32_t r, void** out) {
     return r;
 }
 
-using SceCreateFn = int32_t(void**, void**, void* (*)(void*), void*, const char*);
-using PosixCreateFn = int32_t(void**, void**, void* (*)(void*), void*);
+#ifndef ABI
+#define ABI __attribute__((sysv_abi))
+#endif
 
-static void log_spawn(const char* name, void* (*entry)(void*), void* arg) {
+using GuestThreadEntry = void* (ABI *)(void*);
+using SceCreateFn = int32_t ABI (void**, void**, GuestThreadEntry, void*, const char*);
+using PosixCreateFn = int32_t ABI (void**, void**, GuestThreadEntry, void*);
+
+static void log_spawn(const char* name, GuestThreadEntry entry, void* arg) {
     // Temporary hang diagnosis (Bink IO vanishes): which guest function each
     // thread starts at. Env-gated via RC_TRACE_STUB (same gate as stub logs).
     static int on = -1;
@@ -66,8 +71,8 @@ static void log_spawn(const char* name, void* (*entry)(void*), void* arg) {
     }
 }
 
-int32_t create_sce_wrap(void** out, void** attr, void* (*entry)(void*),
-                        void* arg, const char* name) {
+int32_t ABI create_sce_wrap(void** out, void** attr, GuestThreadEntry entry,
+                            void* arg, const char* name) {
     static SceCreateFn* f = nullptr;
     if (!f) {
         f = (SceCreateFn*)runtime_resolve("6UgtwV+0zb4#p#J", 0); // stock spelling
@@ -79,8 +84,8 @@ int32_t create_sce_wrap(void** out, void** attr, void* (*entry)(void*),
     return create_await_attach(f(out, attr, entry, arg, name), out);
 }
 
-int32_t create_posix_wrap(void** out, void** attr, void* (*entry)(void*),
-                          void* arg) {
+int32_t ABI create_posix_wrap(void** out, void** attr, GuestThreadEntry entry,
+                              void* arg) {
     static PosixCreateFn* f = nullptr;
     if (!f) {
         f = (PosixCreateFn*)runtime_resolve("OxhIB8LB-PQ#I#J", 0);
@@ -92,8 +97,8 @@ int32_t create_posix_wrap(void** out, void** attr, void* (*entry)(void*),
     return create_await_attach(f(out, attr, entry, arg), out);
 }
 
-int32_t create_posix_name_wrap(void** out, void** attr, void* (*entry)(void*),
-                               void* arg, const char* name) {
+int32_t ABI create_posix_name_wrap(void** out, void** attr, GuestThreadEntry entry,
+                                   void* arg, const char* name) {
     static SceCreateFn* f = nullptr; // same arity as the sce create
     if (!f) {
         f = (SceCreateFn*)runtime_resolve("Jmi+9w9u0E4#I#J", 0);
@@ -106,7 +111,7 @@ int32_t create_posix_name_wrap(void** out, void** attr, void* (*entry)(void*),
 
 // Retail PS4 ignores DebugRaiseExceptionOnReleaseMode (Sony libc's abort path);
 // bbport stops on both variants. Keep the plain one loud, nop only release-mode.
-int32_t debug_raise_nop(int code, uint64_t argument) {
+int32_t ABI debug_raise_nop(int code, uint64_t argument) {
     (void)code;
     (void)argument;
     return 0;
@@ -114,18 +119,23 @@ int32_t debug_raise_nop(int code, uint64_t argument) {
 
 // --- signature adapters (guest SysV == host SysV, only repacking) ---
 
-int sched_yield_guest() {
+int ABI sched_yield_guest() {
+#ifdef _WIN32
+    if (!SwitchToThread()) Sleep(0);
+    return 0;
+#else
     return sched_yield();
+#endif
 }
 
-int setschedparam_adapter(void* thread, int policy, const sched_param* param) {
+int ABI setschedparam_adapter(void* thread, int policy, const sched_param* param) {
     if (!param) {
         return 22;
     }
     return thread_setschedparam(thread, policy, param->sched_priority);
 }
 
-int getschedparam_adapter(void* thread, int* policy, sched_param* param) {
+int ABI getschedparam_adapter(void* thread, int* policy, sched_param* param) {
     if (!param) {
         return 22;
     }
@@ -137,7 +147,7 @@ int getschedparam_adapter(void* thread, int* policy, sched_param* param) {
     return r;
 }
 
-int attrgetschedparam_adapter(void* slot, int* policy, sched_param* param) {
+int ABI attrgetschedparam_adapter(void* slot, int* policy, sched_param* param) {
     if (!param) {
         return 22;
     }

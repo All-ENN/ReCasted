@@ -44,7 +44,9 @@ void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, Ru
 Frontend::WindowSDL* g_window = nullptr;
 
 namespace Libraries::GnmDriver { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
+#ifndef _WIN32
 namespace Libraries::AvPlayer { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
+#endif
 namespace Libraries::VideoOut { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
 namespace Libraries::Kernel { void RegisterEventQueue(Core::Loader::SymbolsResolver* sym); }
 
@@ -134,12 +136,15 @@ u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
 }
 
 void MemoryManager::CopySparseMemory(VAddr source, u8* dest, u64 size) {
-    static const bool precise = (EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise);
-    if (precise) {
+    if (!size) return;
+    // GPU direct and flexible memory (>= 0x10'0000'0000ULL) must be read through the backing view.
+    // Reading guest virtual addresses directly risks faults against GPU page tracking (PROT_NONE)
+    // or race conditions with concurrent munmap during scene transitions.
+    if (source >= 0x10'0000'0000ULL) {
         runtime_memory_read_backing(source, dest, size);
         return;
     }
-    if (size && CachedMapped(source, size)) {
+    if (CachedMapped(source, size)) {
         std::memcpy(dest, reinterpret_cast<const void*>(source), size);
         return;
     }
@@ -236,7 +241,11 @@ extern "C" {
 
 int rcgpu_init(const RcGpuConfig* config) {
     g_sdk_version = config->sdk_version;
+#ifdef _WIN32
+    if (config->user_dir) _putenv_s("RC_GPU_USER_DIR", config->user_dir);
+#else
     if (config->user_dir) setenv("RC_GPU_USER_DIR", config->user_dir, 0);
+#endif
     VideoCore::LoadRenderDoc();
     VideoCore::SetOutputDir(config->user_dir ? config->user_dir : "user/captures", "capture");
     Core::Emulator::FillElfInfo(*config);
@@ -275,7 +284,9 @@ void rcgpu_register_kernel(void) {
     Libraries::Kernel::StartKernelService();
     Core::Loader::SymbolsResolver resolver;
     Libraries::Kernel::RegisterEventQueue(&resolver);
+#ifndef _WIN32
     Libraries::AvPlayer::RegisterLib(&resolver);
+#endif
 }
 
 uintptr_t rcgpu_resolve(const char* scoped_nid) {
@@ -290,10 +301,15 @@ uintptr_t rcgpu_resolve(const char* scoped_nid) {
 }
 
 int rcgpu_handle_fault(void* ucontext, void* address) {
-    if (Core::Signals::Instance()->DispatchAccessViolation(ucontext, address)) {
-        return 1;
+    bool handled = Core::Signals::Instance()->DispatchAccessViolation(ucontext, address);
+    if (!handled) {
+        static int unhandled_count = 0;
+        if (unhandled_count++ < 10) {
+            fprintf(stderr, "rcgpu_handle_fault: unhandled fault at %p\n", address);
+            fflush(stderr);
+        }
     }
-    return 0;
+    return handled ? 1 : 0;
 }
 
 void rcgpu_dump_guest_writes(void*) {}

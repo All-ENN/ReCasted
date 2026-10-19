@@ -16,12 +16,61 @@ BASE = 0x400000
 import os
 
 patches = []
-if os.getenv("RC_60FPS", "0") == "1":
-    # Illusion 60 FPS Unlock (0x01b23444 in XML - 0x400000 BASE = 0x1723444)
+
+# TLSF coalesce unlink crash guard (fixes intermittent SIGSEGV at 0xe4d409 during scene transitions)
+# If next_block->prev_free or next_free is NULL, abort coalescing cleanly and return current_block.
+cave_addr = 0x2c5a410
+hook_addr = 0xe4d409
+resume_addr = 0xe4d411
+disp_resume = resume_addr - (cave_addr + 23)
+stub_bytes = (
+    b"\x48\x85\xc9" +                   # test rcx, rcx
+    b"\x74\x12" +                       # jz abort
+    b"\x48\x85\xdb" +                   # test rbx, rbx
+    b"\x74\x0d" +                       # jz abort
+    b"\x48\x89\x59\x18" +               # mov [rcx + 0x18], rbx
+    b"\x48\x89\x4b\x10" +               # mov [rbx + 0x10], rcx
+    b"\xe9" + struct.pack("<i", disp_resume) +  # jmp resume_addr (0xe4d411)
+    b"\x5b" +                           # abort: pop rbx
+    b"\x48\x89\xf0" +                   # mov rax, rsi
+    b"\xc3"                             # ret
+)
+disp_cave = cave_addr - (hook_addr + 5)
+hook_bytes = b"\xe9" + struct.pack("<i", disp_cave) + b"\x90\x90\x90"
+patches.append((cave_addr, stub_bytes))
+patches.append((hook_addr, hook_bytes))
+
+# SceneDispatcher event handler NULL guard (fixes intermittent SIGSEGV at 0x17d9fcd during rapid state transitions)
+# If rdi (scene handler object) is NULL, branch to the default fallback handler (0x17d9fdf) instead of crashing on [rdi]->vtable.
+cave2_addr = 0x2c5a430
+hook2_addr = 0x17d9fcd
+return2_addr = 0x17da013
+fallback2_addr = 0x17d9fdf
+disp_ret2 = return2_addr - (cave2_addr + 22)
+disp_fb2 = fallback2_addr - (cave2_addr + 27)
+stub2_bytes = (
+    b"\x48\x85\xff" +                   # test rdi, rdi
+    b"\x74\x11" +                       # jz fallback (to offset 22)
+    b"\x48\x8b\x07" +                   # mov rax, [rdi]
+    b"\x89\x14\x24" +                   # mov [rsp], edx
+    b"\x4c\x89\xd2" +                   # mov rdx, r10
+    b"\xff\x50\x38" +                   # call [rax + 0x38]
+    b"\xe9" + struct.pack("<i", disp_ret2) +  # jmp return2_addr (0x17da013)
+    b"\xe9" + struct.pack("<i", disp_fb2)     # fallback: jmp fallback2_addr (0x17d9fdf)
+)
+disp_cave2 = cave2_addr - (hook2_addr + 5)
+hook2_bytes = b"\xe9" + struct.pack("<i", disp_cave2) + b"\x90" * 9
+patches.append((cave2_addr, stub2_bytes))
+patches.append((hook2_addr, hook2_bytes))
+
+# 4. Illusion 60 FPS Unlock (eboot RVA 0x1723444: 4d69fc48010000 6641c7461e803f)
+# Replaces 30 FPS internal framerate scale with 1.0f (60 FPS). Defaults to enabled (1).
+if os.getenv("RC_60FPS", "1") == "1":
     patches.append((0x1723444, bytes.fromhex("4d69fc480100006641c7461e803f")))
 
-res_env = os.getenv("RC_RES", "").strip().lower()
-if res_env:
+# 5. Resolution Patch (default: 1080p)
+res_env = os.getenv("RC_RES", "1080p").strip().lower()
+if res_env and res_env != "native":
     presets = {
         "540p": (960, 540),
         "720p": (1280, 720),
@@ -29,6 +78,8 @@ if res_env:
         "1080p": (1920, 1080),
         "1440p": (2560, 1440),
         "2k": (2560, 1440),
+        "4k": (3840, 2160),
+        "2160p": (3840, 2160),
     }
     if res_env in presets:
         w, h = presets[res_env]
@@ -36,7 +87,7 @@ if res_env:
         parts = res_env.split("x")
         w, h = int(parts[0]), int(parts[1])
     else:
-        w, h = 1280, 720
+        w, h = 1920, 1080
     print(f"Applying resolution patch: {w}x{h}")
     # 0x01c4a9f2 - 0x400000 = 0x184a9f2: NOP the jb branch
     patches.append((0x184a9f2, b"\x90\x90"))

@@ -6,20 +6,29 @@
 // select(): sockets always fail at creation (STUB tier), so non-empty sets
 // mean untranslatable fds -> EBADF; empty sets just sleep out the timeout.
 
+#ifdef _WIN32
+#include <winsock2.h>
+#else
 #include <sys/select.h> // fd_set layout matches FreeBSD here (1024 bits)
+#endif
+#include <stdint.h>
 #include <sys/types.h>
+
+#ifndef ABI
+#define ABI __attribute__((sysv_abi))
+#endif
 
 namespace rcps4::runtime {
 
-int file_open(const char* path, int flags, ...);
-ssize_t file_read(int fd, void* buf, size_t n);
-ssize_t file_write(int fd, const void* buf, size_t n);
-int file_close(int fd);
-off_t file_lseek(int fd, off_t off, int whence);
-int file_fsync(int fd);
-int file_ftruncate(int fd, off_t len);
-int file_unlink(const char* path);
-int file_select(int nfds, void* readfds, void* writefds, void* exceptfds,
-                struct timeval* timeout);
+int ABI file_open(const char* path, int flags, ...);
+int64_t ABI file_read(int fd, void* buf, size_t n);
+int64_t ABI file_write(int fd, const void* buf, size_t n);
+int ABI file_close(int fd);
+int64_t ABI file_lseek(int fd, int64_t off, int whence);
+int ABI file_fsync(int fd);
+int ABI file_ftruncate(int fd, int64_t len);
+int ABI file_unlink(const char* path);
+int ABI file_select(int nfds, void* readfds, void* writefds, void* exceptfds,
+                    struct timeval* timeout);
 
 } // namespace rcps4::runtime

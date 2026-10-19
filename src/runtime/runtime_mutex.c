@@ -4,7 +4,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
@@ -81,13 +80,7 @@ static int32_t ensure_mutex(GuestMutex **mutex) {
 static ABI int32_t mutex_lock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
-    int r = pthread_mutex_trylock(&(*mutex)->native);
-    if (r == EBUSY) { /* contended: timed for the wait profile */
-        const uint64_t start = runtime_wait_clock();
-        r = pthread_mutex_lock(&(*mutex)->native);
-        runtime_wait_note(1, runtime_wait_clock() - start);
-    }
-    e = orbis_error(r);
+    e = orbis_error(pthread_mutex_lock(&(*mutex)->native));
     if (!e) ++locks;
     return e;
 }
@@ -133,52 +126,6 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
 typedef struct { pthread_cond_t native; } GuestCond;
 static size_t conds, waits, wakeups;
-/* rcps4: hang diagnosis (job workers parked, wakeup lost?). Env-gated
- * (RC_TRACE_COND=1); waits are capped (sites repeat, first ones map
- * handle->caller), signals/inits are capped separately and generously so a
- * lost wakeup stays visible. Local-only, revertible. */
-static int cond_trace_state = -1;
-static unsigned cond_trace_waits = 0, cond_trace_sigs = 0;
-static int cond_trace(void) {
-    if (cond_trace_state < 0) {
-        const char *env = getenv("RC_TRACE_COND");
-        cond_trace_state = env && env[0] == '1';
-    }
-    return cond_trace_state;
-}
-/* Consecutive repeats (same kind/cond/mutex/site, e.g. an audio pump
- * broadcast) collapse to one line + a periodic count; first-appearance order
- * (what the hang hunt needs) is preserved. */
-static const char *cl_last_what = "";
-static void *cl_last_c = 0, *cl_last_m = 0, *cl_last_ra = 0;
-static unsigned cl_rep = 0;
-static void cond_log_emit(const char *what, void *c, void *m, void *ra) {
-    if (what == cl_last_what && c == cl_last_c && m == cl_last_m && ra == cl_last_ra) {
-        if (++cl_rep % 50000 == 0)
-            fprintf(stderr, "RC cond %s c=%p m=%p from guest %p x%u (spam)\n",
-                    what, c, m, ra, cl_rep);
-        return;
-    }
-    cl_last_what = what; cl_last_c = c; cl_last_m = m; cl_last_ra = ra; cl_rep = 0;
-    if (m)
-        fprintf(stderr, "RC cond %s c=%p m=%p from guest %p\n", what, c, m, ra);
-    else
-        fprintf(stderr, "RC cond %s c=%p from guest %p\n", what, c, ra);
-}
-#define COND_WAIT_LOG(c,m) do { void *_ra = __builtin_return_address(0); \
-    uintptr_t _a = (uintptr_t)_ra; \
-    if (_a >= 0x800000000ull && _a < 0x810000000ull && cond_trace() && \
-        cond_trace_waits++ < 20000) cond_log_emit("wait", (void*)(c), (void*)(m), _ra); } while (0)
-#define COND_TWAIT_LOG(c,m) do { void *_ra = __builtin_return_address(0); \
-    uintptr_t _a = (uintptr_t)_ra; \
-    if (_a >= 0x800000000ull && _a < 0x810000000ull && cond_trace() && \
-        cond_trace_waits++ < 20000) cond_log_emit("timedwait", (void*)(c), (void*)(m), _ra); } while (0)
-#define COND_SIG_LOG(fmt,c) do { void *_ra = __builtin_return_address(0); \
-    uintptr_t _a = (uintptr_t)_ra; \
-    if (_a >= 0x800000000ull && _a < 0x810000000ull && cond_trace() && \
-        cond_trace_sigs++ < 200000) { \
-        const char *_w = (fmt)[8] == 's' ? "signal" : ((fmt)[8] == 'b' ? "broadcast" : "init"); \
-        cond_log_emit(_w, (void*)(c), 0, _ra); } } while (0)
 static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return orbis_error(EINVAL);
@@ -186,9 +133,7 @@ static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     if (!c) return orbis_error(ENOMEM);
     int e = pthread_cond_init(&c->native, NULL);
     if (e) { free(c); return orbis_error(e); }
-    *out = c; ++conds;
-    COND_SIG_LOG("RC cond init c=%p from guest %p\n", (void*)*out);
-    return 0;
+    *out = c; ++conds; return 0;
 }
 static int32_t ensure_cond(GuestCond **cond) {
     if (!cond) return orbis_error(EINVAL);
@@ -215,22 +160,14 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
     ++waits;
-    COND_WAIT_LOG(*cond, *mutex);
-    const uint64_t start = runtime_wait_clock();
-    const int e2 = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
-    runtime_wait_note(0, runtime_wait_clock() - start);
-    return orbis_error(e2);
+    return orbis_error(pthread_cond_wait(&(*cond)->native, &(*mutex)->native));
 }
 static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struct timespec *end) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
     ++waits;
-    COND_TWAIT_LOG(*cond, *mutex);
-    const uint64_t start = runtime_wait_clock();
-    const int e2 = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
-    runtime_wait_note(0, runtime_wait_clock() - start);
-    return timed_error(e2);
+    return timed_error(pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end));
 }
 static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t usec) {
     struct timespec end;
@@ -240,13 +177,11 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
 static ABI int32_t cond_signal(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    COND_SIG_LOG("RC cond signal c=%p from guest %p\n", (void*)*cond);
     ++wakeups; return orbis_error(pthread_cond_signal(&(*cond)->native));
 }
 static ABI int32_t cond_broadcast(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    COND_SIG_LOG("RC cond broadcast c=%p from guest %p\n", (void*)*cond);
     ++wakeups; return orbis_error(pthread_cond_broadcast(&(*cond)->native));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
@@ -266,12 +201,12 @@ static ABI int32_t posix_mutex_destroy(GuestMutex **m) { return posix_result(mut
 static ABI int32_t posix_mutex_lock(GuestMutex **m) { return posix_result(mutex_lock(m)); }
 static ABI int32_t posix_mutex_trylock(GuestMutex **m) { return posix_result(mutex_trylock(m)); }
 static ABI int32_t posix_mutex_unlock(GuestMutex **m) { return posix_result(mutex_unlock(m)); }
-static ABI int32_t posix_cond_init(GuestCond **c, void **a) { int32_t r = posix_result(cond_init(c, a, NULL)); COND_SIG_LOG("RC cond init c=%p from guest %p\n", (void*)(c ? *c : 0)); return r; }
+static ABI int32_t posix_cond_init(GuestCond **c, void **a) { return posix_result(cond_init(c, a, NULL)); }
 static ABI int32_t posix_cond_destroy(GuestCond **c) { return posix_result(cond_destroy(c)); }
-static ABI int32_t posix_cond_wait(GuestCond **c, GuestMutex **m) { COND_WAIT_LOG(c, m); return posix_result(cond_wait(c, m)); }
-static ABI int32_t posix_cond_timedwait(GuestCond **c, GuestMutex **m, const GuestTimespec *t) { COND_TWAIT_LOG(c, m); return posix_result(cond_abs_timedwait(c, m, t)); }
-static ABI int32_t posix_cond_signal(GuestCond **c) { COND_SIG_LOG("RC cond signal c=%p from guest %p\n", (void*)c); return posix_result(cond_signal(c)); }
-static ABI int32_t posix_cond_broadcast(GuestCond **c) { COND_SIG_LOG("RC cond broadcast c=%p from guest %p\n", (void*)c); return posix_result(cond_broadcast(c)); }
+static ABI int32_t posix_cond_wait(GuestCond **c, GuestMutex **m) { return posix_result(cond_wait(c, m)); }
+static ABI int32_t posix_cond_timedwait(GuestCond **c, GuestMutex **m, const GuestTimespec *t) { return posix_result(cond_abs_timedwait(c, m, t)); }
+static ABI int32_t posix_cond_signal(GuestCond **c) { return posix_result(cond_signal(c)); }
+static ABI int32_t posix_cond_broadcast(GuestCond **c) { return posix_result(cond_broadcast(c)); }
 uintptr_t runtime_mutex_resolve(const char *name) {
     if (!strcmp(name,"0TyVk4MSLt0#I#J")) return (uintptr_t)posix_cond_init;
     if (!strcmp(name,"RXXqi4CtF8w#I#J")) return (uintptr_t)posix_cond_destroy;
@@ -309,26 +244,4 @@ void runtime_mutex_report(void) {
     printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n", created, locks, unlocks);
     printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n", conds, waits, wakeups);
 }
-#else
-static ABI int32_t posix_cond_init(GuestCond **c, void **a) { int32_t r = posix_result(cond_init(c, a, NULL)); COND_SIG_LOG("RC cond init c=%p from guest %p\n", (void*)(c ? *c : 0)); return r; }
-static ABI int32_t posix_cond_destroy(GuestCond **c) { return posix_result(cond_destroy(c)); }
-static ABI int32_t posix_cond_wait(GuestCond **c, GuestMutex **m) { COND_WAIT_LOG(c, m); return posix_result(cond_wait(c, m)); }
-static ABI int32_t posix_cond_timedwait(GuestCond **c, GuestMutex **m, const GuestTimespec *t) { COND_TWAIT_LOG(c, m); return posix_result(cond_abs_timedwait(c, m, t)); }
-static ABI int32_t posix_cond_signal(GuestCond **c) { COND_SIG_LOG("RC cond signal c=%p from guest %p\n", (void*)c); return posix_result(cond_signal(c)); }
-static ABI int32_t posix_cond_broadcast(GuestCond **c) { COND_SIG_LOG("RC cond broadcast c=%p from guest %p\n", (void*)c); return posix_result(cond_broadcast(c)); }
-uintptr_t runtime_mutex_resolve(const char *name) {
-    if (!strcmp(name,"0TyVk4MSLt0#I#J")) return (uintptr_t)posix_cond_init;
-    if (!strcmp(name,"RXXqi4CtF8w#I#J")) return (uintptr_t)posix_cond_destroy;
-    if (!strcmp(name,"Op8TBGY5KHg#I#J")) return (uintptr_t)posix_cond_wait;
-    if (!strcmp(name,"27bAgiJmOh0#I#J")) return (uintptr_t)posix_cond_timedwait;
-    if (!strcmp(name,"2MOy+rUfuhQ#I#J")) return (uintptr_t)posix_cond_signal;
-    if (!strcmp(name,"mkx2fVhNMsg#I#J")) return (uintptr_t)posix_cond_broadcast;
-    if (!strcmp(name,"2Tb92quprl0#p#J")) return (uintptr_t)cond_init;
-    if (!strcmp(name,"g+PZd2hiacg#p#J")) return (uintptr_t)cond_destroy;
-    if (!strcmp(name,"WKAXJ4XBPQ4#p#J")) return (uintptr_t)cond_wait;
-    if (!strcmp(name,"BmMjYxmew1w#p#J")) return (uintptr_t)cond_timedwait;
-    if (!strcmp(name,"kDh-NfxgMtE#p#J")) return (uintptr_t)cond_signal;
-    if (!strcmp(name,"JGgj7Uvrl+A#p#J")) return (uintptr_t)cond_broadcast;
-    if (!strcmp(name,"IafI2PxcPnQ#p#J")) return (uintptr_t)mutex_timedlock; (void)name; return 0; }
-void runtime_mutex_report(void) { puts("Runtime: Windows mutex backend not implemented"); }
-#endif
+

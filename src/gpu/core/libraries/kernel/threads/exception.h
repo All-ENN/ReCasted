@@ -8,6 +8,8 @@
 
 #ifndef _WIN32
 #include <sys/signal.h>
+#else
+#include <windows.h>
 #endif
 
 namespace Core::Loader {

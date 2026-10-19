@@ -37,24 +37,24 @@ int stub_trace_on() {
 
 } // namespace
 
-void stub_void() { STUB_HIT(); }
+void ABI stub_void() { STUB_HIT(); }
 
-int stub_zero() {
+int ABI stub_zero() {
     STUB_HIT();
     return 0;
 }
 
-void* stub_null() {
+void* ABI stub_null() {
     STUB_HIT();
     return nullptr;
 }
 
-int stub_minus_one() {
+int ABI stub_minus_one() {
     STUB_HIT();
     return -1;
 }
 
-void stub_free(void* p) {
+void ABI stub_free(void* p) {
     // rcps4: deliberately a no-op, NEVER host free(). Our paired allocate stub
     // returns NULL (no host memory is ever handed out), while the game also
     // passes pointers from ITS OWN heap here (NpToolkit lobby containers on the
@@ -64,41 +64,41 @@ void stub_free(void* p) {
     (void)p;
 }
 
-int32_t stub_offline_net() {
+int32_t ABI stub_offline_net() {
     STUB_HIT();
     *runtime_errno() = 101; // ENETUNREACH, same both OSs
     return -1;
 }
 
-int32_t stub_no_socket() {
+int32_t ABI stub_no_socket() {
     STUB_HIT();
     *runtime_errno() = 97; // EAFNOSUPPORT
     return -1;
 }
 
-int32_t stub_signed_out() {
+int32_t ABI stub_signed_out() {
     STUB_HIT();
     return (int32_t)0x80550006; // NP signed-out, games branch to offline path
 }
 
-void* stub_null_ntop() {
+void* ABI stub_null_ntop() {
     STUB_HIT();
     *runtime_errno() = 97;
     return nullptr;
 }
 
-int stub_zero_pton() {
+int ABI stub_zero_pton() {
     STUB_HIT();
     *runtime_errno() = 22;
     return 0;
 }
 
-int32_t errdlg_update() {
+int32_t ABI errdlg_update() {
     STUB_HIT();
     return 3; // CommonDialog::Status::FINISHED
 }
 
-int32_t savedlg_getresult(void* result) {
+int32_t ABI savedlg_getresult(void* result) {
     STUB_HIT();
     // OrbisSaveDataDialogResult: {mode, result, buttonId, :32, dirName, param,
     // userData, reserved[32]} — 72 bytes total. USER_CANCELED is the safe answer:

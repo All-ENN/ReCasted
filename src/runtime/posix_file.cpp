@@ -14,6 +14,9 @@ int64_t runtime_file_write(int fd, const void* buffer, uint64_t size);
 int64_t runtime_file_lseek(int fd, int64_t offset, int whence);
 int32_t* runtime_errno();
 int32_t runtime_guest_errno(int host_errno);
+#ifdef _WIN32
+void compat_sleep_ns(uint64_t ns);
+#endif
 }
 
 namespace rcps4::runtime {
@@ -30,7 +33,7 @@ int fail(int64_t r) {
 
 } // namespace
 
-int file_open(const char* path, int flags, ...) {
+int ABI file_open(const char* path, int flags, ...) {
     int mode = 0644;
     if (flags & 0100 /* O_CREAT, same FreeBSD/Linux */) {
         va_list ap;
@@ -45,25 +48,25 @@ int file_open(const char* path, int flags, ...) {
     return (int)r;
 }
 
-ssize_t file_read(int fd, void* buf, size_t n) {
+int64_t ABI file_read(int fd, void* buf, size_t n) {
     int64_t r = runtime_file_read(fd, buf, (uint64_t)n);
     if (r < 0) {
         fail(r);
         return -1;
     }
-    return (ssize_t)r;
+    return r;
 }
 
-ssize_t file_write(int fd, const void* buf, size_t n) {
+int64_t ABI file_write(int fd, const void* buf, size_t n) {
     int64_t r = runtime_file_write(fd, buf, (uint64_t)n);
     if (r < 0) {
         fail(r);
         return -1;
     }
-    return (ssize_t)r;
+    return r;
 }
 
-int file_close(int fd) {
+int ABI file_close(int fd) {
     int64_t r = runtime_file_close(fd);
     if (r < 0) {
         return fail(r);
@@ -71,22 +74,22 @@ int file_close(int fd) {
     return 0;
 }
 
-off_t file_lseek(int fd, off_t off, int whence) {
-    int64_t r = runtime_file_lseek(fd, (int64_t)off, whence);
+int64_t ABI file_lseek(int fd, int64_t off, int whence) {
+    int64_t r = runtime_file_lseek(fd, off, whence);
     if (r < 0) {
         fail(r);
-        return (off_t)-1;
+        return -1;
     }
-    return (off_t)r;
+    return r;
 }
 
-int file_fsync(int fd) {
+int ABI file_fsync(int fd) {
     // The layer commits save files on close; host sync is best-effort here.
     (void)fd;
     return 0;
 }
 
-int file_ftruncate(int fd, off_t len) {
+int ABI file_ftruncate(int fd, int64_t len) {
     // No truncate entry in the layer API; read-modify via write is loader work.
     (void)fd;
     (void)len;
@@ -94,15 +97,15 @@ int file_ftruncate(int fd, off_t len) {
     return -1;
 }
 
-int file_unlink(const char* path) {
+int ABI file_unlink(const char* path) {
     // Same: no unlink entry in the layer API yet.
     (void)path;
     *runtime_errno() = runtime_guest_errno(38); // ENOSYS
     return -1;
 }
 
-int file_select(int nfds, void* readfds, void* writefds, void* exceptfds,
-                struct timeval* timeout) {
+int ABI file_select(int nfds, void* readfds, void* writefds, void* exceptfds,
+                    struct timeval* timeout) {
     (void)nfds;
     (void)readfds;
     (void)writefds;
@@ -110,10 +113,14 @@ int file_select(int nfds, void* readfds, void* writefds, void* exceptfds,
     // Sockets never exist here (creation fails closed), so any real set
     // holds untranslatable fds. Empty select = sleep, per POSIX.
     if (timeout) {
+#ifdef _WIN32
+        compat_sleep_ns((uint64_t)timeout->tv_sec * 1000000000ULL + (uint64_t)timeout->tv_usec * 1000ULL);
+#else
         struct timespec ts;
         ts.tv_sec = (time_t)timeout->tv_sec;
         ts.tv_nsec = (long)timeout->tv_usec * 1000L;
         nanosleep(&ts, nullptr);
+#endif
         return 0;
     }
     *runtime_errno() = runtime_guest_errno(9); // EBADF

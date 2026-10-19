@@ -20,10 +20,12 @@ find_package(absl CONFIG REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
-pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
+if (NOT WIN32)
+    pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+endif()
 find_package(miniz REQUIRED)
 find_package(Zydis REQUIRED)
-pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 find_program(GLSLANG_COMPILER NAMES glslang glslangValidator REQUIRED)
 
 set(SIRIT_USE_SYSTEM_SPIRV_HEADERS OFF CACHE BOOL "" FORCE)
@@ -82,7 +84,13 @@ set(COMMON
     common/slot_vector.cpp
 )
 
-file(GLOB AVPLAYER CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/core/libraries/avplayer/*.cpp)
+if (NOT WIN32)
+    file(GLOB AVPLAYER CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/core/libraries/avplayer/*.cpp)
+    set(VIDEODEC_SOURCES core/libraries/videodec/video_utils.cpp)
+else()
+    set(AVPLAYER "")
+    set(VIDEODEC_SOURCES "")
+endif()
 
 set(SHIM_SOURCES
     rcgpu.cpp
@@ -95,16 +103,22 @@ set(SHIM_SOURCES
     shim/equeue.cpp
 )
 
-add_library(rcgpu SHARED
+if (WIN32)
+    set(RCGPU_KIND STATIC)
+else()
+    set(RCGPU_KIND SHARED)
+endif()
+
+add_library(rcgpu ${RCGPU_KIND}
     ${VIDEO_CORE}
     ${RECOMPILER}
     ${COMMON}
     ${SHIM_SOURCES}
     ${AVPLAYER}
+    ${VIDEODEC_SOURCES}
     core/libraries/gnmdriver/gnmdriver.cpp
     core/libraries/videoout/driver.cpp
     core/libraries/videoout/video_out.cpp
-    core/libraries/videodec/video_utils.cpp
 )
 
 add_dependencies(rcgpu host_shaders)
@@ -119,7 +133,9 @@ target_include_directories(rcgpu PRIVATE
 
 target_compile_definitions(rcgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(rcgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers -ftls-model=initial-exec)
-target_link_options(rcgpu PRIVATE -Wl,--allow-shlib-undefined)
+if (NOT WIN32)
+    target_link_options(rcgpu PRIVATE -Wl,--allow-shlib-undefined)
+endif()
 
 target_link_libraries(rcgpu PUBLIC
     Vulkan::Headers
@@ -130,8 +146,6 @@ target_link_libraries(rcgpu PUBLIC
     GPUOpen::VulkanMemoryAllocator
     PkgConfig::XXHASH
     PkgConfig::SDL3
-    PkgConfig::X11
-    PkgConfig::FFMPEG
     miniz::miniz
     Zydis::Zydis
     sirit
@@ -140,3 +154,11 @@ target_link_libraries(rcgpu PUBLIC
     absl::hash
     absl::strings
 )
+
+if (WIN32)
+    target_compile_definitions(rcgpu PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN BOOST_ASIO_NO_EXCEPTIONS XBYAK_NO_EXCEPTION)
+    target_compile_options(rcgpu PRIVATE -fno-exceptions)
+    target_link_libraries(rcgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
+else()
+    target_link_libraries(rcgpu PUBLIC PkgConfig::X11 PkgConfig::FFMPEG)
+endif()

@@ -8,6 +8,11 @@ wipe or reboot does not force re-downloads:
 | `dl/magic_enum` | https://github.com/Neargye/magic_enum.git | `find_package(magic_enum)` in the bbport GPU build (no Fedora package) |
 | `dl/vma` | https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git | `find_package(VulkanMemoryAllocator)` (no Fedora package). NOTE: correct org is `GPUOpen-LibrariesAndSDKs`, not `GPUOpen-Effects` (that URL 404s as an auth prompt!) |
 | `dl/vulkan-headers` | https://github.com/KhronosGroup/Vulkan-Headers.git | newer than Fedora's (need `VK_VALVE_shader_mixed_float_dot_product`); installed to `/usr/local` so CMake prefers it |
+| `dl/SDL3` | https://github.com/libsdl-org/SDL.git | SDL3 source tree for portable Windows / offline builds |
+| `dl/robin-map` | https://github.com/Tessil/robin-map.git | C++ fast hash map headers |
+| `dl/xxHash` | https://github.com/Cyan4973/xxHash.git | xxHash source checkout |
+| `dl/fmt` | https://github.com/fmtlib/fmt.git | {fmt} formatting library |
+| `dl/zydis` | https://github.com/zyantific/zydis.git | Zydis x86/x86-64 disassembler |
 
 `setup-deps.sh` reinstalls everything: dnf packages, the three checkouts above
 (+ bbport's own git submodules), `cmake --install` to `/usr/local`, the

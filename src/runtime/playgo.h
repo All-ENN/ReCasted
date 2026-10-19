@@ -10,6 +10,10 @@
 
 #include <stdint.h>
 
+#ifndef ABI
+#define ABI __attribute__((sysv_abi))
+#endif
+
 namespace rcps4::runtime {
 
 struct PlayGoProgress {
@@ -17,13 +21,13 @@ struct PlayGoProgress {
     uint64_t total_size;
 };
 
-int32_t playgo_close(uint32_t handle);
-int32_t playgo_get_eta(uint32_t handle, const uint16_t* ids, uint32_t n,
-                       int64_t* eta);
-int32_t playgo_get_progress(uint32_t handle, const uint16_t* ids, uint32_t n,
-                            PlayGoProgress* out);
-int32_t playgo_prefetch(uint32_t handle, const uint16_t* ids, uint32_t n,
-                        int8_t locus);
-int32_t playgo_terminate();
+int32_t ABI playgo_close(uint32_t handle);
+int32_t ABI playgo_get_eta(uint32_t handle, const uint16_t* ids, uint32_t n,
+                           int64_t* eta);
+int32_t ABI playgo_get_progress(uint32_t handle, const uint16_t* ids, uint32_t n,
+                                PlayGoProgress* out);
+int32_t ABI playgo_prefetch(uint32_t handle, const uint16_t* ids, uint32_t n,
+                            int8_t locus);
+int32_t ABI playgo_terminate();
 
 } // namespace rcps4::runtime

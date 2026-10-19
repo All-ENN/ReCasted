@@ -1001,11 +1001,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_lds_barriers = !instance.IsSubgroupSize64Supported() ||
                               instance.SubgroupSize() < 64 ||
                               instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ||
-                              instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp ||
+                              static_cast<uint32_t>(instance.GetDriverID()) == 29 /* eMesaKosmickrisp */ ||
                               instance.GetDriverID() == vk::DriverId::eIntelOpenSourceMESA ||
                               instance.GetDriverID() == vk::DriverId::eIntelProprietaryWindows,
         .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
-        .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
+        .needs_unorm_fixup = static_cast<uint32_t>(instance.GetDriverID()) == 29 /* eMesaKosmickrisp */,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
     };
