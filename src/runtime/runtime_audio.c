@@ -13,6 +13,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#include <errno.h>
 #ifdef _WIN32
 #include "compat_win.h"
 #endif
