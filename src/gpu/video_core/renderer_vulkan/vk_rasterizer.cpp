@@ -35,14 +35,6 @@ namespace Vulkan {
 
 namespace Skipcache = VideoCore::Skipcache;
 
-static bool EarlyHotSubmitEnabled() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("RC_HOT_EARLY_SUBMIT");
-        return !(env && env[0] == '0');
-    }();
-    return enabled;
-}
-
 // Every log site expands to a logger map lookup, a shared pointer round trip,
 // a thread name query and a format pack; the bind path's cold sites stay out
 // of its lines behind these.
@@ -703,10 +695,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     DebugState.IncDrawCall();
 
     ResetBindings(false);
-    if (EarlyHotSubmitEnabled() && !scheduler.IsRendering() && buffer_cache.TakeHotWrite()) {
-        copy_scope.reset();
-        scheduler.Flush();
-    } else if (flush_draw_interval_ != 0) {
+    if (flush_draw_interval_ != 0) {
         // The flush submits; it must not run under the guest-copy shared lock.
         copy_scope.reset();
         MaybeIntervalFlush(false);
@@ -941,9 +930,7 @@ void Rasterizer::DispatchDirect() {
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    if (EarlyHotSubmitEnabled() && !scheduler.IsRendering() && buffer_cache.TakeHotWrite()) {
-        scheduler.Flush();
-    } else if (flush_draw_interval_ != 0) {
+    if (flush_draw_interval_ != 0) {
         copy_scope.reset();
         MaybeIntervalFlush(false);
     }
@@ -985,9 +972,6 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    if (EarlyHotSubmitEnabled() && !scheduler.IsRendering() && buffer_cache.TakeHotWrite()) {
-        scheduler.Flush();
-    }
 }
 
 u64 Rasterizer::Flush() {

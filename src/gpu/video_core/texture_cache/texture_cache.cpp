@@ -148,10 +148,82 @@ void TextureCache::ProcessDownloadImages() {
         }
         return;
     }
+    struct PendingDownload {
+        VAddr image_addr;
+        u32 copy_size;
+        Vulkan::StagingBufferRef download;
+    };
+    boost::container::small_vector<PendingDownload, 16> pending_writes;
+
     for (const ImageId image_id : download_images) {
-        DownloadImageMemory(image_id, DownloadMemoryFlags::Sync);
+        Image& image = slot_images[image_id];
+        if (False(image.flags & ImageFlagBits::GpuModified)) {
+            continue;
+        }
+        const auto image_addr = image.info.guest_address;
+        if (image_addr == 0) {
+            continue;
+        }
+        const auto image_mips = image.info.resources.levels;
+
+        u32 copy_size = 0;
+        boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
+        for (u32 mip = 0; mip < image_mips; ++mip) {
+            const u32 width = std::max(image.info.size.width >> mip, 1u);
+            const u32 height = std::max(image.info.size.height >> mip, 1u);
+            const u32 depth =
+                image.info.props.is_volume ? std::max(image.info.size.depth >> mip, 1u) : 1u;
+            const auto [mip_size, mip_pitch, mip_height, mip_offset] = image.info.mips_layout[mip];
+            const u32 extent_width = mip_pitch ? std::min<u32>(mip_pitch, width) : width;
+            const u32 extent_height = mip_height ? std::min<u32>(mip_height, height) : height;
+            buffer_copies.push_back(vk::BufferImageCopy{
+                .bufferOffset = mip_offset,
+                .bufferRowLength = mip_pitch,
+                .bufferImageHeight = mip_height,
+                .imageSubresource{
+                    .aspectMask = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+                    .mipLevel = mip,
+                    .baseArrayLayer = 0,
+                    .layerCount = image.info.resources.layers,
+                },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {extent_width, extent_height, depth},
+            });
+            copy_size += mip_size;
+        }
+        if (buffer_copies.empty()) {
+            continue;
+        }
+        ASSERT(copy_size <= image.info.guest_size);
+
+        const auto download =
+            runtime.GetStagingPool().Request(copy_size, MemoryType::HostCached, 16, false);
+
+        tile_manager.TileImage(image, buffer_copies, download.buffer, download.offset);
+
+        pending_writes.push_back(PendingDownload{
+            .image_addr = image_addr,
+            .copy_size = copy_size,
+            .download = download,
+        });
     }
     download_images.clear();
+
+    if (pending_writes.empty()) {
+        return;
+    }
+
+    const u64 t0 = Common::FencedRDTSC();
+    scheduler.Finish();
+    scheduler.RecordWait(Vulkan::Scheduler::WaitSite::DownloadImage,
+                         Common::FencedRDTSC() - t0);
+
+    for (const auto& item : pending_writes) {
+        item.download.Invalidate();
+        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(item.image_addr),
+                                                  item.download.mapped, item.copy_size);
+        Skipcache::Framework::Instance().BumpMemGen();
+    }
 }
 
 void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags flags) {
@@ -196,7 +268,6 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
         return;
     }
     ASSERT(copy_size <= image.info.guest_size);
-    buffer_cache.NoteHotRead(image_addr, copy_size);
     const auto download =
         runtime.GetStagingPool().Request(copy_size, MemoryType::HostCached, 16, !is_sync);
 
@@ -218,18 +289,8 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
     if (is_priority) {
         scheduler.DeferPriorityOperation(std::move(write_data));
     } else if (is_sync) {
-        static const bool scoped_wait = [] {
-            const char* env = std::getenv("RC_READBACK_SCOPED_WAIT");
-            return !(env && env[0] == '0');
-        }();
         const u64 t0 = Common::FencedRDTSC();
-        if (scoped_wait) {
-            scheduler.Flush();
-            const u64 copy_tick = scheduler.CurrentTick() - 1;
-            scheduler.WaitTagged(copy_tick, Vulkan::Scheduler::WaitSite::DownloadImage);
-        } else {
-            scheduler.Finish();
-        }
+        scheduler.Finish();
         scheduler.RecordWait(Vulkan::Scheduler::WaitSite::DownloadImage,
                              Common::FencedRDTSC() - t0);
         write_data();
@@ -1248,8 +1309,6 @@ vk::ImageView TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc)
 
 void TextureCache::FindTextureStorage(Image& image, ImageId image_id) {
     image.flags |= ImageFlagBits::GpuModified;
-    image.last_write_tick = scheduler.CurrentTick();
-    buffer_cache.RecordCurrentWrite(image.info.guest_address, image.info.guest_size);
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
         image.info.guest_address != 0) {
         std::unique_lock lk{download_images_mutex};
@@ -1319,8 +1378,6 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     const ImageInfo& rt_info = desc.Info();
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
-    image.last_write_tick = scheduler.CurrentTick();
-    buffer_cache.RecordCurrentWrite(image.info.guest_address, image.info.guest_size);
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
@@ -1365,8 +1422,6 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     const ImageInfo& dsc_info = desc.Info();
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
-    image.last_write_tick = scheduler.CurrentTick();
-    buffer_cache.RecordCurrentWrite(image.info.guest_address, image.info.guest_size);
     image.usage.depth_target = 1u;
     UpdateImage(image, image_id);
 

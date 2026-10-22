@@ -142,11 +142,6 @@ public:
         return std::exchange(fast_stats, {});
     }
 
-    /// Hot read tracking for early submission
-    void NoteHotRead(VAddr addr, u64 size);
-    void RecordCurrentWrite(VAddr addr, u64 size);
-    [[nodiscard]] bool TakeHotWrite() noexcept;
-
 private:
     struct ArenaBinds {
         const Buffer* arena;
@@ -260,12 +255,6 @@ private:
     std::vector<VAddr> pending_readbacks;
     /// Ranges of vetoed readbacks, merged back into gpu_modified_ranges on the GPU thread.
     std::vector<std::pair<VAddr, u64>> readback_returns;
-
-    static constexpr size_t NumHotReads = 32;
-    std::array<std::pair<VAddr, VAddr>, NumHotReads> hot_reads{};
-    size_t hot_reads_next{0};
-    bool hot_write_pending{false};
-    u64 hot_write_tick{0};
 };
 
 } // namespace VideoCore
