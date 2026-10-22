@@ -10,6 +10,8 @@ fi
 export RC_VK_PIPELINE_CACHE_FILE="${RC_VK_PIPELINE_CACHE_FILE:-$ROOT/out/rcps4-build/vk_pipeline.bin}"
 export RC_PRESENT_MODE="${RC_PRESENT_MODE:-Mailbox}"
 export RC_RCAS="${RC_RCAS:-0}"
+export RC_SYNC_SUBMIT="${RC_SYNC_SUBMIT:-0}"
+export RC_SYNC_FLIP="${RC_SYNC_FLIP:-0}"
 
 python3 "$ROOT/tools/rc_patch.py" "$ROOT/out/rcps4-build/patches.bin"
 

@@ -383,7 +383,11 @@ void Liverpool::Process(std::stop_token stoken) {
             VideoCore::EndCapture();
             if (rasterizer) {
                 rasterizer->OnSubmit();
-                rasterizer->Flush();
+                if (EmulatorSettings.IsSyncSubmit()) {
+                    rasterizer->Finish();
+                } else {
+                    rasterizer->Flush();
+                }
             }
             submit_done = false;
         }

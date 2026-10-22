@@ -1474,6 +1474,9 @@ s32 PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDoneForWorkload(u64 workload, u32* gp
         submission_lock = true;
     }
     liverpool->SubmitDone();
+    if (EmulatorSettings.IsSyncSubmit()) {
+        WaitGpuIdle();
+    }
     send_init_packet = true;
 
     return ORBIS_OK;
@@ -2477,6 +2480,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
         submission_lock = true;
     }
     liverpool->SubmitDone();
+    if (EmulatorSettings.IsSyncSubmit()) {
+        WaitGpuIdle();
+    }
     send_init_packet = true;
     ++frames_submitted;
     DebugState.IncGnmFrameNum();

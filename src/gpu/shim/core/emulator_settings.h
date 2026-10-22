@@ -61,6 +61,9 @@ public:
         static const auto value = s32(Number("RC_FORCE_FLIP_RATE", "BB_FORCE_FLIP_RATE", 0));
         return value;
     }
+    bool IsSyncFlip() { static const auto value = Flag("RC_SYNC_FLIP", "BB_SYNC_FLIP", false); return value; }
+    bool IsSyncSubmit() { static const auto value = Flag("RC_SYNC_SUBMIT", "BB_SYNC_SUBMIT", false); return value; }
+    u32 GetMaxPendingFlips() { static const auto value = u32(std::max(1L, Number("RC_MAX_PENDING_FLIPS", "BB_MAX_PENDING_FLIPS", 2))); return value; }
     bool IsCopyGpuBuffers() { static const auto value = Flag("RC_COPY_GPU_BUFFERS", "BB_COPY_GPU_BUFFERS", false); return value; }
     bool IsDirectMemoryAccessEnabled() { static const auto value = Flag("RC_DIRECT_MEMORY_ACCESS", "BB_DIRECT_MEMORY_ACCESS", false); return value; }
     bool IsDumpShaders() { static const auto value = Flag("RC_DUMP_SHADERS", "BB_DUMP_SHADERS", false); return value; }

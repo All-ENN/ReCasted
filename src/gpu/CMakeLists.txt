@@ -8,7 +8,10 @@ if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-add_compile_options(-O2 -march=x86-64-v3 -g1 -fno-strict-aliasing -fomit-frame-pointer -femulated-tls)
+add_compile_options(-O2 -march=x86-64-v3 -g1 -fno-strict-aliasing -fomit-frame-pointer)
+if (WIN32)
+    add_compile_options(-femulated-tls)
+endif()
 
 find_package(Vulkan REQUIRED)
 find_package(fmt REQUIRED)

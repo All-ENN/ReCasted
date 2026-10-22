@@ -66,6 +66,7 @@ void VideoOutDriver::Close(s32 handle) {
     main_port.is_open = false;
     main_port.flip_rate = 0;
     main_port.prev_index = -1;
+    main_port.flip_cv.notify_all();
 
     // Clear port information
     std::memset(main_port.buffer_labels.data(), 0, sizeof(main_port.buffer_labels));
@@ -254,6 +255,7 @@ void VideoOutDriver::Flip(const Request& req) {
             --flip_status.gc_queue_num;
         }
         --flip_status.flip_pending_num;
+        port->flip_cv.notify_all();
     }
 
     // Trigger flip events for the port.
@@ -293,6 +295,12 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
                                 bool is_eop /*= false*/) {
     {
         std::unique_lock lock{port->port_mutex};
+        if (index != -1 && EmulatorSettings.IsSyncFlip()) {
+            const u32 max_flips = EmulatorSettings.GetMaxPendingFlips();
+            port->flip_cv.wait_for(lock, std::chrono::milliseconds(100), [&] {
+                return !port->is_open || port->flip_status.flip_pending_num < max_flips;
+            });
+        }
         if (index != -1 && port->flip_status.flip_pending_num > 16) {
             LOG_ERROR(Lib_VideoOut, "Flip queue is full");
             return false;
@@ -410,6 +418,8 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
         timer.End();
     }
+
+    main_port.flip_cv.notify_all();
 }
 
 } // namespace Libraries::VideoOut
