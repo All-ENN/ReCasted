@@ -530,6 +530,20 @@ int ABI attr_getschedparam_mirrored(void* slot, int* policy, int* param) {
     return 0;
 }
 
+int ABI attr_setschedparam_mirrored(void* slot, int prio) {
+    if (slot && *(void**)slot) {
+        struct RawThreadAttr {
+            uint32_t magic;
+            int policy, prio;
+        };
+        auto* a = *(RawThreadAttr**)slot;
+        if (a && a->magic == 0x41545452) {
+            a->prio = prio;
+        }
+    }
+    return 0;
+}
+
 // --- machine answers ---
 
 uint64_t ABI tsc_frequency() {

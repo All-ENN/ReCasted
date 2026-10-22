@@ -159,6 +159,13 @@ int ABI attrgetschedparam_adapter(void* slot, int* policy, sched_param* param) {
     return r;
 }
 
+int ABI attrsetschedparam_adapter(void* slot, const sched_param* param) {
+    if (!param) {
+        return 22;
+    }
+    return attr_setschedparam_mirrored(slot, param->sched_priority);
+}
+
 struct Route {
     const char* name;
     void* func;
@@ -179,6 +186,9 @@ const Route kRoutes[] = {
     {"unlink", (void*)&file_unlink},
     {"select", (void*)&file_select},
     {"pthread_attr_setinheritsched", (void*)&attr_setinheritsched},
+    {"scePthreadAttrSetinheritsched", (void*)&attr_setinheritsched},
+    {"pthread_attr_setschedparam", (void*)&attrsetschedparam_adapter},
+    {"scePthreadAttrSetschedparam", (void*)&attrsetschedparam_adapter},
     {"pthread_create", (void*)&create_posix_wrap},
     {"pthread_create_name_np", (void*)&create_posix_name_wrap},
     {"scePthreadCreate", (void*)&create_sce_wrap},

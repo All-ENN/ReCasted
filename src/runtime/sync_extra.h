@@ -41,6 +41,7 @@ int ABI thread_getschedparam(void* thread, int* policy, int* param);
 int ABI thread_setschedparam(void* thread, int policy, int param);
 int ABI attr_setinheritsched(void* slot, int inherit);
 int ABI attr_getschedparam_mirrored(void* slot, int* policy, int* param);
+int ABI attr_setschedparam_mirrored(void* slot, int prio);
 
 uint64_t ABI tsc_frequency();
 int32_t ABI is_neo_mode();

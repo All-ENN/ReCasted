@@ -33,13 +33,9 @@ int fail(int64_t r) {
 
 } // namespace
 
-int ABI file_open(const char* path, int flags, ...) {
-    int mode = 0644;
-    if (flags & 0100 /* O_CREAT, same FreeBSD/Linux */) {
-        va_list ap;
-        va_start(ap, flags);
-        mode = va_arg(ap, int);
-        va_end(ap);
+int ABI file_open(const char* path, int flags, int mode) {
+    if (!(flags & 0100 /* O_CREAT, same FreeBSD/Linux */)) {
+        mode = 0;
     }
     int64_t r = runtime_file_open(path, flags, mode);
     if (r < 0) {

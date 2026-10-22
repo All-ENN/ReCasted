@@ -72,7 +72,7 @@ public:
     bool IsPipelineCacheEnabled() { static const auto value = Flag("RC_PIPELINE_CACHE", "BB_PIPELINE_CACHE", true); return value; }
     bool IsRcasEnabled() { static const auto value = Flag("RC_RCAS", "BB_RCAS", true); return value; }
     bool IsReadbackLinearImagesEnabled() { static const auto value = Flag("RC_READBACK_LINEAR", "BB_READBACK_LINEAR", true); return value; }
-    bool IsReadbackLinearImagesAsync() { return true; }
+    bool IsReadbackLinearImagesAsync() { static const auto value = Flag("RC_READBACK_LINEAR_ASYNC", "BB_READBACK_LINEAR_ASYNC", false); return value; }
     bool IsRenderdocEnabled() { static const auto value = Flag("RC_RENDERDOC", "BB_RENDERDOC", false); return value; }
     bool IsShaderCollect() { return false; }
     bool IsUserfaultfdTracking() { return false; }

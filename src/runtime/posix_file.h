@@ -20,7 +20,7 @@
 
 namespace rcps4::runtime {
 
-int ABI file_open(const char* path, int flags, ...);
+int ABI file_open(const char* path, int flags, int mode = 0);
 int64_t ABI file_read(int fd, void* buf, size_t n);
 int64_t ABI file_write(int fd, const void* buf, size_t n);
 int ABI file_close(int fd);

@@ -54,7 +54,7 @@ typedef struct GuestThread {
     struct GuestThread *next;
 } GuestThread;
 
-static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t lock=PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static ThreadAttr *attributes;
 static GuestThread *threads;
 static _Thread_local GuestThread *current;
