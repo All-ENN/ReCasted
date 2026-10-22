@@ -8,7 +8,7 @@ if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-add_compile_options(-fno-omit-frame-pointer)
+add_compile_options(-O2 -march=x86-64-v3 -g1 -fno-strict-aliasing -fomit-frame-pointer -femulated-tls)
 
 find_package(Vulkan REQUIRED)
 find_package(fmt REQUIRED)
@@ -132,9 +132,11 @@ target_include_directories(rcgpu PRIVATE
 )
 
 target_compile_definitions(rcgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
-target_compile_options(rcgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers -ftls-model=initial-exec)
 if (NOT WIN32)
+    target_compile_options(rcgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers -ftls-model=initial-exec)
     target_link_options(rcgpu PRIVATE -Wl,--allow-shlib-undefined)
+else()
+    target_compile_options(rcgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 endif()
 
 target_link_libraries(rcgpu PUBLIC

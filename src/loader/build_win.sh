@@ -15,12 +15,14 @@ AR="${AR:-x86_64-w64-mingw32-ar}"
 PKG_CONFIG="${PKG_CONFIG:-x86_64-w64-mingw32-pkg-config}"
 
 echo "== Checking MinGW toolchain =="
-for tool in "$CC" "$CXX" "$AR" "$PKG_CONFIG"; do
+for tool in "${CC%% *}" "${CXX%% *}" "${AR%% *}" "${PKG_CONFIG%% *}"; do
     command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 1; }
 done
 
 INCL="$($PKG_CONFIG --cflags sdl3 vulkan 2>/dev/null || echo "-I/usr/x86_64-w64-mingw32/sys-root/mingw/include")"
 LIBS="$($PKG_CONFIG --libs sdl3 vulkan 2>/dev/null || echo "-lSDL3 -lvulkan-1")"
+
+OPT_FLAGS="-O2 -march=x86-64-v3 -mprefer-vector-width=128 -g1 -fno-strict-aliasing -fomit-frame-pointer"
 
 echo "== Compiling libatrac9 for Win64 =="
 for s in "$ROOT"/libs/libatrac9/*.c; do
@@ -30,19 +32,19 @@ for s in "$ROOT"/libs/libatrac9/*.c; do
     if [[ "$base" == "imdct" || "$base" == "decoder" ]]; then
         EXTRA_FLAGS="-O3 -ffast-math -mavx2 -mfma -funroll-loops"
     fi
-    [[ "$o" -nt "$s" ]] || "$CC" -std=c99 $EXTRA_FLAGS -g -w -c "$s" -o "$o"
+    [[ "$o" -nt "$s" ]] || $CC -std=c99 $EXTRA_FLAGS -g1 -w -c "$s" -o "$o"
 done
-"$AR" rcs "$BUILD_TMP/libatrac9.a" "$BUILD_TMP"/atrac9/*.o
+$AR rcs "$BUILD_TMP/libatrac9.a" "$BUILD_TMP"/atrac9/*.o
 
 cob() { # cob <src> [cflags] — compile C if stale
     local o="$BUILD_TMP/objs/$(basename "${1%.*}").o"
-    local flags="${2:--O2}"
-    [[ "$o" -nt "$1" ]] || "$CC" -std=c11 $flags -g -Wall -pthread \
+    local flags="${2:-$OPT_FLAGS}"
+    [[ "$o" -nt "$1" ]] || $CC -std=c11 $flags -Wall -pthread \
         $INCL -I"$ROOT/src" -I"$ROOT/src/runtime" -I"$ROOT/libs/libatrac9" -I"$BB" -c "$1" -o "$o"
 }
 cxxob() { # cxxob <src> — compile C++ if stale
     local o="$BUILD_TMP/objs/$(basename "${1%.*}").o"
-    [[ "$o" -nt "$1" ]] || "$CXX" -std=c++20 -O2 -g -Wall -pthread \
+    [[ "$o" -nt "$1" ]] || $CXX -std=c++20 $OPT_FLAGS -Wall -pthread \
         $INCL -I"$ROOT/src" -I"$ROOT/src/runtime" -I"$BB" -c "$1" -o "$o"
 }
 
@@ -73,7 +75,7 @@ echo "== Linking rcps4-probe.exe =="
 # Linker options:
 # -Wl,--disable-high-entropy-va: PS4 range (64 GiB - 1 TiB) kept free for placeholder maps.
 # -Xlinker --stack -Xlinker 67108864,67108864: 64 MiB reserved AND committed stack.
-"$CXX" -pthread \
+$CXX -pthread \
     -Wl,--disable-high-entropy-va -Xlinker --stack -Xlinker 67108864,67108864 \
     -mconsole -Wl,-subsystem,console \
     "$BUILD_TMP"/objs/*.o "$BUILD_TMP/libatrac9.a" \
