@@ -219,6 +219,7 @@ public:
     // the access stamps, the identity checks and the binding bits.
     u64 image_uid{};
     u64 tick_accessed_last{};
+    u64 last_write_tick{};
     // The garbage collector period of the last access. ResolveOverlap must age
     // by this, not by the scheduler tick: a tick is a flush, so
     // NUM_FRAMES_BEFORE_REMOVAL ticks is about a frame and live targets were freed.

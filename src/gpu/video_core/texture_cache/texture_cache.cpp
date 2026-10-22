@@ -196,6 +196,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
         return;
     }
     ASSERT(copy_size <= image.info.guest_size);
+    buffer_cache.NoteHotRead(image_addr, copy_size);
     const auto download =
         runtime.GetStagingPool().Request(copy_size, MemoryType::HostCached, 16, !is_sync);
 
@@ -217,8 +218,18 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
     if (is_priority) {
         scheduler.DeferPriorityOperation(std::move(write_data));
     } else if (is_sync) {
+        static const bool scoped_wait = [] {
+            const char* env = std::getenv("RC_READBACK_SCOPED_WAIT");
+            return !(env && env[0] == '0');
+        }();
         const u64 t0 = Common::FencedRDTSC();
-        scheduler.Finish();
+        if (scoped_wait) {
+            scheduler.Flush();
+            const u64 copy_tick = scheduler.CurrentTick() - 1;
+            scheduler.WaitTagged(copy_tick, Vulkan::Scheduler::WaitSite::DownloadImage);
+        } else {
+            scheduler.Finish();
+        }
         scheduler.RecordWait(Vulkan::Scheduler::WaitSite::DownloadImage,
                              Common::FencedRDTSC() - t0);
         write_data();
@@ -1237,6 +1248,8 @@ vk::ImageView TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc)
 
 void TextureCache::FindTextureStorage(Image& image, ImageId image_id) {
     image.flags |= ImageFlagBits::GpuModified;
+    image.last_write_tick = scheduler.CurrentTick();
+    buffer_cache.RecordCurrentWrite(image.info.guest_address, image.info.guest_size);
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
         image.info.guest_address != 0) {
         std::unique_lock lk{download_images_mutex};
@@ -1306,6 +1319,8 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     const ImageInfo& rt_info = desc.Info();
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
+    image.last_write_tick = scheduler.CurrentTick();
+    buffer_cache.RecordCurrentWrite(image.info.guest_address, image.info.guest_size);
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
@@ -1350,6 +1365,8 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     const ImageInfo& dsc_info = desc.Info();
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
+    image.last_write_tick = scheduler.CurrentTick();
+    buffer_cache.RecordCurrentWrite(image.info.guest_address, image.info.guest_size);
     image.usage.depth_target = 1u;
     UpdateImage(image, image_id);
 

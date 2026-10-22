@@ -216,6 +216,7 @@ u64 BufferCache::CollectDownloads(const Buffer* arena, VAddr device_addr, u64 si
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool is_write,
                                  bool async) {
+    NoteHotRead(device_addr, size);
     if (readback_offload) {
         // A pending readback owns the GPU modified pages of its window until it finishes.
         std::unique_lock lk{readback_mutex};
@@ -383,6 +384,36 @@ bool BufferCache::IsReadbackPending(VAddr addr, u64 size) const {
     });
 }
 
+void BufferCache::NoteHotRead(VAddr addr, u64 size) {
+    if (size == 0) return;
+    const VAddr end = addr + size;
+    for (const auto& [start, stop] : hot_reads) {
+        if (start == addr && stop == end) {
+            return;
+        }
+    }
+    hot_reads[hot_reads_next] = {addr, end};
+    hot_reads_next = (hot_reads_next + 1) % NumHotReads;
+}
+
+void BufferCache::RecordCurrentWrite(VAddr addr, u64 size) {
+    if (size == 0) return;
+    if (!hot_write_pending) {
+        const VAddr end = addr + size;
+        for (const auto& [start, stop] : hot_reads) {
+            if (addr < stop && start < end) {
+                hot_write_pending = true;
+                hot_write_tick = scheduler.CurrentTick();
+                break;
+            }
+        }
+    }
+}
+
+bool BufferCache::TakeHotWrite() noexcept {
+    return std::exchange(hot_write_pending, false) && hot_write_tick == scheduler.CurrentTick();
+}
+
 void BufferCache::MergeReadbackReturns() {
     for (const auto& [addr, size] : readback_returns) {
         gpu_modified_ranges.Add(addr, size);
@@ -416,6 +447,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
+        RecordCurrentWrite(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
 }
