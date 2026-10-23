@@ -65,3 +65,4 @@ void rcgpu_patch_image(unsigned char *image, uint64_t size) {
     (void)image; (void)size;
 }
 unsigned rcgpu_symbol_count(void) { return 0; }
+void rcgpu_drain_stream_copies(void) {}

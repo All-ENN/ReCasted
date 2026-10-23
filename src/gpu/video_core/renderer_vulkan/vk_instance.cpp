@@ -826,6 +826,14 @@ vk::Format Instance::GetSupportedFormat(const vk::Format format,
                 return vk::Format::eD32SfloatS8Uint;
             }
             break;
+        case vk::Format::eA2B10G10R10SnormPack32:
+            if (IsFormatSupported(vk::Format::eA2B10G10R10UnormPack32, flags)) {
+                return vk::Format::eA2B10G10R10UnormPack32;
+            }
+            if (IsFormatSupported(vk::Format::eR16G16B16A16Sfloat, flags)) {
+                return vk::Format::eR16G16B16A16Sfloat;
+            }
+            break;
         case vk::Format::eR8Srgb:
             if (IsFormatSupported(vk::Format::eR8Unorm, flags)) {
                 return vk::Format::eR8Unorm;

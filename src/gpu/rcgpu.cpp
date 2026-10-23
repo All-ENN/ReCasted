@@ -108,6 +108,10 @@ public:
     }
 };
 
+extern "C" void rcgpu_drain_stream_copies() {
+    Core::MemoryManager::DrainUnmap();
+}
+
 void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
     rasterizer = rasterizer_;
     runtime_memory_set_gpu_hooks(
@@ -119,6 +123,7 @@ void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
             }
         },
         [](uintptr_t address, uint64_t size) {
+            Core::MemoryManager::DrainUnmap();
             auto* r = Memory::Instance()->GetRasterizer();
             if (r) r->UnmapMemory(address, size);
         },

@@ -66,7 +66,9 @@ public:
         return 0;
     }
 
-    static void RegisterUnmapDrain(void (*)()) {}
+    static inline void (*s_unmap_drain)() = nullptr;
+    static void RegisterUnmapDrain(void (*drain)()) { s_unmap_drain = drain; }
+    static void DrainUnmap() { if (s_unmap_drain) s_unmap_drain(); }
     static void EndBackingPush() {}
 
     struct BackingWriteStats {

@@ -503,7 +503,10 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
     drop_range(start,end);
     return 0;
 }
+extern void rcgpu_drain_stream_copies(void);
+
 static ABI int32_t direct_unmap(void *address, uint64_t size) {
+    rcgpu_drain_stream_copies();
     /* The GPU forgets the range before it disappears (as shadPS4's early GPU unmap). */
     if (hook_unmap && !((uintptr_t)address%PAGE) && size) hook_unmap((uintptr_t)address,align_up(size,PAGE));
     write_lock();
@@ -514,6 +517,7 @@ static ABI int32_t direct_unmap(void *address, uint64_t size) {
     return result;
 }
 static ABI int32_t direct_release(uint64_t start, uint64_t size) {
+    rcgpu_drain_stream_copies();
     if (start % PAGE || size % PAGE) return INVALID;
     if (!size) return 0;
     write_lock();
