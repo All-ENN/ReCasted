@@ -1,9 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <algorithm>
-#include <chrono>
-
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -345,7 +342,6 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
         .index = index,
         .eop = is_eop,
     });
-    present_cv.notify_one();
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
@@ -357,14 +353,6 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     Common::AccurateTimer timer{vblank_period};
 
-    // Adaptive present: how long a starved tick may stay open past the nominal period
-    // (waiting for the late frame) before it gives up and repeats the last frame.
-    const bool adaptive = EmulatorSettings.IsAdaptivePresent();
-    const auto adaptive_extra = std::max(
-        std::chrono::nanoseconds{0},
-        std::chrono::nanoseconds(1000000000 / EmulatorSettings.GetAdaptivePresentMinHz()) -
-            vblank_period);
-
     const auto receive_request = [this] -> Request {
         std::scoped_lock lk{mutex};
         if (!requests.empty()) {
@@ -375,25 +363,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         return {};
     };
 
-    auto last_flip = std::chrono::steady_clock::now();
-
     while (!token.stop_requested()) {
-        if (adaptive && main_port.is_open) {
-            // The previous tick has already slept its full period. If no frame is pending and the
-            // game has been presenting recently, hold this tick open until the late frame lands
-            // (bounded), so it is flipped on arrival instead of one whole period later.
-            const int rate = EmulatorSettings.GetForceFlipRate() >= 0
-                                 ? EmulatorSettings.GetForceFlipRate()
-                                 : main_port.flip_rate;
-            const bool active = std::chrono::steady_clock::now() - last_flip <
-                                std::chrono::milliseconds(100);
-            if (active && main_port.vblank_status.count % (rate + 1) == 0) {
-                std::unique_lock lk{mutex};
-                present_cv.wait_for(lk, adaptive_extra,
-                                    [&] { return !requests.empty() || token.stop_requested(); });
-            }
-        }
-
         timer.Start();
 
         if (DebugState.IsGuestThreadsPaused()) {
@@ -418,7 +388,6 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                 }
             } else {
                 Flip(request);
-                last_flip = std::chrono::steady_clock::now();
                 FRAME_END;
             }
         }

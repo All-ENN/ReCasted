@@ -113,7 +113,6 @@ private:
     void PresentThread(std::stop_token token);
 
     std::mutex mutex;
-    std::condition_variable present_cv; // signalled when a flip request is queued
     VideoOutPort main_port{};
     std::jthread present_thread;
     std::queue<Request> requests;
