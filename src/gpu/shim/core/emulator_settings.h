@@ -53,6 +53,15 @@ public:
         }();
         return value;
     }
+    // Adaptive present (VRR-like): a frame that misses a vblank tick is flipped the moment it
+    // lands instead of waiting for the next fixed tick. Ticks are never faster than
+    // RC_VBLANK_HZ; a starved tick stretches up to RC_ADAPTIVE_MIN_HZ before repeating the
+    // last frame. Enabled by default.
+    bool IsAdaptivePresent() { static const auto value = Flag("RC_ADAPTIVE_PRESENT", "BB_ADAPTIVE_PRESENT", true); return value; }
+    u32 GetAdaptivePresentMinHz() {
+        static const u32 value = u32(std::clamp(Number("RC_ADAPTIVE_MIN_HZ", "BB_ADAPTIVE_MIN_HZ", 30), 10L, 240L));
+        return value;
+    }
     u32 GetFrameLimit() {
         static const u32 value = u32(std::max(0L, Number("RC_FPS_LIMIT", "BB_FPS_LIMIT", 0)));
         return value;
