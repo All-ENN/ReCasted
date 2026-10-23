@@ -94,14 +94,18 @@ if res_env and res_env != "native":
     # 0x01c4a9f4 - 0x400000 = 0x184a9f4: movabs rax, (h << 32) | w
     patches.append((0x184a9f4, b"\x48\xb8" + struct.pack("<II", w, h)))
 
-# 6. Camera Collision Solver Iterations (eboot RVA 0x1c72a7: 41bf40000000 -> 41bf10000000)
-# Replaces 64 bisection iterations with 16 (0x10) to eliminate massive CPU pipeline stalls
-# and stutter waves ("горки") during camera rotation across heavy BVH scenes.
-cam_iters_env = os.getenv("RC_CAMERA_ITERS", "16").strip()
-if cam_iters_env != "64":
-    iters = int(cam_iters_env)
-    print(f"Applying camera solver iteration patch: {iters} iterations (was 64)")
+# 6. Camera Collision Solver Optimization
+# a) Bisection solver (eboot RVA 0x1c72a7: 41bf40000000 -> 41bf08000000):
+#    Reduces bisection iterations to 8 (2cm precision, eliminates up to 56 BVH queries per call).
+# b) Predictive cone sweep loop (eboot RVA 0x1ca728: 0f8602fdffff -> 909090909090):
+#    NOPs the loop back-jump so the cone sweep executes exactly 1 direct sightline raycast
+#    instead of repeating 8-16 predictive angular sweeps with 4 swept spheres per step.
+cam_opt_env = os.getenv("RC_CAMERA_OPT", "1").strip()
+if cam_opt_env == "1":
+    iters = int(os.getenv("RC_CAMERA_ITERS", "8"))
+    print(f"Applying camera collision patches: {iters} bisection iters + single-pass cone sweep")
     patches.append((0x1c72a7, b"\x41\xbf" + struct.pack("<I", iters)))
+    patches.append((0x1ca728, b"\x90" * 6))
 
 
 out_paths = [Path(sys.argv[1])] if len(sys.argv) > 1 else [
