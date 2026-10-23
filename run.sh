@@ -12,6 +12,7 @@ export RC_PRESENT_MODE="${RC_PRESENT_MODE:-Mailbox}"
 export RC_RCAS="${RC_RCAS:-0}"
 export RC_SYNC_SUBMIT="${RC_SYNC_SUBMIT:-0}"
 export RC_SYNC_FLIP="${RC_SYNC_FLIP:-0}"
+export RC_RES="${RC_RES:-540p}"
 
 python3 "$ROOT/tools/rc_patch.py" "$ROOT/out/rcps4-build/patches.bin"
 
