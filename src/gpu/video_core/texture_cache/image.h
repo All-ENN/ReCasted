@@ -163,9 +163,11 @@ struct Image : public Common::LRUNode<> {
                       vk::PipelineStageFlags2 dst_stage,
                       const std::optional<SubresourceRange>& subres_range) const {
         const u64 range_key = RangeKey(subres_range);
+        const bool range_matches = backing->noop_range == range_key ||
+                                   (backing->noop_range == 0 && backing->subresource_states.empty());
         return backing->noop_epoch == backing->state_epoch && backing->noop_layout == dst_layout &&
                backing->noop_access == dst_mask && backing->noop_stage == dst_stage &&
-               backing->noop_range == range_key;
+               range_matches;
     }
 
     void GetBarriers(Barriers& out_barriers, vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,

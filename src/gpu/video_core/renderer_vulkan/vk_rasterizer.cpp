@@ -2378,9 +2378,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                     ++bindnoop_hits_;
                 } else {
                     // The stage mask is the one RecordBindNoop probes with.
+                    // Transition the full resource to new_layout so that subresources are not
+                    // fractured by single-mip view ranges, keeping BarriersNoop active and
+                    // preventing renderpass interruptions.
                     needs_barrier |=
                         runtime.Transit(&image, new_layout, VideoCore::Image::kShaderReadStages,
-                                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
+                                        vk::AccessFlagBits2::eShaderRead);
                     bound_layout = image.backing->state.layout;
                     if (bind_noop_) {
                         if (desc.memo_slot != VideoCore::TextureCache::ImageDesc::NoMemoSlot) {
