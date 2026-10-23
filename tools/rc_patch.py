@@ -94,17 +94,31 @@ if res_env and res_env != "native":
     # 0x01c4a9f4 - 0x400000 = 0x184a9f4: movabs rax, (h << 32) | w
     patches.append((0x184a9f4, b"\x48\xb8" + struct.pack("<II", w, h)))
 
+# 6. Camera Collision Solver Iterations (eboot RVA 0x1c72a7: 41bf40000000 -> 41bf10000000)
+# Replaces 64 bisection iterations with 16 (0x10) to eliminate massive CPU pipeline stalls
+# and stutter waves ("горки") during camera rotation across heavy BVH scenes.
+cam_iters_env = os.getenv("RC_CAMERA_ITERS", "16").strip()
+if cam_iters_env != "64":
+    iters = int(cam_iters_env)
+    print(f"Applying camera solver iteration patch: {iters} iterations (was 64)")
+    patches.append((0x1c72a7, b"\x41\xbf" + struct.pack("<I", iters)))
 
-out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "out" / "rcps4-build" / "patches.bin"
-out.parent.mkdir(parents=True, exist_ok=True)
 
-with open(out, "wb") as f:
-    f.write(b"BBPATCH2")
-    f.write(struct.pack("<Q", BASE))
-    f.write(struct.pack("<Q", len(patches)))
-    for offset, data in patches:
-        f.write(struct.pack("<Q", offset))
-        f.write(struct.pack("<Q", len(data)))
-        f.write(data)
+out_paths = [Path(sys.argv[1])] if len(sys.argv) > 1 else [
+    ROOT / "out" / "rcps4-build" / "patches.bin",
+    ROOT / "out" / "windows" / "bin" / "patches.bin",
+    ROOT / "out" / "dist" / "recasted-win64" / "patches.bin",
+]
 
-print(f"Generated {out}: {len(patches)} patches, {out.stat().st_size} bytes")
+for out in out_paths:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "wb") as f:
+        f.write(b"BBPATCH2")
+        f.write(struct.pack("<Q", BASE))
+        f.write(struct.pack("<Q", len(patches)))
+        for offset, data in patches:
+            f.write(struct.pack("<Q", offset))
+            f.write(struct.pack("<Q", len(data)))
+            f.write(data)
+    print(f"Generated {out}: {len(patches)} patches, {out.stat().st_size} bytes")
+
