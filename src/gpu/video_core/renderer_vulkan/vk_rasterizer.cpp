@@ -2352,17 +2352,21 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                         &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
                         vk::PipelineStageFlagBits2::eAllGraphics, vk::AccessFlagBits2::eShaderRead);
                 } else {
+                    const auto dst_stage = (stage.sw_stage == Shader::SwStage::Compute)
+                                               ? vk::PipelineStageFlagBits2::eComputeShader
+                                               : vk::PipelineStageFlagBits2::eAllGraphics;
                     needs_barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-                        desc.view_info.range);
+                        &image, vk::ImageLayout::eGeneral, dst_stage,
+                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
                 }
                 bound_layout = image.backing->state.layout;
             } else if (is_storage) {
+                const auto dst_stage = (stage.sw_stage == Shader::SwStage::Compute)
+                                           ? vk::PipelineStageFlagBits2::eComputeShader
+                                           : vk::PipelineStageFlagBits2::eAllGraphics;
                 needs_barrier |= runtime.Transit(
-                    &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
-                    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-                    desc.view_info.range);
+                    &image, vk::ImageLayout::eGeneral, dst_stage,
+                    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
                 bound_layout = image.backing->state.layout;
             } else {
                 const auto new_layout = image.info.props.is_depth
