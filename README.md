@@ -1,6 +1,8 @@
 # ReCasted
 ---
 
+**Target:** *Ratchet & Clank (PS4)* — **CUSA01073 v1.09**
+
 ReCasted is a minimal, lightweight High-Level Emulation (HLE) runtime environment designed to execute *Ratchet & Clank (PS4)* game code natively on host x86-64 systems without virtualization, full-system emulation, or LLE operating system overhead.
 
 By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline directly to Win32/Linux POSIX APIs and Vulkan 1.3, ReCasted allows the unmodified game binary to execute as a native host process.
@@ -25,7 +27,7 @@ By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline d
 ### Requirements
 - 64-bit Windows 10 (1903+) or Windows 11 / 64-bit Linux.
 - A Vulkan 1.3 capable GPU with up-to-date drivers.
-- A legally obtained dump of *Ratchet & Clank (PS4)* (`CUSA01073` or `CUSA01047`).
+- A legally obtained dump of *Ratchet & Clank (PS4)* (**CUSA01073 v1.09**).
 
 ### Quick Start (Windows)
 1. Download the latest release from the [Releases](https://github.com) section.
@@ -53,7 +55,7 @@ run.bat
 
 ### 1. Clone with Submodules
 ```bash
-git clone --recurse-submodules --shallow-submodules https://github.com/<username>/ReCasted.git
+git clone --recurse-submodules --shallow-submodules https://github.com/Andy-ALRLabs/ReCasted.git
 cd ReCasted
 ```
 *If already cloned without submodules:*
