@@ -15,6 +15,8 @@ void runtime_restart(void);
 #endif
 /* Recovery point for speculative guest memory reads on this thread (probe.c fault handler). */
 extern __thread sigjmp_buf *runtime_fault_recover;
+void runtime_set_fault_recover(sigjmp_buf *buf);
+sigjmp_buf *runtime_get_fault_recover(void);
 /* Quit to Desktop (runtime_services.c, scripts/quit_menu.py): a file the game opens, and the end
  * of a save. */
 void runtime_quit_on_open(const char *guest);
@@ -74,6 +76,7 @@ int runtime_net_enabled(void);
 int runtime_net_symbol(const char *symbol);
 uintptr_t runtime_net_resolve(const char *name);
 /* Guest threads for host code (the online module's NP threads); 0 or a positive errno value. */
+const char *runtime_thread_name(void);
 int32_t runtime_thread_spawn(void **thread, void *(ABI *entry)(void *), void *argument, uint64_t stack, const char *name);
 int32_t runtime_thread_join_spawned(void *thread, void **result);
 void runtime_file_report(void);

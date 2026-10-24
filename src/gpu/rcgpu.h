@@ -42,7 +42,10 @@ void rcgpu_patch_image(unsigned char *image, uint64_t size);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned rcgpu_symbol_count(void);
 
+/* Waits for all queued GPU commands and submits to complete and drains Vulkan execution. */
+void rcgpu_wait_idle(void);
 /* Backward compatibility aliases */
+void bbgpu_wait_idle(void);
 void bbgpu_register_kernel(void);
 int bbgpu_init(const BbGpuConfig *config);
 uintptr_t bbgpu_resolve(const char *scoped_nid);

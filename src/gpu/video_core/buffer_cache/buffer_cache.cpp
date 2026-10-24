@@ -127,10 +127,12 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     clean_sync_peek = EmulatorSettings.IsCleanSyncPeek();
     readback_offload = EmulatorSettings.IsReadbackOffload();
     readback_window_size = EmulatorSettings.GetReadbackWindow();
-    ASSERT_MSG(readback_window_size <= HIGHER_PAGE_SIZE && (HIGHER_PAGE_SIZE % readback_window_size == 0),
-               "Readback window size {} must divide HIGHER_PAGE_SIZE {}", readback_window_size, HIGHER_PAGE_SIZE);
-    ASSERT_MSG(std::popcount(readback_window_size) == 1,
-               "Readback window size {} must be a power of 2", readback_window_size);
+    if (readback_window_size > 0) {
+        ASSERT_MSG(readback_window_size <= HIGHER_PAGE_SIZE && (HIGHER_PAGE_SIZE % readback_window_size == 0),
+                   "Readback window size {} must divide HIGHER_PAGE_SIZE {}", readback_window_size, HIGHER_PAGE_SIZE);
+        ASSERT_MSG(std::popcount(readback_window_size) == 1,
+                   "Readback window size {} must be a power of 2", readback_window_size);
+    }
 }
 
 BufferCache::~BufferCache() = default;
@@ -164,6 +166,19 @@ void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is
     gpu_modified_ranges.Subtract(device_addr, size);
 }
 
+void BufferCache::DropGpuModified(VAddr device_addr, u64 size) {
+    const auto drop = [this, device_addr, size] {
+        gpu_modified_ranges.Subtract(device_addr, size);
+        memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+        memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+    };
+    if (liverpool->OnGpuThread()) {
+        drop();
+    } else {
+        liverpool->SendCommand<true>(drop);
+    }
+}
+
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool async,
                              bool assume_locks) {
     if (readback_offload && !assume_locks && OffloadReadback(device_addr, size, is_write)) {
@@ -175,12 +190,16 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         const auto* arena = GetArena(first_block, last_block);
 
         // GPU-modified ranges come as many small scattered islands,
-        // so the download is widened to a window around the request
+        // so the download is widened to a window around the request if configured.
         const VAddr arena_end = arena->cpu_addr + arena->size_bytes;
-        const VAddr window_start =
-            std::max<VAddr>(Common::AlignDown(device_addr, readback_window_size), arena->cpu_addr);
-        const VAddr window_end = std::min<VAddr>(
-            std::max<VAddr>(window_start + readback_window_size, device_addr + size), arena_end);
+        VAddr window_start = device_addr;
+        VAddr window_end = std::min<VAddr>(device_addr + size, arena_end);
+        if (readback_window_size > 0) {
+            window_start =
+                std::max<VAddr>(Common::AlignDown(device_addr, readback_window_size), arena->cpu_addr);
+            window_end = std::min<VAddr>(
+                std::max<VAddr>(window_start + readback_window_size, device_addr + size), arena_end);
+        }
         DownloadMemory(arena, window_start, window_end - window_start, is_write, async);
     };
     if (assume_locks) {
@@ -277,8 +296,9 @@ struct BufferCache::Readback {
 };
 
 bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
-    const VAddr window = Common::AlignDown(device_addr, readback_window_size);
-    if (device_addr + size > window + readback_window_size) {
+    const u64 win_size = readback_window_size ? readback_window_size : BYTES_PER_PAGE;
+    const VAddr window = Common::AlignDown(device_addr, win_size);
+    if (device_addr + size > window + win_size) {
         return false;
     }
     // Guest signals stay pending until the readback is done: other threads that fault on the
@@ -298,14 +318,14 @@ bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
         liverpool->SendCommand<true>([this, &job] { RecordReadback(job); });
         if (job.busy) {
             std::unique_lock lk{readback_mutex};
-            readback_cv.wait(lk, [&] { return !IsReadbackPending(window, readback_window_size); });
+            readback_cv.wait(lk, [&] { return !IsReadbackPending(window, win_size); });
         } else {
             ++attempts;
             if (!job.copies.empty()) {
                 scheduler.GetWorkSemaphore()->Wait(job.tick);
                 FinishReadback(job);
             } else {
-                memory_tracker->UnmarkRegionAsGpuModified(window, readback_window_size, false);
+                memory_tracker->UnmarkRegionAsGpuModified(window, win_size, false);
             }
         }
         bool resolved = true;
@@ -323,9 +343,10 @@ bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
 }
 
 void BufferCache::RecordReadback(Readback& job) {
+    const u64 win_size = readback_window_size ? readback_window_size : BYTES_PER_PAGE;
     {
         std::scoped_lock lk{readback_mutex};
-        if (IsReadbackPending(job.window, readback_window_size)) {
+        if (IsReadbackPending(job.window, win_size)) {
             job.busy = true;
             return;
         }
@@ -334,7 +355,7 @@ void BufferCache::RecordReadback(Readback& job) {
     const u64 block = job.window >> block_shift;
     const auto* arena = GetArena(block, block);
     const u64 total_size_bytes =
-        CollectDownloads(arena, job.window, readback_window_size, job.copies);
+        CollectDownloads(arena, job.window, win_size, job.copies);
     if (total_size_bytes == 0) {
         return;
     }
@@ -344,7 +365,7 @@ void BufferCache::RecordReadback(Readback& job) {
         copy.dstOffset += job.staging.offset;
     }
     job.arena_base = arena->cpu_addr;
-    job.write_seq = memory_tracker->GpuWriteSeq(job.window, readback_window_size);
+    job.write_seq = memory_tracker->GpuWriteSeq(job.window, win_size);
     runtime.CopyBuffer(arena, job.staging.buffer, job.copies);
     job.tick = scheduler.CurrentTick();
     scheduler.Flush();
@@ -353,6 +374,7 @@ void BufferCache::RecordReadback(Readback& job) {
 }
 
 void BufferCache::FinishReadback(const Readback& job) {
+    const u64 win_size = readback_window_size ? readback_window_size : BYTES_PER_PAGE;
     job.staging.Invalidate();
     // The write-back runs ahead of the verdict: other downloads of the window wait while this one
     // is pending, and a vetoed window stays GPU modified.
@@ -362,7 +384,7 @@ void BufferCache::FinishReadback(const Readback& job) {
             dst_addr, job.staging.mapped + (copy.dstOffset - job.staging.offset), copy.size);
     }
     const bool unmarked = memory_tracker->TryUnmarkRegionAsGpuModified(
-        job.window, readback_window_size, job.write_seq);
+        job.window, win_size, job.write_seq);
     {
         std::scoped_lock lk{readback_mutex};
         if (!unmarked) {
@@ -378,8 +400,9 @@ void BufferCache::FinishReadback(const Readback& job) {
 }
 
 bool BufferCache::IsReadbackPending(VAddr addr, u64 size) const {
+    const u64 win_size = readback_window_size ? readback_window_size : BYTES_PER_PAGE;
     return std::ranges::any_of(pending_readbacks, [&](VAddr window) {
-        return window < addr + size && addr < window + readback_window_size;
+        return window < addr + size && addr < window + win_size;
     });
 }
 

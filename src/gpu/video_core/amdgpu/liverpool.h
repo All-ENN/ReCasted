@@ -88,11 +88,14 @@ public:
 
     void WaitGpuIdle() noexcept {
         std::unique_lock lk{submit_mutex};
-        submit_cv.wait(lk, [this] { return num_submits == 0; });
+        idle_cv.wait(lk, [this] {
+            return (num_submits == 0 && num_commands == 0 && !is_processing) ||
+                   process_thread.get_stop_token().stop_requested();
+        });
     }
 
     bool IsGpuIdle() const {
-        return num_submits == 0;
+        return num_submits == 0 && num_commands == 0 && !is_processing;
     }
 
     void SetVoPort(Libraries::VideoOut::VideoOutPort* port) {
@@ -350,6 +353,8 @@ private:
     std::atomic<bool> submit_done{};
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
+    std::condition_variable idle_cv;
+    bool is_processing{false};
     std::queue<Common::UniqueFunction<void>> command_queue{};
     std::thread::id gpu_id;
 #ifdef __linux__

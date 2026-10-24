@@ -500,22 +500,36 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     char where[MAX_PATH+64];
     describe_address(where,sizeof(where),(uintptr_t)c->Rip);
     FILE *log = fopen("rcps4_crash.log", "w");
+    const char *tname = runtime_thread_name();
     if (record->ExceptionCode==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
-        fprintf(stderr,"Fault: %s access to %p at %s (thread %lu)\n",
+        fprintf(stderr,"Fault: %s access to %p at %s (thread %lu '%s')\n",
                 record->ExceptionInformation[0]==1 ? "write" : record->ExceptionInformation[0]==8 ? "execute" : "read",
-                (void *)record->ExceptionInformation[1],where,GetCurrentThreadId());
-        if (log) fprintf(log,"Fault: %s access to %p at %s (thread %lu)\n",
+                (void *)record->ExceptionInformation[1],where,GetCurrentThreadId(),tname);
+        if (log) fprintf(log,"Fault: %s access to %p at %s (thread %lu '%s')\n",
                 record->ExceptionInformation[0]==1 ? "write" : record->ExceptionInformation[0]==8 ? "execute" : "read",
-                (void *)record->ExceptionInformation[1],where,GetCurrentThreadId());
+                (void *)record->ExceptionInformation[1],where,GetCurrentThreadId(),tname);
     } else {
-        fprintf(stderr,"Fault: exception 0x%08lx at %s (thread %lu)\n",record->ExceptionCode,where,GetCurrentThreadId());
-        if (log) fprintf(log,"Fault: exception 0x%08lx at %s (thread %lu)\n",record->ExceptionCode,where,GetCurrentThreadId());
+        fprintf(stderr,"Fault: exception 0x%08lx at %s (thread %lu '%s')\n",record->ExceptionCode,where,GetCurrentThreadId(),tname);
+        if (log) fprintf(log,"Fault: exception 0x%08lx at %s (thread %lu '%s')\n",record->ExceptionCode,where,GetCurrentThreadId(),tname);
     }
     fprintf(stderr,"  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n",
             c->Rax,c->Rbx,c->Rcx,c->Rdx,c->Rsi,c->Rdi,c->Rbp,c->Rsp);
     if (log) fprintf(log,"  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n",
             c->Rax,c->Rbx,c->Rcx,c->Rdx,c->Rsi,c->Rdi,c->Rbp,c->Rsp);
     if (gpu_enabled) bbgpu_dump_guest_writes(info);
+
+    /* If execution faulted at NULL or invalid address, inspect [rsp] for caller return address */
+    if (c->Rip == 0 || (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->ExceptionInformation[0] == 8)) {
+        uintptr_t caller_ret = 0;
+        SIZE_T got = 0;
+        if (ReadProcessMemory(GetCurrentProcess(), (void *)c->Rsp, &caller_ret, sizeof(caller_ret), &got) && got == sizeof(caller_ret)) {
+            char caller_where[MAX_PATH+64];
+            describe_address(caller_where, sizeof(caller_where), caller_ret);
+            fprintf(stderr, "  Caller of NULL (from [rsp]): %s\n", caller_where);
+            if (log) fprintf(log, "  Caller of NULL (from [rsp]): %s\n", caller_where);
+        }
+    }
+
     uintptr_t rbp=(uintptr_t)c->Rbp;
     for (int depth=0; depth<24 && rbp; ++depth) {
         uintptr_t frame[2];
@@ -526,6 +540,23 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
         if (log) fprintf(log,"  #%d %s\n",depth,where);
         rbp=frame[0];
     }
+
+    /* Stack scan: catch return addresses and code pointers even if RBP chain was broken */
+    fprintf(stderr, "Stack scan (rsp=%p):\n", (void *)c->Rsp);
+    if (log) fprintf(log, "Stack scan (rsp=%p):\n", (void *)c->Rsp);
+    for (int i = 0; i < 64; ++i) {
+        uintptr_t val = 0;
+        SIZE_T got = 0;
+        if (ReadProcessMemory(GetCurrentProcess(), (void *)(c->Rsp + i * sizeof(uintptr_t)), &val, sizeof(val), &got) && got == sizeof(val)) {
+            char val_where[MAX_PATH+64];
+            describe_address(val_where, sizeof(val_where), val);
+            if (strstr(val_where, "+") || strstr(val_where, "offset")) {
+                fprintf(stderr, "  [rsp+0x%03x] %p (%s)\n", (unsigned)(i * sizeof(uintptr_t)), (void *)val, val_where);
+                if (log) fprintf(log, "  [rsp+0x%03x] %p (%s)\n", (unsigned)(i * sizeof(uintptr_t)), (void *)val, val_where);
+            }
+        }
+    }
+
     if (log) fclose(log);
     fflush(NULL);
     TerminateProcess(GetCurrentProcess(),3);
@@ -536,7 +567,8 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     DWORD code=record->ExceptionCode;
     if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
         if (gpu_enabled && bbgpu_handle_fault(info,(void *)record->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
-        if (runtime_fault_recover) {
+        uintptr_t fault_addr = (uintptr_t)record->ExceptionInformation[1];
+        if (runtime_fault_recover && fault_addr < 0x10000000000ull && fault_addr != (uintptr_t)-1) {
             unsigned long long *buffer=*runtime_fault_recover;
             runtime_fault_recover=NULL;
             CONTEXT *c=info->ContextRecord;
@@ -606,7 +638,8 @@ static void fault(int sig, siginfo_t *info, void *context) {
     }
     if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) return;
     /* A speculative guest memory read (runtime_memory.c) failed: resume its recovery point. */
-    if ((sig == SIGSEGV || sig == SIGBUS) && runtime_fault_recover) {
+    if ((sig == SIGSEGV || sig == SIGBUS) && runtime_fault_recover &&
+        (uintptr_t)info->si_addr < 0x10000000000ull && (uintptr_t)info->si_addr != (uintptr_t)-1) {
         sigjmp_buf *recover = runtime_fault_recover;
         runtime_fault_recover = NULL;
         sigset_t unblock;

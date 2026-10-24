@@ -106,6 +106,7 @@ int32_t ABI create_posix_name_wrap(void** out, void** attr, GuestThreadEntry ent
     if (!f) {
         return 22;
     }
+    log_spawn(name, entry, arg);
     return create_await_attach(f(out, attr, entry, arg, name), out);
 }
 

@@ -475,7 +475,14 @@ static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags,
     if (!result) ++maps;
     return result;
 }
+extern void rcgpu_drain_stream_copies(void);
+extern void rcgpu_wait_idle(void);
+
 static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
+    if (flags & MAP_FIXED_FLAG) {
+        rcgpu_wait_idle();
+        rcgpu_drain_stream_copies();
+    }
     void *requested = out ? *out : NULL;
     write_lock();
     int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
@@ -503,9 +510,9 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
     drop_range(start,end);
     return 0;
 }
-extern void rcgpu_drain_stream_copies(void);
 
 static ABI int32_t direct_unmap(void *address, uint64_t size) {
+    rcgpu_wait_idle();
     rcgpu_drain_stream_copies();
     /* The GPU forgets the range before it disappears (as shadPS4's early GPU unmap). */
     if (hook_unmap && !((uintptr_t)address%PAGE) && size) hook_unmap((uintptr_t)address,align_up(size,PAGE));
@@ -517,6 +524,7 @@ static ABI int32_t direct_unmap(void *address, uint64_t size) {
     return result;
 }
 static ABI int32_t direct_release(uint64_t start, uint64_t size) {
+    rcgpu_wait_idle();
     rcgpu_drain_stream_copies();
     if (start % PAGE || size % PAGE) return INVALID;
     if (!size) return 0;
@@ -528,7 +536,10 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
         uint64_t length=v.end-v.start;
         if (v.kind==KIND_DIRECT && v.phys<start+size && start<v.phys+length) {
             uint64_t a=v.phys>start ? v.phys : start, b=v.phys+length<start+size ? v.phys+length : start+size;
+            if (hook_unmap) hook_unmap(v.start+(a-v.phys), b-a);
+            size_t before=pending_count;
             unmap_locked(v.start+(a-v.phys),b-a);
+            pending_count=before;
             i=vma_index(v.start);
             continue;
         }
@@ -545,9 +556,11 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
         if (right.size) for (int j=0;j<LIMIT;++j) if (!blocks[j].used) { blocks[j]=right; break; }
         live_bytes-=e-a;
     }
-    host_discard(start,size); /* zero on reuse */
     write_unlock();
     flush_hooks();
+    write_lock();
+    host_discard(start,size); /* zero on reuse */
+    write_unlock();
     return 0;
 }
 static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int flags) {
@@ -651,13 +664,29 @@ static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, vo
 }
 static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
     if (!entries || count<0) return INVALID;
+    rcgpu_wait_idle();
+    rcgpu_drain_stream_copies();
+    /* Early GPU unmap for batch unmap entries before host memory is altered */
+    if (hook_unmap) {
+        for (int i = 0; i < count; ++i) {
+            if (entries[i].operation == 1 && entries[i].length) {
+                uintptr_t addr = (uintptr_t)entries[i].start;
+                if (!(addr % PAGE)) hook_unmap(addr, align_up(entries[i].length, PAGE));
+            }
+        }
+    }
     int32_t result=0; int done=0;
     write_lock();
     for (; done<count; ++done) {
         BatchEntry *e=&entries[done];
         switch (e->operation) {
         case 0: result=map_direct_locked(&e->start,e->length,(uint8_t)e->prot,flags,(int64_t)e->offset,0); break;
-        case 1: result=unmap_locked((uintptr_t)e->start,e->length); break;
+        case 1: {
+            size_t before = pending_count;
+            result=unmap_locked((uintptr_t)e->start,e->length);
+            pending_count = before; /* already notified above */
+            break;
+        }
         case 2: result=protect_locked((uintptr_t)e->start,e->length,(uint8_t)e->prot,-1); break;
         case 3: result=map_flexible_locked(&e->start,e->length,(uint8_t)e->prot,flags); break;
         case 4: result=protect_locked((uintptr_t)e->start,e->length,(uint8_t)e->prot,e->type); break;
@@ -743,6 +772,12 @@ uint64_t runtime_disabled_optimizations;
 /* Speculative readers of guest memory (GPU draw-preparation workers) register a recovery
  * point: a fault on that thread jumps back to it instead of terminating (probe.c). */
 __thread sigjmp_buf *runtime_fault_recover;
+void runtime_set_fault_recover(sigjmp_buf *buf) {
+    runtime_fault_recover = buf;
+}
+sigjmp_buf *runtime_get_fault_recover(void) {
+    return runtime_fault_recover;
+}
 static void *toggle_watcher(void *path) {
     for (unsigned long long last=ULLONG_MAX;;) {
         FILE *f=fopen(path,"r");

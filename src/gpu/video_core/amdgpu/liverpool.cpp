@@ -21,6 +21,16 @@
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
+#ifdef _WIN32
+typedef unsigned long long GpuJmpBuf[32];
+extern "C" __attribute__((returns_twice)) int bb_setjmp(GpuJmpBuf buffer);
+#else
+#include <csetjmp>
+typedef sigjmp_buf GpuJmpBuf;
+#endif
+extern "C" void runtime_set_fault_recover(void* buf);
+extern "C" void* runtime_get_fault_recover(void);
+
 namespace AmdGpu {
 
 static const char* dcb_task_name{"DCB_TASK"};
@@ -298,6 +308,12 @@ Liverpool::Liverpool() {
 
 Liverpool::~Liverpool() {
     process_thread.request_stop();
+    {
+        std::scoped_lock lk{submit_mutex};
+        is_processing = false;
+        idle_cv.notify_all();
+        submit_cv.notify_all();
+    }
     process_thread.join();
 }
 
@@ -334,8 +350,11 @@ void Liverpool::Process(std::stop_token stoken) {
     while (!stoken.stop_requested()) {
         {
             std::unique_lock lk{submit_mutex};
+            is_processing = false;
+            idle_cv.notify_all();
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
+            is_processing = !stoken.stop_requested();
         }
         if (stoken.stop_requested()) {
             break;
@@ -392,7 +411,10 @@ void Liverpool::Process(std::stop_token stoken) {
             submit_done = false;
         }
 
-        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+        if (num_submits.load(std::memory_order_relaxed) == 0) {
+            VideoCore::StreamCopyLane::Instance().DrainProducer();
+            Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+        }
     }
 }
 
@@ -657,6 +679,31 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
         }
     };
     Vulkan::Rasterizer::PacketRunGuard run{rasterizer};
+
+    GpuJmpBuf recovery_buf;
+#ifdef _WIN32
+    if (bb_setjmp(recovery_buf)) {
+#else
+    if (sigsetjmp(recovery_buf, 1)) {
+#endif
+        runtime_set_fault_recover(nullptr);
+        static int recover_count = 0;
+        if (recover_count++ < 20) {
+            fprintf(stderr, "Liverpool: recovered from unmapped command buffer fault (base=0x%llx)\n",
+                    (unsigned long long)base_addr);
+            fflush(stderr);
+        }
+        return {};
+    }
+    struct FaultGuard {
+        void* prev;
+        explicit FaultGuard(void* cur) : prev(runtime_get_fault_recover()) {
+            runtime_set_fault_recover(cur);
+        }
+        ~FaultGuard() {
+            runtime_set_fault_recover(prev);
+        }
+    } fault_guard{&recovery_buf};
 
     while (!dcb.empty()) {
         // One poll, one load: the drain re-tests the same counter, and the copy
@@ -1059,7 +1106,9 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
             event_eop->SignalFence(
                 [](void* address, u64 data, u32 num_bytes) {
                     auto* memory = Core::Memory::Instance();
-                    ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                    if (!memory->TryWriteBacking(address, &data, num_bytes)) {
+                        LOG_ERROR(Render_Vulkan, "EventWriteEop: TryWriteBacking failed at {}", address);
+                    }
                 },
                 [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
             break;
@@ -1523,6 +1572,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             // marks reach a drain here, at its waits and at every submit.
             FenceDrainAndDownload(rasterizer);
             release_mem->SignalFence(
+                [](void* address, u64 data, u32 num_bytes) {
+                    auto* memory = Core::Memory::Instance();
+                    if (!memory->TryWriteBacking(address, &data, num_bytes)) {
+                        LOG_ERROR(Render_Vulkan, "ReleaseMem: TryWriteBacking failed at {}", address);
+                    }
+                },
                 [pipe_id = queue.pipe_id] {
                     Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(pipe_id));
                 },

@@ -43,6 +43,10 @@ static ABI int32_t attr_destroy(GuestAttr **attr) {
     if (!attr || !*attr) return orbis_error(EINVAL);
     free(*attr); *attr = NULL; return 0;
 }
+#define THR_MUTEX_INITIALIZER ((uintptr_t)0)
+#define THR_ADAPTIVE_MUTEX_INITIALIZER ((uintptr_t)1)
+#define THR_MUTEX_DESTROYED ((uintptr_t)2)
+
 static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *name) {
     (void)name;
     if (!out || (attr && !*attr)) return orbis_error(EINVAL);
@@ -53,7 +57,7 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     pthread_mutexattr_t native_attr;
     int e = pthread_mutexattr_init(&native_attr);
     if (e) { free(mutex); return orbis_error(e); }
-    int native_type = type == 2 ? PTHREAD_MUTEX_RECURSIVE : type == 3 ? PTHREAD_MUTEX_NORMAL : PTHREAD_MUTEX_ERRORCHECK;
+    int native_type = (type == 2 || type == 1) ? PTHREAD_MUTEX_RECURSIVE : type == 3 ? PTHREAD_MUTEX_NORMAL : PTHREAD_MUTEX_ERRORCHECK;
     e = pthread_mutexattr_settype(&native_attr, native_type);
     if (!e) e = pthread_mutex_init(&mutex->native, &native_attr);
     pthread_mutexattr_destroy(&native_attr);
@@ -61,17 +65,24 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     *out = mutex; ++created; return 0;
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
-/* Statically initialized handles (0/1) are created once, even under contention. */
+/* Statically initialized handles (0/1) are created once, even under contention. 2 is destroyed. */
 static int32_t ensure_mutex(GuestMutex **mutex) {
     if (!mutex) return orbis_error(EINVAL);
     uintptr_t value = __atomic_load_n((uintptr_t *)mutex, __ATOMIC_ACQUIRE);
-    if (value == 2) return orbis_error(EINVAL);
-    if (value >= 2) return 0;
+    if (value == THR_MUTEX_DESTROYED) return orbis_error(EINVAL);
+    if (value > 2) return 0;
     pthread_mutex_lock(&static_init);
     int32_t e = 0;
-    if ((uintptr_t)*mutex < 2) {
+    value = (uintptr_t)*mutex;
+    if (value == THR_MUTEX_DESTROYED) {
+        pthread_mutex_unlock(&static_init);
+        return orbis_error(EINVAL);
+    }
+    if (value < 2) {
         GuestMutex *created_mutex = NULL;
-        e = mutex_init(&created_mutex, NULL, NULL);
+        GuestAttr attr = { .type = 2 }; /* Default/static mutexes are recursive to prevent EDEADLK */
+        GuestAttr *pattr = &attr;
+        e = mutex_init(&created_mutex, &pattr, NULL);
         if (!e) __atomic_store_n(mutex, created_mutex, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&static_init);
@@ -92,17 +103,17 @@ static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
-    if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
+    if (!mutex || (uintptr_t)*mutex == THR_MUTEX_DESTROYED) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
     if (!e) ++unlocks;
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
-    if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
+    if (!mutex || (uintptr_t)*mutex == THR_MUTEX_DESTROYED) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return 0;
     int e = pthread_mutex_destroy(&(*mutex)->native);
-    if (!e) { free(*mutex); *mutex = (GuestMutex *)(uintptr_t)2; }
+    if (!e) { free(*mutex); *mutex = (GuestMutex *)THR_MUTEX_DESTROYED; }
     return orbis_error(e);
 }
 static int deadline_after(struct timespec *end, uint64_t usec) {

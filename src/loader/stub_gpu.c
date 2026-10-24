@@ -38,6 +38,7 @@ void bbgpu_patch_image(unsigned char *image, uint64_t size) {
     (void)image; (void)size;
 }
 unsigned bbgpu_symbol_count(void) { return 0; }
+void bbgpu_wait_idle(void) {}
 
 void rcgpu_register_kernel(void) {}
 int rcgpu_init(const void *config) { (void)config; return 0; }
@@ -66,3 +67,4 @@ void rcgpu_patch_image(unsigned char *image, uint64_t size) {
 }
 unsigned rcgpu_symbol_count(void) { return 0; }
 void rcgpu_drain_stream_copies(void) {}
+void rcgpu_wait_idle(void) {}

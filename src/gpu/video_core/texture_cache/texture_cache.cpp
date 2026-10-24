@@ -2079,8 +2079,6 @@ void TextureCache::GarbageCollectImages() {
     bool aggresive = false;
     u64 ticks_to_destroy = 0;
     size_t num_deletions = 0;
-    boost::container::small_vector<ImageId, 8> download_queue;
-    boost::container::small_vector<ImageId, 8> maybe_download;
 
     const auto configure = [&](bool allow_aggressive) {
         pressured = total_used_memory >= pressure_gc_memory;
@@ -2105,28 +2103,9 @@ void TextureCache::GarbageCollectImages() {
         if (num_deletions == 0) {
             return true;
         }
-        const bool download = image.HasGpuValidData();
-        if (download && (!pressured || !image.CanBeDownloaded())) {
-            return false;
-        }
         --num_deletions;
         const auto image_id = slot_images.GetSlotId(image);
-        if (download) {
-            {
-                std::scoped_lock lk{image.mutex};
-                UntrackImage(image_id);
-            }
-            UnregisterImage(image_id);
-            if (True(image.flags & ImageFlagBits::MaybeGpuDirty)) {
-                buffer_cache.ReadMemory(image.info.guest_address, image.info.guest_size, false,
-                                        true, true);
-                maybe_download.push_back(image_id);
-            } else {
-                download_queue.push_back(image_id);
-            }
-        } else {
-            FreeImage(image_id);
-        }
+        FreeImage(image_id);
         lru_lazy_frees_ += lru_lazy_touch;
         if (total_used_memory < critical_gc_memory) {
             if (aggresive) {
@@ -2156,47 +2135,6 @@ void TextureCache::GarbageCollectImages() {
     lru_lazy_visits_ += lazy_visits;
     lru_lazy_maxvisit_ = std::max(lru_lazy_maxvisit_, lazy_visits);
     lru_lazy_hard_ += lru_lazy_touch && lazy_hard;
-
-    if (!maybe_download.empty()) {
-        // wait for memory reads to finish
-        scheduler.Finish();
-        scheduler.DrainPendingOperations();
-
-        for (const auto& image_id : maybe_download) {
-            const auto& image = slot_images[image_id];
-            if (image.gpu_hash != 0) {
-                const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-                const auto hash_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
-                const u64 hash = XXH3_64bits(addr, hash_size);
-                if (image.gpu_hash == hash) {
-                    download_queue.push_back(image_id);
-                } else {
-                    DeleteImage(image_id);
-                }
-            } else {
-                download_queue.push_back(image_id);
-            }
-        }
-    }
-
-    for (const auto& image_id : download_queue) {
-        buffer_cache.ReadEdgeImagePages(slot_images[image_id]);
-    }
-    for (const auto& image_id : download_queue) {
-        DownloadImageMemory(image_id, DownloadMemoryFlags::DiscardBufferCache);
-    }
-
-    if (!download_queue.empty()) {
-        // We need to make downloads synchronous. It is possible that the contents
-        // of the image are requested before they are downloaded in which case
-        // outdated buffer cache contents are used instead.
-        scheduler.Finish();
-        scheduler.DrainPendingOperations();
-    }
-
-    for (const auto& image_id : download_queue) {
-        DeleteImage(image_id);
-    }
 }
 
 void TextureCache::GarbageCollectSamplers() {

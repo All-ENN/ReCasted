@@ -157,8 +157,14 @@ public:
     u64 GetReadbackWindow() {
         static const auto value = [] {
             const char* env = std::getenv("RC_READBACK_WINDOW");
-            const u64 kib = env ? std::strtoull(env, nullptr, 10) : 2048;
-            return std::bit_ceil(std::clamp<u64>(kib, 512, 16384)) * 1024;
+            if (!env) {
+                return u64{0}; // Default 0: exact real size, no artificial widening
+            }
+            const u64 kib = std::strtoull(env, nullptr, 10);
+            if (kib == 0) {
+                return u64{0};
+            }
+            return std::bit_ceil(std::clamp<u64>(kib, 4, 16384)) * 1024;
         }();
         return value;
     }

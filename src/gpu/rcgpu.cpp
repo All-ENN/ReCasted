@@ -23,6 +23,7 @@
 #include "core/signals.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderdoc.h"
 
 extern "C" {
@@ -95,6 +96,8 @@ void SymbolsResolver::AddSymbol(const char* nid, const char* library, const char
 }
 } // namespace Core::Loader
 
+extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
+
 namespace Core {
 class Emulator {
 public:
@@ -110,6 +113,12 @@ public:
 
 extern "C" void rcgpu_drain_stream_copies() {
     Core::MemoryManager::DrainUnmap();
+}
+
+extern "C" void rcgpu_wait_idle() {
+    if (::liverpool && !::liverpool->OnGpuThread()) {
+        ::liverpool->WaitGpuIdle();
+    }
 }
 
 void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
@@ -366,6 +375,7 @@ unsigned rcgpu_symbol_count(void) {
 }
 
 /* Backward compatibility bbgpu_* aliases */
+void bbgpu_wait_idle(void) { rcgpu_wait_idle(); }
 void bbgpu_register_kernel(void) { rcgpu_register_kernel(); }
 int bbgpu_init(const BbGpuConfig* config) { return rcgpu_init(config); }
 uintptr_t bbgpu_resolve(const char* scoped_nid) { return rcgpu_resolve(scoped_nid); }
