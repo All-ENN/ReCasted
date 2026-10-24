@@ -2217,7 +2217,22 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
         // A null or format-less T# is rejected in every mode: the memo cannot
         // hold one, and a scene of unbound slots must not depress its hit ratio.
-        if (tsharp.Address() == 0 || tsharp.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid) {
+        const auto data_fmt = tsharp.GetDataFmt();
+        const auto num_fmt = tsharp.GetNumberFmt();
+        const u32 df = static_cast<u32>(data_fmt);
+        const u32 nf = static_cast<u32>(num_fmt);
+        const bool valid_fmt = df < (1u << LiverpoolToVK::amd_gpu_data_format_bit_size) &&
+                               nf < (1u << LiverpoolToVK::amd_gpu_number_format_bit_size) &&
+                               LiverpoolToVK::surface_format_table[
+                                   LiverpoolToVK::GetSurfaceFormatTableIndex(data_fmt, num_fmt)] !=
+                                   vk::Format::eUndefined;
+
+        if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid || !valid_fmt) {
+            if (tsharp.Address() != 0 && data_fmt != AmdGpu::DataFormat::FormatInvalid) {
+                LOG_WARNING(Render_Vulkan,
+                            "Rejecting T# with invalid/unsupported format: address={:#x}, data_fmt={}, num_fmt={}",
+                            tsharp.Address(), df, nf);
+            }
             RejectImageBindings(num_bindings);
             continue;
         }
@@ -2228,8 +2243,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             if (texture_cache.IsMeta(tsharp.Address())) [[unlikely]] {
                 WarnMetadataTextureRead();
             }
-            const auto data_fmt = tsharp.GetDataFmt();
-            const auto num_fmt = tsharp.GetNumberFmt();
             if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
                 !magic_enum::enum_contains(data_fmt) || !magic_enum::enum_contains(num_fmt)) {
                 WarnInvalidTsharp(tsharp, data_fmt, num_fmt);

@@ -1553,10 +1553,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 
 Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb) {
     auto& queue = mapped_queues[GfxQueueId];
-    ASSERT_MSG(queue.dcb_buffer.capacity() >= queue.dcb_buffer_offset + dcb.size(),
-               "dcb copy buffer out of reserved space");
-    ASSERT_MSG(queue.ccb_buffer.capacity() >= queue.ccb_buffer_offset + ccb.size(),
-               "ccb copy buffer out of reserved space");
+    if (queue.dcb_buffer.capacity() < queue.dcb_buffer_offset + dcb.size()) {
+        queue.dcb_buffer.reserve(queue.dcb_buffer_offset + dcb.size() + (1_MB >> 2));
+    }
+    if (queue.ccb_buffer.capacity() < queue.ccb_buffer_offset + ccb.size()) {
+        queue.ccb_buffer.reserve(queue.ccb_buffer_offset + ccb.size() + (1_MB >> 2));
+    }
 
     queue.dcb_buffer.resize(
         std::max(queue.dcb_buffer.size(), queue.dcb_buffer_offset + dcb.size()));
@@ -1584,6 +1586,24 @@ Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::sp
     return std::make_pair(dcb, ccb);
 }
 
+std::span<const u32> Liverpool::CopyAscCmdBuffer(GpuQueue& queue, std::span<const u32> acb) {
+    if (acb.empty()) {
+        return acb;
+    }
+    if (queue.dcb_buffer.capacity() < queue.dcb_buffer_offset + acb.size()) {
+        queue.dcb_buffer.reserve(queue.dcb_buffer_offset + acb.size() + (256_KB >> 2));
+    }
+
+    queue.dcb_buffer.resize(
+        std::max(queue.dcb_buffer.size(), queue.dcb_buffer_offset + acb.size()));
+
+    const u32 prev_offset = queue.dcb_buffer_offset;
+    std::memcpy(queue.dcb_buffer.data() + queue.dcb_buffer_offset, acb.data(), acb.size_bytes());
+    queue.dcb_buffer_offset += acb.size();
+    return std::span<const u32>{queue.dcb_buffer.begin() + prev_offset,
+                               queue.dcb_buffer.begin() + queue.dcb_buffer_offset};
+}
+
 void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     auto& queue = mapped_queues[GfxQueueId];
 
@@ -1605,6 +1625,10 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     ASSERT_MSG(gnm_vqid > 0 && gnm_vqid < NumTotalQueues, "Invalid virtual ASC queue index");
     auto& queue = mapped_queues[gnm_vqid];
+
+    if (EmulatorSettings.IsCopyGpuBuffers()) {
+        acb = CopyAscCmdBuffer(queue, acb);
+    }
 
     const auto vqid = gnm_vqid - 1;
     const auto& task = ProcessCompute(acb, vqid);

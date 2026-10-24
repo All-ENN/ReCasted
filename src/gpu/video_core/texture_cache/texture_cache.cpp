@@ -990,15 +990,22 @@ SHAD_NO_INLINE bool TextureCache::GateTsharp(const AmdGpu::Image& tsharp) {
         ++tsgate_rejects_;
         return false;
     }
+    const u32 df = static_cast<u32>(data_fmt);
+    const u32 nf = static_cast<u32>(num_fmt);
+    const bool valid_fmt = df < (1u << Vulkan::LiverpoolToVK::amd_gpu_data_format_bit_size) &&
+                           nf < (1u << Vulkan::LiverpoolToVK::amd_gpu_number_format_bit_size) &&
+                           Vulkan::LiverpoolToVK::surface_format_table[
+                               Vulkan::LiverpoolToVK::GetSurfaceFormatTableIndex(data_fmt, num_fmt)] !=
+                               vk::Format::eUndefined;
+
     if (!Core::Memory::Instance()->IsValidGpuMapping(tsharp.Address(), 0) ||
-        !magic_enum::enum_contains(data_fmt) || !magic_enum::enum_contains(num_fmt)) {
+        !magic_enum::enum_contains(data_fmt) || !magic_enum::enum_contains(num_fmt) || !valid_fmt) {
         // Takes the whole sharp: pitch and width are bitfields and cannot bind
         // to a reference of their own.
         LOG_WARNING(Render_Vulkan,
                     "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
-                    "data_format={}, num_format={}",
-                    tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
-                    static_cast<u32>(num_fmt));
+                    "data_format={}, num_format={} (valid_vk_fmt={})",
+                    tsharp.Address(), tsharp.pitch, tsharp.width, df, nf, valid_fmt);
         ++tsgate_rejects_;
         return false;
     }
@@ -1223,6 +1230,10 @@ ImageId TextureCache::FindImageSlow(ImageDesc& desc, bool exact_fmt, ImageId ima
     // Try to resolve overlaps (if any)
     if (!image_id) {
         for (const auto& cache_id : image_ids) {
+            if (!cache_id || cache_id == image_id ||
+                False(slot_images[cache_id].flags & ImageFlagBits::Registered)) {
+                continue;
+            }
             out_view_mip = -1;
             out_view_slice = -1;
 
@@ -1853,8 +1864,12 @@ void TextureCache::RegisterImage(ImageId image_id) {
 
 void TextureCache::UnregisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
-    ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
-               "Trying to unregister an already unregistered image");
+    if (False(image.flags & ImageFlagBits::Registered)) {
+        LOG_ERROR(Render_Vulkan,
+                  "Trying to unregister already unregistered image_id={} (flags={:#x})",
+                  image_id.index, static_cast<u32>(image.flags));
+        return;
+    }
     image.flags &= ~ImageFlagBits::Registered;
     image.memory_usage_counter = nullptr;
     image_lru_cache.Free(image);
@@ -2250,6 +2265,25 @@ u32 TextureCache::MemoVictim(const FindImageMemoEntry* set, u32 ways) const {
         }
     }
     return victim;
+}
+
+void TextureCache::FreeImage(ImageId image_id) {
+    if (!image_id) {
+        return;
+    }
+    Image& image = slot_images[image_id];
+    if (False(image.flags & ImageFlagBits::Registered)) {
+        LOG_ERROR(Render_Vulkan,
+                  "FreeImage: image_id={} is already unregistered (flags={:#x}), skipping",
+                  image_id.index, static_cast<u32>(image.flags));
+        return;
+    }
+    {
+        std::scoped_lock lk{image.mutex};
+        UntrackImage(image_id);
+    }
+    UnregisterImage(image_id);
+    DeleteImage(image_id);
 }
 
 void TextureCache::DeleteImage(ImageId image_id) {

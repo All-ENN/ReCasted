@@ -126,13 +126,19 @@ constexpr size_t GetSurfaceFormatTableIndex(AmdGpu::DataFormat data_format,
     return result;
 }
 
-constexpr vk::Format SurfaceFormat(AmdGpu::DataFormat data_format,
-                                   AmdGpu::NumberFormat num_format) noexcept {
+inline vk::Format SurfaceFormat(AmdGpu::DataFormat data_format,
+                                AmdGpu::NumberFormat num_format) noexcept {
+    const u32 df = static_cast<u32>(data_format);
+    const u32 nf = static_cast<u32>(num_format);
+    if (df >= (1u << amd_gpu_data_format_bit_size) ||
+        nf >= (1u << amd_gpu_number_format_bit_size)) {
+        LOG_ERROR(Render_Vulkan, "Unknown data_format={} and num_format={}", df, nf);
+        return vk::Format::eUndefined;
+    }
     vk::Format result = surface_format_table[GetSurfaceFormatTableIndex(data_format, num_format)];
-    bool found =
-        result != vk::Format::eUndefined || data_format == AmdGpu::DataFormat::FormatInvalid;
-    ASSERT_MSG(found, "Unknown data_format={} and num_format={}", static_cast<u32>(data_format),
-               static_cast<u32>(num_format));
+    if (result == vk::Format::eUndefined && data_format != AmdGpu::DataFormat::FormatInvalid) {
+        LOG_ERROR(Render_Vulkan, "Unknown data_format={} and num_format={}", df, nf);
+    }
     return result;
 }
 

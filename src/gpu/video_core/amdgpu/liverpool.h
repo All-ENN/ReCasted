@@ -78,8 +78,10 @@ public:
 
     void SubmitDone() noexcept {
         std::scoped_lock lk{submit_mutex};
-        mapped_queues[GfxQueueId].ccb_buffer_offset = 0;
-        mapped_queues[GfxQueueId].dcb_buffer_offset = 0;
+        for (u32 q = 0; q < num_mapped_queues; ++q) {
+            mapped_queues[q].ccb_buffer_offset = 0;
+            mapped_queues[q].dcb_buffer_offset = 0;
+        }
         submit_done = true;
         submit_cv.notify_one();
     }
@@ -159,11 +161,18 @@ public:
     }
 
     void ReserveCopyBufferSpace() {
-        GpuQueue& gfx_queue = mapped_queues[GfxQueueId];
-        std::scoped_lock lk(gfx_queue.m_access);
         constexpr size_t GfxReservedSize = 2_MB >> 2;
-        gfx_queue.ccb_buffer.reserve(GfxReservedSize);
-        gfx_queue.dcb_buffer.reserve(GfxReservedSize);
+        constexpr size_t AscReservedSize = 512_KB >> 2;
+        for (u32 q = 0; q < NumTotalQueues; ++q) {
+            auto& queue = mapped_queues[q];
+            std::scoped_lock lk(queue.m_access);
+            if (q == GfxQueueId) {
+                queue.ccb_buffer.reserve(GfxReservedSize);
+                queue.dcb_buffer.reserve(GfxReservedSize);
+            } else {
+                queue.dcb_buffer.reserve(AscReservedSize);
+            }
+        }
     }
 
     inline ComputeProgram& GetCsRegs() {
@@ -204,6 +213,7 @@ public:
 #endif
 
 private:
+    struct GpuQueue;
     struct Task {
         struct promise_type {
             auto get_return_object() {
@@ -242,6 +252,7 @@ private:
 
     using CmdBuffer = std::pair<std::span<const u32>, std::span<const u32>>;
     CmdBuffer CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb);
+    std::span<const u32> CopyAscCmdBuffer(GpuQueue& queue, std::span<const u32> acb);
     Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb);
     /// Consumes every graphics packet whose handling cannot suspend the parser.
     /// Returns empty when dcb is exhausted, else the cursor on the unconsumed
