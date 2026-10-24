@@ -12,14 +12,37 @@ export RC_PRESENT_MODE="${RC_PRESENT_MODE:-Mailbox}"
 export RC_RCAS="${RC_RCAS:-0}"
 export RC_SYNC_SUBMIT="${RC_SYNC_SUBMIT:-0}"
 export RC_SYNC_FLIP="${RC_SYNC_FLIP:-0}"
-export RC_RES="${RC_RES:-540p}"
+export RC_RES="${RC_RES:-1080p}"
+
+GAME_DIR="${1:-}"
+if [ -z "$GAME_DIR" ]; then
+    if [ -d "$ROOT/game/CUSA01073" ]; then
+        GAME_DIR="$ROOT/game/CUSA01073"
+    elif [ -d "$ROOT/CUSA01073" ]; then
+        GAME_DIR="$ROOT/CUSA01073"
+    fi
+fi
+
+if [ -z "$GAME_DIR" ]; then
+    echo "======================================================="
+    echo "        ReCasted - Ratchet & Clank PS4 Loader"
+    echo "======================================================="
+    echo "Please enter path to CUSA01073 game directory:"
+    read -r -p "Path to CUSA01073: " GAME_DIR
+fi
+
+if [ ! -d "$GAME_DIR" ]; then
+    echo "[ERROR] Game folder not found: $GAME_DIR"
+    exit 1
+fi
 
 python3 "$ROOT/tools/rc_patch.py" "$ROOT/out/rcps4-build/patches.bin"
 
+shift $(( $# > 0 ? 1 : 0 )) || true
 
 CMD=("$ROOT/out/rcps4-build/rcps4-gpu" \
     "$ROOT/out/rcps4-build/boot-linked.bin" \
-    --app0 "$ROOT/game/CUSA01073" \
+    --app0 "$GAME_DIR" \
     --content-profile "$ROOT/out/rcps4-build/content.bin" \
     --patches "$ROOT/out/rcps4-build/patches.bin" \
     --timeout 0 "$@")

@@ -103,7 +103,7 @@ public:
     bool IsReadbackOffload() { static const auto value = Flag("RC_READBACK_OFFLOAD", "BB_READBACK_OFFLOAD", true); return value; }
     u32 GetRingDrainFlushDraws() { return 64; }
     u32 GetPendingPopThrottle() { return 64; }
-    u32 GetStreamCopyWorkers() { static const auto value = u32(Number("RC_STREAM_WORKERS", "BB_STREAM_WORKERS", 0)); return value; }
+    u32 GetStreamCopyWorkers() { static const auto value = u32(Number("RC_STREAM_WORKERS", "BB_STREAM_WORKERS", 2)); return value; }
     bool IsSpecFpCache() { return true; }
     bool IsDynStateMemo() { return true; }
     bool IsRuntimeInfoStampGate() { return true; }
@@ -136,8 +136,8 @@ public:
     bool IsSpecKeyFused() { return true; }
     bool IsParserRegRun() { return true; }
     bool IsPushConstDedup() { return true; }
-    u32 GetStreamCopyIdleUs() { static const auto value = u32(Number("RC_STREAM_COPY_IDLE_US", "BB_STREAM_COPY_IDLE_US", 0)); return value; }
-    u32 GetStreamCopyLaneThreads() { static const auto value = u32(Number("RC_STREAM_COPY_LANE_THREADS", "BB_STREAM_COPY_LANE_THREADS", 2)); return value; }
+    u32 GetStreamCopyIdleUs() { static const auto value = u32(Number("RC_STREAM_COPY_IDLE_US", "BB_STREAM_COPY_IDLE_US", 20)); return value; }
+    u32 GetStreamCopyLaneThreads() { static const auto value = u32(Number("RC_STREAM_COPY_LANE_THREADS", "BB_STREAM_COPY_LANE_THREADS", 1)); return value; }
     bool IsTextureInvalidateFilter() { return true; }
     bool IsRtStateStamp() { return true; }
     bool IsPushVpMemo() { return true; }
