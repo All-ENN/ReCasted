@@ -1,25 +1,32 @@
-# libs/ — third-party material that lives outside git-tracked upstreams
+# libs/ — third-party dependencies
 
-`dl/` (gitignored, persistent) holds source checkouts fetched once so a `/tmp`
-wipe or reboot does not force re-downloads:
+Libraries are bundled directly for out-of-the-box source builds on both Linux and Windows.
 
-| dir | upstream | used for |
+## Git Submodules (Large dependencies)
+Tracked with `shallow = true` in `.gitmodules`. Pull them using:
+```bash
+git submodule update --init --recursive --depth 1
+```
+
+| Submodule | Upstream | Description |
 |---|---|---|
-| `dl/magic_enum` | https://github.com/Neargye/magic_enum.git | `find_package(magic_enum)` in the bbport GPU build (no Fedora package) |
-| `dl/vma` | https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git | `find_package(VulkanMemoryAllocator)` (no Fedora package). NOTE: correct org is `GPUOpen-LibrariesAndSDKs`, not `GPUOpen-Effects` (that URL 404s as an auth prompt!) |
-| `dl/vulkan-headers` | https://github.com/KhronosGroup/Vulkan-Headers.git | newer than Fedora's (need `VK_VALVE_shader_mixed_float_dot_product`); installed to `/usr/local` so CMake prefers it |
-| `dl/SDL3` | https://github.com/libsdl-org/SDL.git | SDL3 source tree for portable Windows / offline builds |
-| `dl/robin-map` | https://github.com/Tessil/robin-map.git | C++ fast hash map headers |
-| `dl/xxHash` | https://github.com/Cyan4973/xxHash.git | xxHash source checkout |
-| `dl/fmt` | https://github.com/fmtlib/fmt.git | {fmt} formatting library |
-| `dl/zydis` | https://github.com/zyantific/zydis.git | Zydis x86/x86-64 disassembler |
+| `libs/SDL3` | https://github.com/libsdl-org/SDL.git | Windowing, audio, and gamepad input backend |
+| `libs/abseil-cpp` | https://github.com/abseil/abseil-cpp.git | Google Abseil C++ core libraries |
+| `libs/vulkan-headers` | https://github.com/KhronosGroup/Vulkan-Headers.git | Khronos Vulkan headers with modern extensions |
+| `libs/zydis` | https://github.com/zyantific/zydis.git | Fast x86/x86-64 disassembler |
 
-`setup-deps.sh` reinstalls everything: dnf packages, the three checkouts above
-(+ bbport's own git submodules), `cmake --install` to `/usr/local`, the
-hand-written `ZydisConfig.cmake` shim (Fedora ships the lib without a CMake
-package), and the Python packages. Idempotent — safe to re-run.
-System-wide installs (`/usr/local`, dnf) survive reboots; only `/tmp` does not.
+## Vendored Libraries (Lightweight / Header-Only)
+Tracked directly in git:
 
-## Vendored libraries
+| Directory | Source | Description |
+|---|---|---|
+| `libs/libatrac9/` | Alex Barney LibAtrac9 (MIT, C99) | ReCasted SIMD vectorization (AVX2/FMA), handle pooling for HLE `sceAjm` |
+| `libs/fmt/` | {fmt} (MIT) | Formatting library for logging and diagnostics |
+| `libs/magic_enum/` | Neargye/magic_enum (MIT) | Header-only C++17 enum reflection |
+| `libs/robin-map/` | Tessil/robin-map (MIT) | Header-only fast Robin Hood hash map |
+| `libs/vma/` | GPUOpen VulkanMemoryAllocator (MIT) | Header-only Vulkan memory allocator |
+| `libs/xxhash/` | Cyan4973 xxHash (BSD) | Fast non-cryptographic hash algorithm |
 
-- `libs/libatrac9/` — Alex Barney's LibAtrac9 (MIT, C99) with ReCasted SIMD vectorization (AVX2/FMA), one-time static table caching, and ATRAC handle pooling for HLE `sceAjm`.
+## Helper Scripts
+- `setup-deps.sh`: Host setup script for Linux/Fedora developers (installs toolchains and dev packages).
+- `dl/`: Local checkout cache (gitignored).

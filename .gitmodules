@@ -1,0 +1,16 @@
+[submodule "libs/vulkan-headers"]
+	path = libs/vulkan-headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git
+	shallow = true
+[submodule "libs/zydis"]
+	path = libs/zydis
+	url = https://github.com/zyantific/zydis.git
+	shallow = true
+[submodule "libs/SDL3"]
+	path = libs/SDL3
+	url = https://github.com/libsdl-org/SDL.git
+	shallow = true
+[submodule "libs/abseil-cpp"]
+	path = libs/abseil-cpp
+	url = https://github.com/abseil/abseil-cpp.git
+	shallow = true
