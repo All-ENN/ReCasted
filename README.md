@@ -86,9 +86,9 @@ bash src/loader/build.sh all
 ReCasted is built upon the groundbreaking work of the open-source PlayStation 4 preservation community:
 
 - **[shadPS4](https://github.com/shadps4-emu/shadPS4):** The foundational base of the PS4 translation architecture, shader recompiler, and Vulkan video core.
-- **[bloodborne_pc](https://github.com/redmcg/bloodborne_pc):** The pioneering implementation of the standalone HLE runtime and lightweight ELF loader.
-- **[bloodborne_pc-windows](https://github.com/dps/bloodborne_pc-windows):** Toolchain ideas, Windows PE linkage mechanisms, and MinGW cross-compilation infrastructure.
-- **[GR2Fork-ShadPS4](https://github.com/georgemoralis/shadPS4):** High-speed memory page manager, dynamic residency tracking, and advanced GPU optimizations.
+- **[bloodborne_pc](https://github.com/deadinside28/bloodborne_pc):** The pioneering implementation of the standalone HLE runtime and lightweight ELF loader.
+- **[bloodborne_pc-windows](https://github.com/Supermedo/bloodborne_pc):** Toolchain ideas, Windows PE linkage mechanisms, and MinGW cross-compilation infrastructure.
+- **[GR2Fork-ShadPS4](https://github.com/junminlee2004/GR2fork):** High-speed memory page manager, dynamic residency tracking, and advanced GPU optimizations.
 
 ## License
 
