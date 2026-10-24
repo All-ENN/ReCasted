@@ -7,6 +7,10 @@ echo          ReCasted - Ratchet and Clank PS4 Loader
 echo =======================================================
 echo.
 
+:: Language: 1=English (US), 8=Russian, 2=French, 3=Spanish, 4=German, 5=Italian, 9=Polish
+if not defined RC_LANGUAGE set "RC_LANGUAGE=1"
+set "BB_LANGUAGE=%RC_LANGUAGE%"
+
 set "GAME_DIR=%~1"
 
 if "%GAME_DIR%"=="" (

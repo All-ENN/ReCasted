@@ -1,0 +1,95 @@
+# ReCasted
+---
+
+ReCasted is a minimal, lightweight High-Level Emulation (HLE) runtime environment designed to execute *Ratchet & Clank (PS4)* game code natively on host x86-64 systems without virtualization, full-system emulation, or LLE operating system overhead.
+
+By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline directly to Win32/Linux POSIX APIs and Vulkan 1.3, ReCasted allows the unmodified game binary to execute as a native host process.
+
+## Key Features
+
+- **Zero Emulator Stuttering:** Eliminates CPU-bound scheduler hiccups and virtual machine context switches through true zero-copy direct memory mapping and asynchronous synchronization.
+- **Stable 60 FPS Target\*:** Built-in frame interval unlocks and delta-time scaling for smooth 60 FPS gameplay.
+  - *\*Note:* Ongoing verification; end-to-end stability across the full campaign is actively being tested.
+- **Engine Transition State Stability:** Solves fatal crashes during level streaming and planet-to-planet hyperspace jumps. Virtual memory operations (`direct_unmap`, `direct_release`, `batch_map2`) are synchronized with the GPU queue (`WaitGpuIdle`), paired with hardware-style fault recovery for unmapped command buffer jumps.
+- **Comprehensive Intel GPU / iGPU Compatibility:** Fully compliant Vulkan 1.3 pipeline, robust compressed texture format fallbacks, synchronous linear readback paths, and complete elimination of vendor-exclusive (AMD-only) extension dependencies.
+
+## Hardware Benchmarks
+
+| Platform / Specifications | Target Resolution & FPS | Observed Performance |
+|---|---|---|
+| **Desktop:** AMD Ryzen 5 5600, 32 GB DDR4-3600 MHz, NVIDIA GeForce RTX 3070 | 1080p @ 60 FPS | Steady 60 FPS across combat and level transitions |
+| **Mobile / iGPU:** Intel Core i5-1145G7, 16 GB LPDDR4X-4266 MHz, Intel Iris Xe G7 (96 EU) | 540p @ 26–30 FPS | Playable handheld/iGPU testing baseline |
+
+## How to Run
+
+### Requirements
+- 64-bit Windows 10 (1903+) or Windows 11 / 64-bit Linux.
+- A Vulkan 1.3 capable GPU with up-to-date drivers.
+- A legally obtained dump of *Ratchet & Clank (PS4)* (`CUSA01073` or `CUSA01047`).
+
+### Quick Start (Windows)
+1. Download the latest release from the [Releases](https://github.com) section.
+2. Extract the archive.
+3. Drag and drop your `CUSA01073` game folder directly onto `run.bat` (or execute `run.bat` and enter the folder path when prompted).
+
+### Language Selection
+To change the game language, set `RC_LANGUAGE` in `run.bat` or in your environment prior to launching:
+
+```cmd
+set RC_LANGUAGE=8
+run.bat
+```
+
+| ID | Language | ID | Language |
+|---|---|---|---|
+| `1` | English (United States) | `8` | Russian (Русский) |
+| `2` | French (Français) | `9` | Polish (Polski) |
+| `3` | Spanish (Español) | `10`| Portuguese (Português) |
+| `4` | German (Deutsch) | `11`| Turkish (Türkçe) |
+| `5` | Italian (Italiano) | `17`| Portuguese - Brazil |
+| `6` | Dutch (Nederlands) | `18`| English (United Kingdom) |
+
+## Building from Source
+
+### 1. Clone with Submodules
+```bash
+git clone --recurse-submodules --shallow-submodules https://github.com/<username>/ReCasted.git
+cd ReCasted
+```
+*If already cloned without submodules:*
+```bash
+git submodule update --init --recursive --depth 1
+```
+
+### 2. Build for Windows (MinGW-w64 / MSYS2)
+```bash
+# 1. Compile the GPU backend library
+cmake -S src/gpu -B out/windows/gpu -GNinja -DCMAKE_TOOLCHAIN_FILE=tools/toolchain-clang-mingw.cmake
+ninja -C out/windows/gpu rcgpu
+
+# 2. Compile and link the native loader
+bash src/loader/build_win.sh
+```
+
+### 3. Build for Linux
+```bash
+# 1. Compile the GPU backend
+cmake -S src/gpu -B out/gpu -GNinja
+ninja -C out/gpu rcgpu
+
+# 2. Compile and link probe binaries
+bash src/loader/build.sh all
+```
+
+## Special Thanks & Acknowledgements
+
+ReCasted is built upon the groundbreaking work of the open-source PlayStation 4 preservation community:
+
+- **[shadPS4](https://github.com/shadps4-emu/shadPS4):** The foundational base of the PS4 translation architecture, shader recompiler, and Vulkan video core.
+- **[bloodborne_pc](https://github.com/redmcg/bloodborne_pc):** The pioneering implementation of the standalone HLE runtime and lightweight ELF loader.
+- **[bloodborne_pc-windows](https://github.com/dps/bloodborne_pc-windows):** Toolchain ideas, Windows PE linkage mechanisms, and MinGW cross-compilation infrastructure.
+- **[GR2Fork-ShadPS4](https://github.com/georgemoralis/shadPS4):** High-speed memory page manager, dynamic residency tracking, and advanced GPU optimizations.
+
+## License
+
+This project is licensed under the GNU General Public License v2.0 or later — see the [LICENSE](LICENSE) file for details.
