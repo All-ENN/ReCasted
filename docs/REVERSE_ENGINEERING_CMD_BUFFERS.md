@@ -1,7 +1,7 @@
 # Reverse Engineering Report: GNM Command Buffers, Transient Heaps, and Compute Synchronization
 
 **Target Binary:** *Ratchet & Clank (2016)* PS4 (CUSA01073, Title Version 01.09)  
-**Binary Paths:** `/home/andy/CodeProjects/ReCasted/out/rcps4-build/eboot.elf` (Open in Ghidra project `Breakable` as `eboot.bin`)  
+**Binary Paths:** `out/rcps4-build/eboot.elf` (Open in Ghidra project `Breakable` as `eboot.bin`)  
 **Base Addresses:**
 - **Guest Runtime:** `0x800000000`
 - **Ghidra Slid Base:** `0x01000000` (Delta: $+0\text{x}1000000$ relative to eboot ELF RVA)
