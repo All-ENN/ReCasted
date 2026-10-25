@@ -15,6 +15,8 @@ By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline d
 - **Engine Transition State Stability:** Solves fatal crashes during level streaming and planet-to-planet hyperspace jumps. Virtual memory operations (`direct_unmap`, `direct_release`, `batch_map2`) are synchronized with the GPU queue (`WaitGpuIdle`), paired with hardware-style fault recovery for unmapped command buffer jumps.
 - **Comprehensive Intel GPU / iGPU Compatibility:** Fully compliant Vulkan 1.3 pipeline, robust compressed texture format fallbacks, synchronous linear readback paths, and complete elimination of vendor-exclusive (AMD-only) extension dependencies.
 
+> **See the [Visual Comparison Gallery (shadPS4 vs ReCasted)](docs/GALLERY.md)** for side-by-side rendering comparisons and compatibility analysis on Desktop RTX and Intel Iris Xe GPUs.
+
 ## Hardware Benchmarks
 
 | Platform / Specifications | Target Resolution & FPS | Observed Performance |
