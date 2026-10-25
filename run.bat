@@ -35,6 +35,29 @@ if not exist "%GAME_DIR%" (
     exit /b 1
 )
 
+if not exist "boot-linked.bin" (
+    echo.
+    echo =======================================================
+    echo [FIRST RUN] boot-linked.bin not found.
+    echo Generating native boot image from game files...
+    echo =======================================================
+    echo.
+    if exist "rc_prepare.py" (
+        python rc_prepare.py "%GAME_DIR%" .
+    ) else if exist "tools\rc_prepare.py" (
+        python tools\rc_prepare.py "%GAME_DIR%" .
+    ) else (
+        echo [ERROR] rc_prepare.py not found. Please run preparation manually.
+        pause
+        exit /b 1
+    )
+    if not exist "boot-linked.bin" (
+        echo [ERROR] Failed to generate boot-linked.bin.
+        pause
+        exit /b 1
+    )
+)
+
 echo.
 echo Launching game from: %GAME_DIR%
 echo -------------------------------------------------------

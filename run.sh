@@ -36,12 +36,27 @@ if [ ! -d "$GAME_DIR" ]; then
     exit 1
 fi
 
+BOOT_BIN="$ROOT/out/rcps4-build/boot-linked.bin"
+if [ ! -f "$BOOT_BIN" ] && [ -f "$ROOT/boot-linked.bin" ]; then
+    BOOT_BIN="$ROOT/boot-linked.bin"
+fi
+
+if [ ! -f "$BOOT_BIN" ]; then
+    echo "======================================================="
+    echo "[FIRST RUN] boot-linked.bin not found."
+    echo "Generating native boot image from game files..."
+    echo "======================================================="
+    mkdir -p "$ROOT/out/rcps4-build"
+    python3 "$ROOT/tools/rc_prepare.py" "$GAME_DIR" "$ROOT/out/rcps4-build"
+    BOOT_BIN="$ROOT/out/rcps4-build/boot-linked.bin"
+fi
+
 python3 "$ROOT/tools/rc_patch.py" "$ROOT/out/rcps4-build/patches.bin"
 
 shift $(( $# > 0 ? 1 : 0 )) || true
 
 CMD=("$ROOT/out/rcps4-build/rcps4-gpu" \
-    "$ROOT/out/rcps4-build/boot-linked.bin" \
+    "$BOOT_BIN" \
     --app0 "$GAME_DIR" \
     --content-profile "$ROOT/out/rcps4-build/content.bin" \
     --patches "$ROOT/out/rcps4-build/patches.bin" \

@@ -29,12 +29,33 @@ By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline d
 ### Requirements
 - 64-bit Windows 10 (1903+) or Windows 11 / 64-bit Linux.
 - A Vulkan 1.3 capable GPU with up-to-date drivers.
+- Python 3.8+ (for initial offline boot image preparation).
 - A legally obtained dump of *Ratchet & Clank (PS4)* (**CUSA01073 v1.09**).
 
 ### Quick Start (Windows)
-1. Download the latest release from the [Releases](https://github.com) section.
-2. Extract the archive.
-3. Drag and drop your `CUSA01073` game folder directly onto `run.bat` (or execute `run.bat` and enter the folder path when prompted).
+1. Download the latest release from the [Releases](https://github.com/Andy-ALRLabs/ReCasted/releases) section.
+2. Extract the archive into a folder of your choice.
+3. Drag and drop your `CUSA01073` game folder directly onto `run.bat` (or run `run.bat` and enter the folder path when prompted).
+   - **First Launch (Automatic Preparation):** If `boot-linked.bin` is not yet present, `run.bat` will automatically invoke `rc_prepare.py` to extract and link `libc.prx` and `libSceFios2.prx` directly from your dump into the native probe image.
+
+### Quick Start (Linux)
+1. Extract the release archive:
+   ```bash
+   tar -xzf recasted-linux-x86_64.tar.gz
+   cd recasted-linux-x86_64
+   ```
+2. Run the launch script with the path to your dump:
+   ```bash
+   ./run.sh /path/to/CUSA01073
+   ```
+   *(First-time preparation runs automatically if `boot-linked.bin` is missing).*
+
+### Manual Preparation (Optional)
+If you prefer to generate the boot images manually ahead of time:
+```bash
+python3 tools/rc_prepare.py /path/to/CUSA01073 [output-directory]
+```
+This generates `boot-linked.bin`, `content.bin` (AppContent profile), and `rcps4-link.json` (module init arrays) without touching or modifying your original game files. ReCasted does not distribute any proprietary Sony or game binary code.
 
 ### Language Selection
 To change the game language, set `RC_LANGUAGE` in `run.bat` or in your environment prior to launching:
