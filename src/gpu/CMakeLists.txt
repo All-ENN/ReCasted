@@ -25,7 +25,6 @@ pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
 if (NOT WIN32)
     pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
-    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 endif()
 find_package(miniz REQUIRED)
 find_package(Zydis REQUIRED)
@@ -87,13 +86,8 @@ set(COMMON
     common/slot_vector.cpp
 )
 
-if (NOT WIN32)
-    file(GLOB AVPLAYER CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/core/libraries/avplayer/*.cpp)
-    set(VIDEODEC_SOURCES core/libraries/videodec/video_utils.cpp)
-else()
-    set(AVPLAYER "")
-    set(VIDEODEC_SOURCES "")
-endif()
+set(AVPLAYER "")
+set(VIDEODEC_SOURCES "")
 
 set(SHIM_SOURCES
     rcgpu.cpp
@@ -137,14 +131,14 @@ target_include_directories(rcgpu PRIVATE
 target_compile_definitions(rcgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
 if (NOT WIN32)
     target_compile_options(rcgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers -ftls-model=initial-exec)
-    target_link_options(rcgpu PRIVATE -Wl,--allow-shlib-undefined)
+    target_link_options(rcgpu PRIVATE -Wl,--allow-shlib-undefined -Wl,-rpath,'$ORIGIN' -Wl,-rpath,'$ORIGIN/lib')
 else()
     target_compile_options(rcgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 endif()
 
 target_link_libraries(rcgpu PUBLIC
     Vulkan::Headers
-    fmt::fmt
+    fmt::fmt-header-only
     Boost::headers
     magic_enum::magic_enum
     tsl::robin_map
@@ -165,5 +159,5 @@ if (WIN32)
     target_compile_options(rcgpu PRIVATE -fno-exceptions)
     target_link_libraries(rcgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
 else()
-    target_link_libraries(rcgpu PUBLIC PkgConfig::X11 PkgConfig::FFMPEG)
+    target_link_libraries(rcgpu PUBLIC PkgConfig::X11)
 endif()

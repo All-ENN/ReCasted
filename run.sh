@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -e
 ROOT="$(cd -- "$(dirname -- "$0")" && pwd)"
+export LD_LIBRARY_PATH="$ROOT/lib:$ROOT:${LD_LIBRARY_PATH:-}"
 export SDL_JOYSTICK_HIDAPI=0
 export RC_SCHED_IDLE=0
 export RC_RENDERDOC="${RC_RENDERDOC:-0}"

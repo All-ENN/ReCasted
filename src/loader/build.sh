@@ -73,6 +73,6 @@ if [[ $MODE == gpu || $MODE == all ]]; then
     OBJS=$(ls "$OUT"/objs/*.o | grep -v stub_gpu.o)
     # shellcheck disable=SC2086
     "$CXX" -no-pie -pthread -rdynamic $OBJS "$OUT/libatrac9.a" -lm \
-        -L"$ROOT/out/gpu" -lrcgpu -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$ROOT/out/gpu" $LIBS -ldl \
+        -L"$ROOT/out/gpu" -lrcgpu -Wl,-rpath,'$ORIGIN' -Wl,-rpath,'$ORIGIN/lib' -Wl,-rpath,"$ROOT/out/gpu" $LIBS -ldl \
         -o "$OUT/rcps4-gpu" && echo "built $OUT/rcps4-gpu"
 fi
