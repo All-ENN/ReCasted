@@ -22,6 +22,7 @@ By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline d
 | Platform / Specifications | Target Resolution & FPS | Observed Performance |
 |---|---|---|
 | **Desktop:** AMD Ryzen 5 5600, 32 GB DDR4-3600 MHz, NVIDIA GeForce RTX 3070 | 1080p @ 60 FPS | Steady 60 FPS across combat and level transitions |
+| **Handheld:** Steam Deck OLED (AMD Van Gogh APU, 15W TDP) | 720p @ 30 FPS | Rock-solid 30 FPS, smooth frame pacing throughout |
 | **Mobile / iGPU:** Intel Core i5-1145G7, 16 GB LPDDR4X-4266 MHz, Intel Iris Xe G7 (96 EU) | 540p @ 26–30 FPS | Playable handheld/iGPU testing baseline |
 
 ## How to Run
