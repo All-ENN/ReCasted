@@ -37,9 +37,19 @@ if [ ! -d "$GAME_DIR" ]; then
     exit 1
 fi
 
-BOOT_BIN="$ROOT/out/rcps4-build/gamecore.so"
-if [ ! -f "$BOOT_BIN" ] && [ -f "$ROOT/gamecore.so" ]; then
-    BOOT_BIN="$ROOT/gamecore.so"
+BIN="$ROOT/rcps4-gpu"
+if [ ! -f "$BIN" ] && [ -f "$ROOT/out/rcps4-build/rcps4-gpu" ]; then
+    BIN="$ROOT/out/rcps4-build/rcps4-gpu"
+fi
+
+BOOT_BIN="$ROOT/gamecore.so"
+if [ ! -f "$BOOT_BIN" ] && [ -f "$ROOT/out/rcps4-build/gamecore.so" ]; then
+    BOOT_BIN="$ROOT/out/rcps4-build/gamecore.so"
+fi
+
+CONTENT="$ROOT/content.bin"
+if [ ! -f "$CONTENT" ] && [ -f "$ROOT/out/rcps4-build/content.bin" ]; then
+    CONTENT="$ROOT/out/rcps4-build/content.bin"
 fi
 
 if [ ! -f "$BOOT_BIN" ]; then
@@ -47,9 +57,17 @@ if [ ! -f "$BOOT_BIN" ]; then
     echo "[FIRST RUN] gamecore.so not found."
     echo "Generating native boot image from game files..."
     echo "======================================================="
-    mkdir -p "$ROOT/out/rcps4-build"
-    python3 "$ROOT/tools/rc_prepare.py" "$GAME_DIR" "$ROOT/out/rcps4-build"
-    BOOT_BIN="$ROOT/out/rcps4-build/gamecore.so"
+    PREP_OUT="$ROOT"
+    if [ -d "$ROOT/out/rcps4-build" ]; then
+        PREP_OUT="$ROOT/out/rcps4-build"
+    fi
+    PREP_PY="$ROOT/rc_prepare.py"
+    if [ ! -f "$PREP_PY" ] && [ -f "$ROOT/tools/rc_prepare.py" ]; then
+        PREP_PY="$ROOT/tools/rc_prepare.py"
+    fi
+    python3 "$PREP_PY" "$GAME_DIR" "$PREP_OUT"
+    BOOT_BIN="$PREP_OUT/gamecore.so"
+    CONTENT="$PREP_OUT/content.bin"
 fi
 
 PATCHES="$ROOT/patches.bin"
@@ -60,6 +78,9 @@ if [ ! -f "$PATCHES" ]; then
     if [ -f "$ROOT/patches/patches_1080p_30fps.bin" ]; then
         cp "$ROOT/patches/patches_1080p_30fps.bin" "$ROOT/patches.bin"
         PATCHES="$ROOT/patches.bin"
+    elif [ -f "$ROOT/rc_patch.py" ]; then
+        python3 "$ROOT/rc_patch.py" "$ROOT/patches.bin"
+        PATCHES="$ROOT/patches.bin"
     elif [ -f "$ROOT/tools/rc_patch.py" ]; then
         python3 "$ROOT/tools/rc_patch.py" "$ROOT/patches.bin"
         PATCHES="$ROOT/patches.bin"
@@ -68,10 +89,10 @@ fi
 
 shift $(( $# > 0 ? 1 : 0 )) || true
 
-CMD=("$ROOT/out/rcps4-build/rcps4-gpu" \
+CMD=("$BIN" \
     "$BOOT_BIN" \
     --app0 "$GAME_DIR" \
-    --content-profile "$ROOT/out/rcps4-build/content.bin" \
+    --content-profile "$CONTENT" \
     --patches "$PATCHES" \
     --timeout 0 "$@")
 
