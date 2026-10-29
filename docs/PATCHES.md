@@ -18,14 +18,14 @@ ReCasted applies binary patches at startup from `patches.bin` (`RCPATCH2` format
 
 ## Available Patch Presets
 
-ReCasted provides 4 ready-to-use patch variations in the `patches/` folder:
+The `patches/` folder contains 4 ready-to-use presets:
 
-| Preset File | Resolution | Target FPS | Best For |
-|---|---|---|---|
-| `patches_1080p_60fps.bin` | 1920x1080 | 60 FPS | **Default** — Recommended for most Desktop and Laptop GPUs |
-| `patches_1080p_30fps.bin` | 1920x1080 | 30 FPS | Original PS4 frame pacing; ideal for lower-spec CPUs |
-| `patches_1440p_60fps.bin` | 2560x1440 | 60 FPS | High-end discrete GPUs (RTX 3070+, RX 6700+, etc.) |
-| `patches_1440p_30fps.bin` | 2560x1440 | 30 FPS | High-resolution visual fidelity with relaxed GPU demand |
+| Preset File | Resolution | Target FPS |
+|---|---|---|
+| `patches_1080p_30fps.bin` | 1920x1080 | 30 FPS *(Default)* |
+| `patches_1080p_60fps.bin` | 1920x1080 | 60 FPS |
+| `patches_1440p_30fps.bin` | 2560x1440 | 30 FPS |
+| `patches_1440p_60fps.bin` | 2560x1440 | 60 FPS |
 
 ---
 

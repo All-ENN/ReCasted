@@ -58,8 +58,8 @@ if not exist "gamecore.so" (
 )
 
 if not exist "patches.bin" (
-    if exist "patches\patches_1080p_60fps.bin" (
-        copy /y "patches\patches_1080p_60fps.bin" "patches.bin" >nul
+    if exist "patches\patches_1080p_30fps.bin" (
+        copy /y "patches\patches_1080p_30fps.bin" "patches.bin" >nul
     ) else if exist "rc_patch.py" (
         python rc_patch.py patches.bin >nul 2>nul
     ) else if exist "tools\rc_patch.py" (

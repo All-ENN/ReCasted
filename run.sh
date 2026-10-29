@@ -52,7 +52,19 @@ if [ ! -f "$BOOT_BIN" ]; then
     BOOT_BIN="$ROOT/out/rcps4-build/gamecore.so"
 fi
 
-python3 "$ROOT/tools/rc_patch.py" "$ROOT/out/rcps4-build/patches.bin"
+PATCHES="$ROOT/patches.bin"
+if [ ! -f "$PATCHES" ] && [ -f "$ROOT/out/rcps4-build/patches.bin" ]; then
+    PATCHES="$ROOT/out/rcps4-build/patches.bin"
+fi
+if [ ! -f "$PATCHES" ]; then
+    if [ -f "$ROOT/patches/patches_1080p_30fps.bin" ]; then
+        cp "$ROOT/patches/patches_1080p_30fps.bin" "$ROOT/patches.bin"
+        PATCHES="$ROOT/patches.bin"
+    elif [ -f "$ROOT/tools/rc_patch.py" ]; then
+        python3 "$ROOT/tools/rc_patch.py" "$ROOT/patches.bin"
+        PATCHES="$ROOT/patches.bin"
+    fi
+fi
 
 shift $(( $# > 0 ? 1 : 0 )) || true
 
@@ -60,7 +72,7 @@ CMD=("$ROOT/out/rcps4-build/rcps4-gpu" \
     "$BOOT_BIN" \
     --app0 "$GAME_DIR" \
     --content-profile "$ROOT/out/rcps4-build/content.bin" \
-    --patches "$ROOT/out/rcps4-build/patches.bin" \
+    --patches "$PATCHES" \
     --timeout 0 "$@")
 
 if [ "${MANGOHUD:-0}" = "1" ]; then

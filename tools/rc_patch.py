@@ -30,7 +30,7 @@ RESOLUTIONS = {
 }
 
 
-def generate_patch_bytes(res_name="1080p", fps60=True):
+def generate_patch_bytes(res_name="1080p", fps60=False):
     patches = []
 
     # 1. SceneDispatcher event handler NULL guard
@@ -101,7 +101,7 @@ def generate_patch_bytes(res_name="1080p", fps60=True):
     return payload, w, h, len(patches)
 
 
-def write_patch_file(path: Path, res_name="1080p", fps60=True):
+def write_patch_file(path: Path, res_name="1080p", fps60=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     payload, w, h, count = generate_patch_bytes(res_name, fps60)
     path.write_bytes(payload)
@@ -112,29 +112,29 @@ def write_patch_file(path: Path, res_name="1080p", fps60=True):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", nargs="?", default=None, help="Output patch file path or directory")
-    parser.add_argument("--res", default=None, help="Resolution preset (720p, 900p, 1080p, 1440p)")
+    parser.add_argument("--res", default=None, help="Resolution preset (1080p, 1440p)")
     parser.add_argument("--fps", type=int, default=None, help="Framerate target (30 or 60)")
     parser.add_argument("--all", action="store_true", help="Generate all standard preset files into target directory")
     args = parser.parse_args()
 
-    # Priority: CLI argument > Environment variable > Default
+    # Priority: CLI argument > Environment variable > Default (Stock 1080p 30 FPS)
     res = args.res or os.getenv("RC_RES", "1080p")
-    fps_val = args.fps if args.fps is not None else int(os.getenv("RC_60FPS", "1"))
+    fps_val = args.fps if args.fps is not None else int(os.getenv("RC_60FPS", "0"))
     fps60 = (fps_val == 60 or fps_val == 1)
 
     if args.all:
         target_dir = Path(args.out) if args.out else Path(".")
         target_dir.mkdir(parents=True, exist_ok=True)
         presets = [
-            ("1080p", True, "patches_1080p_60fps.bin"),
             ("1080p", False, "patches_1080p_30fps.bin"),
-            ("1440p", True, "patches_1440p_60fps.bin"),
+            ("1080p", True, "patches_1080p_60fps.bin"),
             ("1440p", False, "patches_1440p_30fps.bin"),
+            ("1440p", True, "patches_1440p_60fps.bin"),
         ]
         for p_res, p_fps, filename in presets:
             write_patch_file(target_dir / filename, p_res, p_fps)
-        # Default active patches.bin (1080p 60 FPS)
-        write_patch_file(target_dir / "patches.bin", "1080p", True)
+        # Default active patches.bin (Stock 1080p 30 FPS)
+        write_patch_file(target_dir / "patches.bin", "1080p", False)
         return
 
     out_path = Path(args.out) if args.out else Path("patches.bin")
