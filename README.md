@@ -27,6 +27,12 @@ By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline d
 
 ## How to Run
 
+> [!IMPORTANT]
+> **Default Framerate & Resolution:** Out of the box, ReCasted runs at stock **1080p @ 30 FPS** for baseline stability and frame-pacing (especially on Steam Deck and mid-range hardware).
+> 
+> **Want 60 FPS (as shown in the gameplay preview)?**  
+> Simply copy `patches/patches_1080p_60fps.bin` over `patches.bin` (or set `set RC_60FPS=1` in `run.bat` / `RC_60FPS=1 ./run.sh`). See the **[Patches & Presets Guide](docs/PATCHES.md)** for details.
+
 ### Requirements
 - 64-bit Windows 10 (1903+) or Windows 11 / 64-bit Linux.
 - A Vulkan 1.3 capable GPU with up-to-date drivers.
