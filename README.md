@@ -89,7 +89,7 @@ run.bat
 
 ### 1. Clone with Submodules
 ```bash
-git clone --recurse-submodules --shallow-submodules https://github.com/Andy-ALRLabs/ReCasted.git
+git clone --recurse-submodules --shallow-submodules https://gitlab.com/AndyALRLabs/ReCasted.git
 cd ReCasted
 ```
 *If already cloned without submodules:*
