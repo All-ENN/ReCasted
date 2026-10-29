@@ -58,6 +58,9 @@ python3 tools/rc_prepare.py /path/to/CUSA01073 [output-directory]
 ```
 This generates `gamecore.so`, `content.bin` (AppContent profile), and `rcps4-link.json` (module init arrays) without touching or modifying your original game files. ReCasted does not distribute any proprietary Sony or game binary code.
 
+### Performance & Engine Tweaks
+You can natively scale the 3D rendering resolution (e.g. 720p or 900p on handhelds like Steam Deck), disable bloom, or turn off motion blur without breaking cutscenes. See the **[Engine Settings & Performance Guide](docs/ENGINE_SETTINGS.md)** for instructions.
+
 ### Language Selection
 To change the game language, set `RC_LANGUAGE` in `run.bat` or in your environment prior to launching:
 
