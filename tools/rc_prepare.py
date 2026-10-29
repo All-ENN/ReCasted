@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""rcps4 offline image pipeline: prepare (BBPROBE2) + link modules (BBPROBE5).
+"""rcps4 offline image pipeline: prepare (RCPROBE2) + link modules (RCPROBE5).
 
 Self-contained native preparation tool for Ratchet & Clank (PS4, CUSA01073).
-Extracts, links system modules (libc.prx, libSceFios2.prx), creates boot-linked.bin,
-content.bin (BBCONT01) and rcps4-link.json init metadata.
+Extracts, links system modules (libc.prx, libSceFios2.prx), creates gamecore.so,
+content.bin (RCCONT01) and rcps4-link.json init metadata.
 
 Usage:
   python3 tools/rc_prepare.py <game-dir> [out-dir]
@@ -302,7 +302,7 @@ def prepare_base(game: Path, out: Path):
 
     out.mkdir(parents=True, exist_ok=True)
     with (out / "boot.bin").open("wb") as f:
-        f.write(struct.pack("<8sQQQQQQ", b"BBPROBE2", size, header[4], len(loads), len(relocs), len(names),
+        f.write(struct.pack("<8sQQQQQQ", b"RCPROBE2", size, header[4], len(loads), len(relocs), len(names),
                             int(libc_evidence["init_env_is_ret"])))
         for p in loads:
             f.write(struct.pack("<QQQ", p["vaddr"], p["memsz"], p["flags"]))
@@ -328,8 +328,8 @@ def link_probe(game: Path, out: Path, module_names=DEFAULT_MODULES):
     main = module(game / "eboot.bin")
     raw = (out / "boot.bin").read_bytes()
     magic, size, entry, ns, nr, ni, flags = unpack("<8s6Q", raw, 0)
-    if magic != b"BBPROBE2":
-        raise ValueError("linker expects freshly prepared BBPROBE2")
+    if magic not in (b"RCPROBE2", b"BBPROBE2"):
+        raise ValueError("linker expects freshly prepared RCPROBE2/BBPROBE2")
     pos = 56
     segments = [unpack("<3Q", raw, pos + i * 24) for i in range(ns)]
     pos += ns * 24
@@ -453,8 +453,8 @@ def link_probe(game: Path, out: Path, module_names=DEFAULT_MODULES):
         raise ValueError("unsupported eboot TLS layout")
     procparam = next(p for p in main["ph"] if p["type"] == 0x61000001)
 
-    with (out / "boot-linked.bin").open("wb") as f:
-        f.write(struct.pack("<8s6Q", b"BBPROBE5", len(image), entry, len(segments), len(relocs), len(names), flags))
+    with (out / "gamecore.so").open("wb") as f:
+        f.write(struct.pack("<8s6Q", b"RCPROBE5", len(image), entry, len(segments), len(relocs), len(names), flags))
         f.write(struct.pack("<Q", procparam["vaddr"]))
         f.write(struct.pack("<4Q", *main_tls_values))
         f.write(struct.pack("<Q", len(table)))
@@ -509,9 +509,9 @@ def write_rcps4_meta(game: Path, out: Path, module_names=DEFAULT_MODULES):
 
 
 def write_content_bin(game: Path, out: Path, info: dict):
-    # content.bin: AppContent profile (BBCONT01 + sku 3 + sfo user params)
+    # content.bin: AppContent profile (RCCONT01 + sku 3 + sfo user params)
     params = [info.get(f"USER_DEFINED_PARAM_{i}", 0) for i in range(1, 5)]
-    (out / "content.bin").write_bytes(struct.pack("<8s5I", b"BBCONT01", 3, *params))
+    (out / "content.bin").write_bytes(struct.pack("<8s5I", b"RCCONT01", 3, *params))
 
 
 def main():
@@ -551,13 +551,13 @@ def main():
     else:
         print(f"[INFO] Image SHA256: {image_hash[:12]}... (custom or modified dump; proceeding)")
 
-    # 1. Base boot.bin preparation (BBPROBE2)
-    print("Preparing base boot image (BBPROBE2)...")
+    # 1. Base boot.bin preparation (RCPROBE2)
+    print("Preparing base boot image (RCPROBE2)...")
     size, entry, num_imports, num_relocs = prepare_base(game, out)
     print(f"  Entry: {entry:#x} | Size: {size:,} bytes | Imports: {num_imports} | Relocations: {num_relocs:,}")
 
-    # 2. Module linking (BBPROBE5)
-    print("Linking system modules (BBPROBE5)...")
+    # 2. Module linking (RCPROBE5)
+    print("Linking system modules (RCPROBE5)...")
     table, num_bindings, num_unresolved, fs_patched = link_probe(game, out)
     summary = ", ".join(f"{t['file']}@{t['base']:#x}" for t in table)
     print(f"  Linked modules: {summary}")
@@ -570,7 +570,7 @@ def main():
     write_content_bin(game, out, info)
 
     print(f"\n[SUCCESS] Successfully generated boot assets in {out}:")
-    print(f"  - {out / 'boot-linked.bin'}")
+    print(f"  - {out / 'gamecore.so'}")
     print(f"  - {out / 'content.bin'}")
     print(f"  - {out / 'rcps4-link.json'}")
 

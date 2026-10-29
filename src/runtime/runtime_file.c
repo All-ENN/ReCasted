@@ -140,7 +140,8 @@ static int translate(const char *guest,char *out,size_t size) {
     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
     pthread_mutex_unlock(&lock);
     if (!result && strstr(out,"/dvdroot_ps4/")) {
-        const char *language=getenv("BB_LANGUAGE");
+        const char *language=getenv("RC_LANGUAGE");
+        if (!language) language=getenv("BB_LANGUAGE");
         if (language && !strcmp(language,"17")) {
             /* Some game paths use the Portuguese or English fallback directory. */
             const char *folders[]={"/msg/porpt/","/menu/porpt/","/msg/engus/","/menu/engus/"};
@@ -157,7 +158,8 @@ static int translate(const char *guest,char *out,size_t size) {
             }
         }
         /* Voice tracks are independent of the game's text language. */
-        const char *voice=getenv("BB_VOICE_LANGUAGE");
+        const char *voice=getenv("RC_VOICE_LANGUAGE");
+        if (!voice) voice=getenv("BB_VOICE_LANGUAGE");
         const char *codes[]={"eng","ptb","ded","esa","ese","frf","iti","jaj"};
         int valid=0;
         for (size_t i=0;i<sizeof(codes)/sizeof(codes[0]);++i)
@@ -258,8 +260,16 @@ static File *get(int fd) {
     if (fd<3 || fd>=MAX_FILES || !files[fd].used) return NULL;
     return &files[fd];
 }
-/* BB_AUDIO_TRACE=1: sound file opens and failed reads (missing game sounds). */
-static int audio_trace(void) { static int v=-1; if (v<0) { const char *e=getenv("BB_AUDIO_TRACE"); v=e && e[0]=='1'; } return v; }
+/* RC_AUDIO_TRACE=1: sound file opens and failed reads (missing game sounds). */
+static int audio_trace(void) {
+    static int v=-1;
+    if (v<0) {
+        const char *e=getenv("RC_AUDIO_TRACE");
+        if (!e) e=getenv("BB_AUDIO_TRACE");
+        v=e && e[0]=='1';
+    }
+    return v;
+}
 /* Game mounts (including linked mod overlays) are read-only. Saves use other mounts. */
 static int game_path(const char *p) {
     if (!p || !*p) return 0;
@@ -267,8 +277,16 @@ static int game_path(const char *p) {
     return (!strncmp(p,"/app0",5) && (!p[5] || p[5]=='/')) ||
            (!strncmp(p,"/hostapp",8) && (!p[8] || p[8]=='/'));
 }
-/* BB_SAVE_TRACE=1: every operation on save files (/savedataN). */
-static int save_trace(void) { static int v=-1; if (v<0) { const char *e=getenv("BB_SAVE_TRACE"); v=e && e[0]=='1'; } return v; }
+/* RC_SAVE_TRACE=1: every operation on save files (/savedataN). */
+static int save_trace(void) {
+    static int v=-1;
+    if (v<0) {
+        const char *e=getenv("RC_SAVE_TRACE");
+        if (!e) e=getenv("BB_SAVE_TRACE");
+        v=e && e[0]=='1';
+    }
+    return v;
+}
 /* Saves (/savedataN): see File. The copy starts as the old file unless the open truncates. */
 static unsigned temp_serial;
 static int copy_contents(int from,int to) {
@@ -441,7 +459,10 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     ++opens;
     pthread_mutex_unlock(&lock);
     if (audio_trace() && strstr(guest,"sound/")) printf("Audio trace: open(%s) -> fd %d, %lld bytes\n",guest,fd,(long long)s.st_size);
-    const char *mod_trace=getenv("BB_MOD_TRACE"), *mod_root=getenv("BB_MODS_DIR");
+    const char *mod_trace=getenv("RC_MOD_TRACE");
+    if (!mod_trace) mod_trace=getenv("BB_MOD_TRACE");
+    const char *mod_root=getenv("RC_MODS_DIR");
+    if (!mod_root) mod_root=getenv("BB_MODS_DIR");
     if (mod_trace && mod_trace[0]=='1' && mod_root) {
         char actual[PATH_MAX],root[PATH_MAX];
         static unsigned traced;

@@ -68,7 +68,8 @@ static void fail(const char *message) {
  * them stops at the first one with SIGILL (exit code 132, issue #26), and lzcnt/tzcnt even run as
  * bsr/bsf there, with other results. Said before the game starts; BB_SKIP_CPU_CHECK=1 skips it. */
 static void check_cpu(void) {
-    const char *skip = getenv("BB_SKIP_CPU_CHECK");
+    const char *skip = getenv("RC_SKIP_CPU_CHECK");
+    if (!skip) skip = getenv("BB_SKIP_CPU_CHECK");
     if (skip && !strcmp(skip, "1")) return;
     unsigned a, b, c, d, leaf1_c = 0, leaf7_b = 0, ext1_c = 0;
     if (__get_cpuid(1, &a, &b, &c, &d)) leaf1_c = c;
@@ -575,7 +576,7 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
             c->Rsp=((c->Rsp-128)&~(DWORD64)15)-40;
             c->Rcx=(DWORD64)(uintptr_t)buffer;
             c->Rdx=1;
-            c->Rip=(DWORD64)(uintptr_t)bb_longjmp;
+            c->Rip=(DWORD64)(uintptr_t)rc_longjmp;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
@@ -893,7 +894,7 @@ int main(int argc, char **argv) {
         FILE *profile=fopen(content_profile,"rb");
         unsigned char data[28];
         if (!profile) fail("cannot open content profile");
-        if (fread(data,1,sizeof(data),profile)!=sizeof(data) || fgetc(profile)!=EOF || memcmp(data,"BBCONT01",8)) fail("invalid content profile");
+        if (fread(data,1,sizeof(data),profile)!=sizeof(data) || fgetc(profile)!=EOF || (memcmp(data,"RCCONT01",8) && memcmp(data,"BBCONT01",8))) fail("invalid content profile");
         fclose(profile);
         uint32_t values[5];
         for (unsigned i=0;i<5;++i) {
@@ -931,18 +932,20 @@ int main(int argc, char **argv) {
     alarm(timeout_seconds); /* 0 disables the watchdog */
 #endif
     FILE *f = fopen(argv[1], "rb");
-    if (!f) fail("cannot open boot file; run prepare.py first");
+    if (!f) fail("cannot open boot file; run rc_prepare.py first");
     char magic[8];
-    if (fread(magic, 1, 8, f) != 8 || (memcmp(magic, "BBPROBE1", 8) && memcmp(magic, "BBPROBE2", 8) && memcmp(magic,"BBPROBE3",8) && memcmp(magic,"BBPROBE4",8) && memcmp(magic,"BBPROBE5",8))) fail("bad boot file signature");
+    if (fread(magic, 1, 8, f) != 8 || (
+        memcmp(magic, "RCPROBE1", 8) && memcmp(magic, "RCPROBE2", 8) && memcmp(magic, "RCPROBE3", 8) && memcmp(magic, "RCPROBE4", 8) && memcmp(magic, "RCPROBE5", 8) &&
+        memcmp(magic, "BBPROBE1", 8) && memcmp(magic, "BBPROBE2", 8) && memcmp(magic, "BBPROBE3", 8) && memcmp(magic, "BBPROBE4", 8) && memcmp(magic, "BBPROBE5", 8))) fail("bad boot file signature");
     uint64_t size = read64(f), entry = read64(f), ns = read64(f), nr = read64(f);
     import_count = read64(f);
-    uint64_t capabilities = memcmp(magic, "BBPROBE1", 8) ? read64(f) : 0;
+    uint64_t capabilities = (memcmp(magic, "RCPROBE1", 8) && memcmp(magic, "BBPROBE1", 8)) ? read64(f) : 0;
     if (capabilities & ~UINT64_C(1)) fail("unknown runtime capabilities");
     runtime_start(strict_imports ? 0 : capabilities);
     if (!size || size > 512*1024*1024 || entry >= size || !ns || ns > 64 || nr > 1000000 || import_count > 100000)
         fail("boot file limits exceeded");
-    int multi=!memcmp(magic,"BBPROBE5",8);
-    int linked=!memcmp(magic,"BBPROBE3",8) || !memcmp(magic,"BBPROBE4",8) || multi;
+    int multi = !memcmp(magic, "RCPROBE5", 8) || !memcmp(magic, "BBPROBE5", 8);
+    int linked = !memcmp(magic, "RCPROBE3", 8) || !memcmp(magic, "RCPROBE4", 8) || !memcmp(magic, "BBPROBE3", 8) || !memcmp(magic, "BBPROBE4", 8) || multi;
     int native_libc=linked && !strict_imports && (capabilities&1);
     uint64_t main_tls[4]={0};
     uint64_t nb=0,procparam=0;
@@ -950,7 +953,7 @@ int main(int argc, char **argv) {
     uint64_t *binding_kinds=calloc(import_count ? import_count : 1,sizeof(*binding_kinds));
     if (!bindings || !binding_kinds) fail("allocation failed");
     if (multi) {
-        /* BBPROBE5: procparam, eboot TLS, module table, bindings (link_modules.py). */
+        /* RCPROBE5 / BBPROBE5: procparam, eboot TLS, module table, bindings (rc_prepare.py). */
         procparam=read64(f);
         for (int i=0;i<4;++i) main_tls[i]=read64(f);
         module_count=read64(f);
@@ -967,7 +970,7 @@ int main(int argc, char **argv) {
         x->base=read64(f); x->size=read64(f); x->init=read64(f);
         x->tls_address=read64(f); x->tls_memsz=read64(f); x->tls_filesz=read64(f); x->tls_module=2; nb=read64(f);
         procparam=read64(f);
-        if (!memcmp(magic,"BBPROBE4",8)) for (int i=0;i<4;++i) main_tls[i]=read64(f);
+        if (!memcmp(magic, "RCPROBE4", 8) || !memcmp(magic, "BBPROBE4", 8)) for (int i=0;i<4;++i) main_tls[i]=read64(f);
     }
     if (linked) {
         if (main_tls[1]>main_tls[2] || main_tls[2]>1024*1024 || main_tls[0]>size ||

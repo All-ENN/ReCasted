@@ -1,13 +1,13 @@
-#ifndef BB_RUNTIME_H
-#define BB_RUNTIME_H
+#ifndef RC_RUNTIME_H
+#define RC_RUNTIME_H
 #include <time.h>
 #include <stdint.h>
 #include <stddef.h>
 #ifdef _WIN32
 #include "compat_win.h"
-/* No signals on Windows: the exception handler resumes the thread in bb_longjmp. */
-typedef bb_jmp_buf sigjmp_buf;
-#define sigsetjmp(buffer, save) bb_setjmp(buffer)
+/* No signals on Windows: the exception handler resumes the thread in rc_longjmp. */
+typedef rc_jmp_buf sigjmp_buf;
+#define sigsetjmp(buffer, save) rc_setjmp(buffer)
 #else
 #include <setjmp.h>
 /* Restarts the game (in-game settings menu, render resolution change). */

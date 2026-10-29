@@ -30,7 +30,11 @@ void runtime_net_configure(const char *app0, const char *serial, const char *tit
 
 int runtime_net_enabled(void) {
     static int enabled=-1;
-    if (enabled<0) { const char *v=getenv("BB_ONLINE"); enabled=v && v[0]=='1'; }
+    if (enabled<0) {
+        const char *v=getenv("RC_ONLINE");
+        if (!v) v=getenv("BB_ONLINE");
+        enabled=v && v[0]=='1';
+    }
     return enabled;
 }
 
@@ -54,7 +58,8 @@ static BbNetResolveFn module_resolve(void) {
     if (tried) return resolve;
     tried=1;
     char path[PATH_MAX];
-    const char *forced=getenv("BB_NET_MODULE");
+    const char *forced=getenv("RC_NET_MODULE");
+    if (!forced) forced=getenv("BB_NET_MODULE");
     if (forced && forced[0]) {
         snprintf(path,sizeof(path),"%s",forced);
     } else {

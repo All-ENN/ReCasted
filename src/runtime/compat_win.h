@@ -74,8 +74,11 @@ int compat_errno_from_win32(unsigned long error);
 int compat_cpu_times(int who, int64_t *user_us, int64_t *kernel_us);
 /* setjmp/longjmp without SEH unwinding (guest frames have no unwind data) that saves every
  * Win64 callee-saved register, xmm6-15 included. clang's __builtin_longjmp restores a wrong
- * frame pointer on Win64. bb_longjmp may also be entered from the exception handler. */
-typedef unsigned long long bb_jmp_buf[32];
+ * frame pointer on Win64. rc_longjmp may also be entered from the exception handler. */
+typedef unsigned long long rc_jmp_buf[32];
+typedef rc_jmp_buf bb_jmp_buf;
+__attribute__((returns_twice)) int rc_setjmp(rc_jmp_buf buffer);
+__attribute__((noreturn)) void rc_longjmp(rc_jmp_buf buffer, int value);
 __attribute__((returns_twice)) int bb_setjmp(bb_jmp_buf buffer);
 __attribute__((noreturn)) void bb_longjmp(bb_jmp_buf buffer, int value);
 #endif

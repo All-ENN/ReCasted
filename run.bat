@@ -9,7 +9,6 @@ echo.
 
 :: Language: 1=English (US), 8=Russian, 2=French, 3=Spanish, 4=German, 5=Italian, 9=Polish
 if not defined RC_LANGUAGE set "RC_LANGUAGE=1"
-set "BB_LANGUAGE=%RC_LANGUAGE%"
 
 set "GAME_DIR=%~1"
 
@@ -35,10 +34,10 @@ if not exist "%GAME_DIR%" (
     exit /b 1
 )
 
-if not exist "boot-linked.bin" (
+if not exist "gamecore.so" (
     echo.
     echo =======================================================
-    echo [FIRST RUN] boot-linked.bin not found.
+    echo [FIRST RUN] gamecore.so not found.
     echo Generating native boot image from game files...
     echo =======================================================
     echo.
@@ -51,8 +50,8 @@ if not exist "boot-linked.bin" (
         pause
         exit /b 1
     )
-    if not exist "boot-linked.bin" (
-        echo [ERROR] Failed to generate boot-linked.bin.
+    if not exist "gamecore.so" (
+        echo [ERROR] Failed to generate gamecore.so.
         pause
         exit /b 1
     )
@@ -63,7 +62,7 @@ echo Launching game from: %GAME_DIR%
 echo -------------------------------------------------------
 echo.
 
-rcps4-probe.exe boot-linked.bin --app0 "%GAME_DIR%" --content-profile content.bin --patches patches.bin --user user --timeout 0
+rcps4-probe.exe gamecore.so --app0 "%GAME_DIR%" --content-profile content.bin --patches patches.bin --user user --timeout 0
 
 echo.
 echo -------------------------------------------------------

@@ -98,22 +98,26 @@ static uint64_t cal_since;
 
 static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000u+(uint64_t)t.tv_nsec/1000u; }
 static uint8_t trigger(int16_t v) { int x=v>>7; return (uint8_t)(x<0 ? 0 : x>255 ? 255 : x); }
+static const char *pad_env(const char *rc_name, const char *bb_name) {
+    const char *v = getenv(rc_name);
+    return (v && *v) ? v : (bb_name ? getenv(bb_name) : NULL);
+}
 static void cal_load(void) {
     static int loaded;
     if (loaded) return;
     loaded=1;
-    const char *v=getenv("BB_PAD_CENTER_CAL"); cal_enabled=!(v && *v=='0');
+    const char *v=pad_env("RC_PAD_CENTER_CAL","BB_PAD_CENTER_CAL"); cal_enabled=!(v && *v=='0');
     /* Inner/outer dead zone, as shadPS4's analog_deadzone: [inner, outer] maps linearly to the
      * full deflection, so an axis with a reduced travel (outer below 127) reaches full. */
-    v=getenv("BB_PAD_DEADZONE"); pad_deadzone=v && *v ? atoi(v) : 5;
+    v=pad_env("RC_PAD_DEADZONE","BB_PAD_DEADZONE"); pad_deadzone=v && *v ? atoi(v) : 5;
     if (pad_deadzone<0) pad_deadzone=0; else if (pad_deadzone>126) pad_deadzone=126;
-    v=getenv("BB_PAD_DEADZONE_OUTER"); pad_deadzone_outer=v && *v ? atoi(v) : 127;
+    v=pad_env("RC_PAD_DEADZONE_OUTER","BB_PAD_DEADZONE_OUTER"); pad_deadzone_outer=v && *v ? atoi(v) : 127;
     if (pad_deadzone_outer<=pad_deadzone) pad_deadzone_outer=pad_deadzone<127 ? pad_deadzone+1 : 127;
-    v=getenv("BB_PAD_CENTER");
+    v=pad_env("RC_PAD_CENTER","BB_PAD_CENTER");
     if (v && *v && sscanf(v,"%d,%d,%d,%d",&cal_manual_center[0],&cal_manual_center[1],
                           &cal_manual_center[2],&cal_manual_center[3])==4) {
         cal_manual=1;
-        printf("Runtime: pad center (BB_PAD_CENTER): lx=%d ly=%d rx=%d ry=%d\n",
+        printf("Runtime: pad center (RC_PAD_CENTER): lx=%d ly=%d rx=%d ry=%d\n",
                cal_manual_center[0],cal_manual_center[1],cal_manual_center[2],cal_manual_center[3]);
     }
 }
@@ -206,11 +210,11 @@ static void touch_click(PadData *d, int right) {
     d->touches[0]=(PadTouch){.x=right ? 1440 : 480,.y=471,.id=0};
 }
 
-/* BB_GAMEPAD (the launcher's controller choice): its SDL GUID, or part of its name. Issue #15:
+/* RC_GAMEPAD (the launcher's controller choice): its SDL GUID, or part of its name. Issue #15:
  * wheels and other controllers connected for good came first. */
 static const char *preferred_gamepad(void) {
     static const char *want; static int read;
-    if (!read) { want=getenv("BB_GAMEPAD"); if (want && !*want) want=NULL; read=1; }
+    if (!read) { want=pad_env("RC_GAMEPAD","BB_GAMEPAD"); if (want && !*want) want=NULL; read=1; }
     return want;
 }
 static int is_preferred(SDL_JoystickID id, const char *want) {
@@ -255,7 +259,7 @@ static SDL_Gamepad *current_gamepad(void) {
 typedef struct { uint16_t size, version; uint32_t reserved; uint64_t max_system, system, max_in_use, in_use; } MallocManagedSize;
 static void report_guest_heap(void) {
     static int enabled=-1; static uint64_t last;
-    if (enabled<0) enabled=getenv("BB_FRAME_STATS")!=NULL;
+    if (enabled<0) enabled=pad_env("RC_FRAME_STATS","BB_FRAME_STATS")!=NULL;
     const uint64_t now=now_us();
     if (!enabled || now-last<5000000) return;
     last=now;
@@ -362,7 +366,12 @@ static float mouse_sensitivity=1.0f;
 static void load_bindings(void) {
     bind_defaults();
     mouse_look=1; mouse_invert_y=0; mouse_sensitivity=1.0f;
-    const char *path=getenv("BB_CONFIG");
+    const char *path=pad_env("RC_CONFIG","BB_CONFIG");
+    if (!path) {
+        FILE *try_f = fopen("recasted.ini", "r");
+        if (try_f) { fclose(try_f); path = "recasted.ini"; }
+        else if ((try_f = fopen("bbport.ini", "r"))) { fclose(try_f); path = "bbport.ini"; }
+    }
     FILE *f=path ? fopen(path,"r") : NULL;
     if (!f) return;
     char line[512];
@@ -483,7 +492,7 @@ static void apply_mouse_look(PadData *d, double dx, double dy, uint64_t now, int
     if (dt>LOOK_TAU_US) dt=LOOK_TAU_US;
     static int deadzone=-1;
     if (deadzone<0) {
-        const char *env=getenv("BB_MOUSE_DEADZONE");
+        const char *env=pad_env("RC_MOUSE_DEADZONE","BB_MOUSE_DEADZONE");
         deadzone=env && *env ? atoi(env) : 16;
         if (deadzone<0 || deadzone>100) deadzone=16;
     }
@@ -562,7 +571,7 @@ static int replay_armed;      /* 1 while a BB_PAD_REPLAY recording plays, 2 once
 static uint64_t replay_start; /* 0: (re)start at the next sample */
 static void read_inject(void) {
     static const char *path; static int checked; static uint64_t last_check; static struct timespec mtime;
-    if (!checked) { path=getenv("BB_PAD_FILE"); checked=1; }
+    if (!checked) { path=pad_env("RC_PAD_FILE","BB_PAD_FILE"); checked=1; }
     if (!path || !*path) return;
     uint64_t now=now_us();
     if (now-last_check<20000) return;
@@ -612,7 +621,7 @@ static uint64_t record_start;
 static PadSample record_last;
 static void record_sample(const PadData *d) {
     static const char *path; static int checked, f9_was_down;
-    if (!checked) { path=getenv("BB_PAD_RECORD"); checked=1; }
+    if (!checked) { path=pad_env("RC_PAD_RECORD","BB_PAD_RECORD"); checked=1; }
     if (!path || !*path || !sdl_ready) return;
     const bool *k=SDL_GetKeyboardState(NULL);
     const int f9=k && k[SDL_SCANCODE_F9];
@@ -644,7 +653,7 @@ static void replay_sample(PadData *d) {
         static int loaded;
         if (!loaded) {
             loaded=1;
-            const char *path=getenv("BB_PAD_REPLAY");
+            const char *path=pad_env("RC_PAD_REPLAY","BB_PAD_REPLAY");
             FILE *f=path ? fopen(path,"r") : NULL;
             PadSample s; unsigned v[8]; size_t cap=0;
             while (f && fscanf(f,"%u %u %u %u %u %u %u %u",&v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7])==8) {

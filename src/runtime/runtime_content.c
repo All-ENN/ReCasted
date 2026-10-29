@@ -115,7 +115,8 @@ static ABI int32_t addon_list(uint32_t service,void *list,uint32_t capacity,uint
         scan_labels(title,labels,&found);
     }
     if (titles) closedir(titles);
-    const char *dlc=getenv("BB_DLC_DIR");
+    const char *dlc=getenv("RC_DLC_DIR");
+    if (!dlc) dlc=getenv("BB_DLC_DIR");
     if (dlc && *dlc) scan_labels(dlc,labels,&found);
     uint32_t count=list && capacity && found>capacity ? capacity : found;
     if (list && capacity) for (uint32_t i=0;i<count;++i) {

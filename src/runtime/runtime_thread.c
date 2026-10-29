@@ -47,7 +47,7 @@ typedef struct GuestThread {
     char name[32];
     int detached, finished, joined, host_owned;
 #ifdef _WIN32
-    bb_jmp_buf exit_jump; /* no SEH unwinding through guest frames */
+    rc_jmp_buf exit_jump; /* no SEH unwinding through guest frames */
 #else
     jmp_buf exit_jump;
 #endif
@@ -252,8 +252,8 @@ static void set_host_name(const char *name) {
     pthread_setname_np(pthread_self(),host);
 }
 #ifdef _WIN32
-#define exit_setjmp(t) bb_setjmp((t)->exit_jump)
-#define exit_longjmp(t) bb_longjmp((t)->exit_jump,1)
+#define exit_setjmp(t) rc_setjmp((t)->exit_jump)
+#define exit_longjmp(t) rc_longjmp((t)->exit_jump,1)
 #else
 #define exit_setjmp(t) setjmp((t)->exit_jump)
 #define exit_longjmp(t) longjmp((t)->exit_jump,1)

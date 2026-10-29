@@ -12,7 +12,7 @@ By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline d
 - **Zero Emulator Stuttering:** Eliminates CPU-bound scheduler hiccups and virtual machine context switches through true zero-copy direct memory mapping and asynchronous synchronization.
 - **Stable 60 FPS Target\*:** Built-in frame interval unlocks and delta-time scaling for smooth 60 FPS gameplay.
   - *\*Note:* Ongoing verification; end-to-end stability across the full campaign is actively being tested.
-- **Engine Transition State Stability:** Solves fatal crashes during level streaming and planet-to-planet hyperspace jumps. Virtual memory operations (`direct_unmap`, `direct_release`, `batch_map2`) are synchronized with the GPU queue (`WaitGpuIdle`), paired with hardware-style fault recovery for unmapped command buffer jumps.
+- **Seamless Level Streaming & Hyperspace Transitions:** Stabilizes planet-to-planet transitions and real-time asset streaming by synchronizing host virtual memory management directly with the GPU submission queue, paired with hardware-style fault recovery for dynamic command buffer operations.
 - **Comprehensive Intel GPU / iGPU Compatibility:** Fully compliant Vulkan 1.3 pipeline, robust compressed texture format fallbacks, synchronous linear readback paths, and complete elimination of vendor-exclusive (AMD-only) extension dependencies.
 
 > **See the [Visual Comparison Gallery (shadPS4 vs ReCasted)](docs/GALLERY.md)** for side-by-side rendering comparisons and compatibility analysis on Desktop RTX and Intel Iris Xe GPUs.
@@ -34,10 +34,10 @@ By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline d
 - A legally obtained dump of *Ratchet & Clank (PS4)* (**CUSA01073 v1.09**).
 
 ### Quick Start (Windows)
-1. Download the latest release from the [Releases](https://github.com/Andy-ALRLabs/ReCasted/releases) section.
+1. Download the latest release from the Releases section.
 2. Extract the archive into a folder of your choice.
 3. Drag and drop your `CUSA01073` game folder directly onto `run.bat` (or run `run.bat` and enter the folder path when prompted).
-   - **First Launch (Automatic Preparation):** If `boot-linked.bin` is not yet present, `run.bat` will automatically invoke `rc_prepare.py` to extract and link `libc.prx` and `libSceFios2.prx` directly from your dump into the native probe image.
+   - **First Launch (Automatic Preparation):** If `gamecore.so` is not yet present, `run.bat` will automatically invoke `rc_prepare.py` to extract and link `libc.prx` and `libSceFios2.prx` directly from your dump into the native probe image.
 
 ### Quick Start (Linux)
 1. Extract the release archive:
@@ -49,14 +49,14 @@ By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline d
    ```bash
    ./run.sh /path/to/CUSA01073
    ```
-   *(First-time preparation runs automatically if `boot-linked.bin` is missing).*
+   *(First-time preparation runs automatically if `gamecore.so` is missing).*
 
 ### Manual Preparation (Optional)
 If you prefer to generate the boot images manually ahead of time:
 ```bash
 python3 tools/rc_prepare.py /path/to/CUSA01073 [output-directory]
 ```
-This generates `boot-linked.bin`, `content.bin` (AppContent profile), and `rcps4-link.json` (module init arrays) without touching or modifying your original game files. ReCasted does not distribute any proprietary Sony or game binary code.
+This generates `gamecore.so`, `content.bin` (AppContent profile), and `rcps4-link.json` (module init arrays) without touching or modifying your original game files. ReCasted does not distribute any proprietary Sony or game binary code.
 
 ### Language Selection
 To change the game language, set `RC_LANGUAGE` in `run.bat` or in your environment prior to launching:
@@ -115,6 +115,12 @@ ReCasted is built upon the groundbreaking work of the open-source PlayStation 4 
 - **[bloodborne_pc](https://github.com/deadinside28/bloodborne_pc):** The pioneering implementation of the standalone HLE runtime and lightweight ELF loader.
 - **[bloodborne_pc-windows](https://github.com/Supermedo/bloodborne_pc):** Toolchain ideas, Windows PE linkage mechanisms, and MinGW cross-compilation infrastructure.
 - **[GR2Fork-ShadPS4](https://github.com/junminlee2004/GR2fork):** High-speed memory page manager, dynamic residency tracking, and advanced GPU optimizations.
+
+## Legal Disclaimer
+
+- ReCasted is an independent, non-commercial research and preservation project and is not affiliated with, endorsed by, or associated with Sony Interactive Entertainment, Insomniac Games, or any of their subsidiaries.
+- This software contains **no proprietary code, game assets, decrypted firmware, or Sony encryption keys**.
+- To use ReCasted, you must provide your own legally obtained copy of *Ratchet & Clank (PS4)* (**CUSA01073 v1.09**) dumped from your own PlayStation 4 console.
 
 ## License
 

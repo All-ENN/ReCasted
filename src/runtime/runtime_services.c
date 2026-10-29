@@ -57,7 +57,9 @@ static ABI int32_t user_list(int32_t *ids) {
 }
 static ABI int32_t user_name(int32_t id,char *name,uint64_t size) {
     if (id!=USER_ID || !name) return USER_INVALID_ARGUMENT;
-    const char *value=getenv("BB_USER_NAME") ? getenv("BB_USER_NAME") : "Hunter";
+    const char *value=getenv("RC_USER_NAME");
+    if (!value) value=getenv("BB_USER_NAME");
+    if (!value) value="Ratchet";
     if (strlen(value)+1>size) return (int32_t)0x8096000a; /* BUFFER_TOO_SHORT */
     strcpy(name,value); return 0;
 }
@@ -309,12 +311,14 @@ static ABI int32_t ime_init(const ImeParam *param, const void *extended) {
     char initial[512], prompt[256];
     utf16_to_utf8(param->buffer,param->max_length,initial,sizeof(initial));
     utf16_to_utf8(param->title,128,prompt,sizeof(prompt));
-    const char *preset=getenv("BB_IME_TEXT");
+    const char *preset=getenv("RC_IME_TEXT");
+    if (!preset) preset=getenv("BB_IME_TEXT");
     if (preset) { ime_complete(0,preset); return 0; }
-    /* An empty field starts with the player name (launcher) or "Hunter": a controller alone
+    /* An empty field starts with the player name (launcher) or "Ratchet": a controller alone
      * can accept it (the port has no on-screen keyboard). */
-    const char *name=getenv("BB_USER_NAME");
-    const char *start=initial[0] ? initial : name && *name ? name : "Hunter";
+    const char *name=getenv("RC_USER_NAME");
+    if (!name) name=getenv("BB_USER_NAME");
+    const char *start=initial[0] ? initial : name && *name ? name : "Ratchet";
     if (!bbgpu_text_input_begin(start,prompt[0] ? prompt : "Text")) ime_complete(0,start);
     else printf("Runtime: ImeDialog opened: shown on screen; keyboard Enter or Cross accepts, Esc or Circle cancels\n");
     return 0;
@@ -558,7 +562,11 @@ static int online_symbol(const char *symbol) {
 }
 uintptr_t runtime_services_resolve(const char *name) {
     static int online=-1;
-    if (online<0) { const char *v=getenv("BB_ONLINE"); online=v && v[0]=='1'; }
+    if (online<0) {
+        const char *v=getenv("RC_ONLINE");
+        if (!v) v=getenv("BB_ONLINE");
+        online=v && v[0]=='1';
+    }
     if (online) {
         const char *symbol=runtime_symbol(name);
         if (symbol && online_symbol(symbol)) {

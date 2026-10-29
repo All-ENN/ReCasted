@@ -28,7 +28,8 @@
 static uint64_t pool_size_bytes(void) {
     static uint64_t size;
     if (!size) {
-        const char *env = getenv("BB_DMEM_MB");
+        const char *env = getenv("RC_DMEM_MB");
+        if (!env) env = getenv("BB_DMEM_MB");
         uint64_t mb = env ? strtoull(env, NULL, 10) : 0;
         if (mb < 5056 || mb > 16384) mb = 5056;
         size = mb * 1024 * 1024;
@@ -254,8 +255,9 @@ static int pool(void) {
     if (backing_base) return 0;
     runtime_memory_reserve();
     uint64_t bytes=POOL_SIZE+FLEX_SPAN;
-    /* BB_GUEST_COMMIT_ON_MAP=1: the fallback below from the start (tests). */
-    const char *on_map=getenv("BB_GUEST_COMMIT_ON_MAP");
+    /* RC_GUEST_COMMIT_ON_MAP=1: the fallback below from the start (tests). */
+    const char *on_map=getenv("RC_GUEST_COMMIT_ON_MAP");
+    if (!on_map) on_map=getenv("BB_GUEST_COMMIT_ON_MAP");
     if (on_map && on_map[0]=='1') SetLastError(ERROR_COMMITMENT_LIMIT);
     else section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,SEC_COMMIT,bytes,NULL,NULL,0);
     if (!section && (GetLastError()==ERROR_NO_SYSTEM_RESOURCES || GetLastError()==ERROR_COMMITMENT_LIMIT)) {
@@ -797,7 +799,8 @@ static void *toggle_watcher(void *path) {
     return NULL;
 }
 void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalidate) {
-    const char *toggles=getenv("BB_TOGGLE_FILE");
+    const char *toggles=getenv("RC_TOGGLE_FILE");
+    if (!toggles) toggles=getenv("BB_TOGGLE_FILE");
     static pthread_t watcher;
     if (toggles && !watcher) pthread_create(&watcher,NULL,toggle_watcher,(void *)toggles);
     write_lock();
