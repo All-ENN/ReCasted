@@ -37,12 +37,9 @@ extern "C" uintptr_t rcps4_loader_resolve(const char* name, int is_data) {
     }
     // 1b. GPU call tracing (env-gated): wraps fall through to the real impl.
     if (trace_gpu) {
-        for (unsigned i = 0; i < kImportCount; ++i) {
-            if (!std::strcmp(kImports[i].nid, name)) {
-                if (void* w = trace_wrap(kImports[i].name)) {
-                    return (uintptr_t)w;
-                }
-                break;
+        if (const ImportEntry* e = find_import(name)) {
+            if (void* w = trace_wrap(e->name)) {
+                return (uintptr_t)w;
             }
         }
     }

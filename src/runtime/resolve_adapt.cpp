@@ -29,14 +29,13 @@ const Route kRoutes[] = {
 } // namespace
 
 void* resolve_adapt(const char* nid) {
-    for (unsigned i = 0; i < kImportCount; ++i) {
-        if (std::strcmp(kImports[i].nid, nid) == 0) {
-            for (const auto& r : kRoutes) {
-                if (std::strcmp(r.name, kImports[i].name) == 0) {
-                    return r.func;
-                }
-            }
-            return nullptr;
+    const ImportEntry* e = find_import(nid);
+    if (!e) {
+        return nullptr;
+    }
+    for (const auto& r : kRoutes) {
+        if (std::strcmp(r.name, e->name) == 0) {
+            return r.func;
         }
     }
     return nullptr;

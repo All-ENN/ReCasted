@@ -223,12 +223,8 @@ const Route kRoutes[] = {
 };
 
 const char* name_of(const char* nid) {
-    for (unsigned i = 0; i < kImportCount; ++i) {
-        if (std::strcmp(kImports[i].nid, nid) == 0) {
-            return kImports[i].name;
-        }
-    }
-    return nullptr;
+    const ImportEntry* e = find_import(nid);
+    return e ? e->name : nullptr;
 }
 
 } // namespace

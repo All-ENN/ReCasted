@@ -18,8 +18,11 @@ const KeyMap kKeys[] = {
 } // namespace
 
 const char* rcps4_forward_key(const char* nid) {
+    if (!nid) {
+        return nullptr;
+    }
     for (const auto& k : kKeys) {
-        if (std::strcmp(k.ratchet, nid) == 0) {
+        if (std::strncmp(k.ratchet, nid, 11) == 0) {
             return k.bloodborne;
         }
     }

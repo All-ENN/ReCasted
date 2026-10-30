@@ -4,22 +4,21 @@
 
 namespace rcps4::runtime {
 
-namespace {
-
-// Linear scan is fine for 574 entries at load time; the loader caches results.
-const ImportEntry* find(const char* nid) {
+// Matches 11-char NID hash directly (ignoring per-ELF module suffixes after '#').
+const ImportEntry* find_import(const char* nid) {
+    if (!nid) {
+        return nullptr;
+    }
     for (unsigned i = 0; i < kImportCount; ++i) {
-        if (std::strcmp(kImports[i].nid, nid) == 0) {
+        if (std::strncmp(kImports[i].nid, nid, 11) == 0) {
             return &kImports[i];
         }
     }
     return nullptr;
 }
 
-} // namespace
-
 void* rcps4_resolve(const char* nid) {
-    const ImportEntry* e = find(nid);
+    const ImportEntry* e = find_import(nid);
     if (!e) {
         return nullptr;
     }

@@ -30,6 +30,9 @@ struct ImportEntry {
 extern const ImportEntry kImports[];
 extern const unsigned kImportCount;
 
+// Finds import entry by exact match first, then 11-char NID prefix match.
+const ImportEntry* find_import(const char* nid);
+
 // Per-module resolvers below; each returns nullptr when the NID is not theirs.
 void* resolve_copy(const char* nid);
 void* resolve_stub(const char* nid);
