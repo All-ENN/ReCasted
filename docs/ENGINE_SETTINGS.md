@@ -76,3 +76,17 @@ Motion blur can be toggled off directly via the engine's package settings file.
 ```
 
 4. Save the file. Camera panning will now be crisp without motion blur artifacts.
+
+---
+
+## 4. Disabling Texture Streaming (`-disable_texture_streaming`)
+
+Disables streaming of mip levels 0 and 1. The maximum loaded texture resolution becomes Mip 2 (for example, a regular 2048x2048 texture is capped at 512x512).
+
+### How to apply:
+Add `-disable_texture_streaming` to `commandline.txt` on its own line:
+
+```text
+-disable_texture_streaming
+```
+
