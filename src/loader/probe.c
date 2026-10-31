@@ -108,10 +108,8 @@ static uint64_t read64(FILE *f) {
 }
 static size_t round_page(size_t size) { return (size + page_size - 1) & ~(page_size - 1); }
 static void *allocate(size_t size) {
-#ifndef _WIN32
     void *low=runtime_low_map(size,PROT_READ|PROT_WRITE);
     if (low) return low;
-#endif
 #ifdef _WIN32
     void *p = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!p) fail("VirtualAlloc failed");
@@ -120,6 +118,50 @@ static void *allocate(size_t size) {
     if (p == MAP_FAILED) fail("mmap failed");
 #endif
     return p;
+}
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+static void *allocate_near(void *target, size_t size) {
+    if (!target) return allocate(size);
+    /* 1. Try runtime_low_map: if in range (+/- 1.5 GiB of target), use it */
+    void *low = runtime_low_map(size, PROT_READ | PROT_WRITE);
+    if (low) {
+        int64_t diff = (int64_t)(uintptr_t)low - (int64_t)(uintptr_t)target;
+        if (diff > -0x60000000LL && diff < 0x60000000LL) {
+            return low;
+        }
+    }
+#ifdef _WIN32
+    uintptr_t base = (uintptr_t)target;
+    /* Search outward in 64 KiB chunks within +/- 1.5 GiB of target */
+    for (uintptr_t off = 0x10000; off < 0x60000000ull; off += 0x10000) {
+        void *p = VirtualAlloc((void *)(base + off), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p) return p;
+        if (base > off + 0x10000) {
+            p = VirtualAlloc((void *)(base - off), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (p) return p;
+        }
+    }
+    void *p = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) fail("VirtualAlloc failed");
+    return p;
+#else
+    uintptr_t base = (uintptr_t)target;
+    for (uintptr_t off = 0x10000; off < 0x60000000ull; off += 0x10000) {
+        void *p = mmap((void *)(base + off), size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != MAP_FAILED) return p;
+        if (base > off + 0x10000) {
+            p = mmap((void *)(base - off), size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (p != MAP_FAILED) return p;
+        }
+    }
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) fail("mmap failed");
+    return p;
+#endif
 }
 static void protect(void *p, size_t size, unsigned flags) {
 #ifdef _WIN32
@@ -336,8 +378,15 @@ static void patch_sse4a(unsigned char *image, size_t size, Segment *segments, ui
     if (__get_cpuid(0x80000001u, &a, &b, &c, &d)) has_sse4a = (c & bit_SSE4a) != 0;
     const char *env = getenv("RC_PATCH_SSE4A");
     if (env) {
-        if (!strcmp(env, "0")) return;
-        if (!strcmp(env, "1")) has_sse4a = 0;
+        if (!strcmp(env, "0")) {
+            printf("AOT SSE4a: disabled via RC_PATCH_SSE4A=0.\n");
+            return;
+        }
+        if (!strcmp(env, "1")) {
+            printf("AOT SSE4a: force-enabled via RC_PATCH_SSE4A=1 (host CPU %s native SSE4a).\n",
+                   has_sse4a ? "has" : "lacks");
+            has_sse4a = 0;
+        }
     }
     if (has_sse4a) {
         printf("AOT SSE4a: host CPU has native SSE4a; skipping patching.\n");
@@ -1035,6 +1084,8 @@ int main(int argc, char **argv) {
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
     load_init_meta(argv[1]); /* rcps4: rcps4-link.json next to the boot file */
+    size_t sse4a_tramp_cap = page_size;
+    unsigned char *sse4a_trampolines = allocate_near(image, sse4a_tramp_cap);
     if (!cpu_only) {
         /* rcps4: SFO overrides this; Ratchet & Clank is only the fallback. */
         char title[128]="Ratchet & Clank", serial[16]="UNKNOWN", sfo[4096];
@@ -1057,8 +1108,6 @@ int main(int argc, char **argv) {
     unsigned char *traps = allocate(round_page((import_count + 1) * 32));
     unsigned char *data_traps = allocate((import_count + 1) * page_size);
     protect(data_traps, (import_count + 1) * page_size, 0);
-    size_t sse4a_tramp_cap = page_size;
-    unsigned char *sse4a_trampolines = allocate(sse4a_tramp_cap);
     for (uint64_t i = 0; i < import_count; ++i) {
         unsigned char *t = traps + i * 32;
         /* SysV: mov edi, index; movabs rax, handler; jmp rax. No fake return values. */
