@@ -2,13 +2,13 @@
  * (gpu/shim/window.cpp); here state is only sampled.
  *
  * Keyboard layout (also with a gamepad connected: both drive the game):
- *   WASD left stick, arrow keys right stick, Space Cross, LShift Circle,
- *   E Square, Q Triangle, 1 L1, 3 R1, R L2, F R2, Z L3, C R3,
+ *   WASD left stick, arrow keys right stick, Space Cross, LShift R1 (heli-pack),
+ *   F Square (wrench/interact), Q Triangle, X L1, E R2 (fire), R L2, Z L3, C R3,
  *   Enter Options, Tab left touchpad, Backspace right touchpad,
- *   IJKL d-pad (I up, K down, J left, L right).
+ *   1234 d-pad clockwise from top (1 up, 2 right, 3 down, 4 left; also IJKL).
  *   Mouse (once the game window is clicked; F1 or leaving the window releases it): look (the
- *   right stick), Left R1, Right L2, Middle R3, side buttons R2 (X1) and L1 (X2), wheel the
- *   d-pad's up/down (quick items).
+ *   right stick), Left Circle (fire), Right L2 (aim/strafe), Middle R3, side buttons R2 (X1) and L1 (X2),
+ *   wheel the d-pad's up/down (quick items).
  *
  * Stick neutral: SDL exposes no way to read a pad's calibration and some clones report a
  * biased neutral (a Switch-style pad was seen returning both sticks at a constant ~ +/-16380).
@@ -36,6 +36,7 @@
 #include <time.h>
 #include <SDL3/SDL.h>
 #include <sys/stat.h>
+#include <math.h>
 
 #define ERR_INVALID_ARG ((int32_t)0x80920001)
 #define ERR_INVALID_HANDLE ((int32_t)0x80920003)
@@ -314,16 +315,19 @@ static int bindings_ready;
 
 static void bind_defaults(void) {
     static const struct { int input; int key; } keys[]={
-        {IN_CROSS,SDL_SCANCODE_SPACE}, {IN_CIRCLE,SDL_SCANCODE_LSHIFT}, {IN_SQUARE,SDL_SCANCODE_E},
-        {IN_TRIANGLE,SDL_SCANCODE_Q}, {IN_L1,SDL_SCANCODE_1}, {IN_R1,SDL_SCANCODE_3},
-        {IN_L2,SDL_SCANCODE_R}, {IN_R2,SDL_SCANCODE_F}, {IN_L3,SDL_SCANCODE_Z}, {IN_R3,SDL_SCANCODE_C},
+        {IN_CROSS,SDL_SCANCODE_SPACE}, {IN_CIRCLE,SDL_SCANCODE_LCTRL}, {IN_SQUARE,SDL_SCANCODE_F},
+        {IN_TRIANGLE,SDL_SCANCODE_Q}, {IN_L1,SDL_SCANCODE_X}, {IN_R1,SDL_SCANCODE_LSHIFT},
+        {IN_L2,SDL_SCANCODE_R}, {IN_R2,SDL_SCANCODE_E}, {IN_L3,SDL_SCANCODE_Z}, {IN_R3,SDL_SCANCODE_C},
         {IN_OPTIONS,SDL_SCANCODE_RETURN}, {IN_TOUCHPAD,SDL_SCANCODE_TAB},
         {IN_TOUCHPAD_RIGHT,SDL_SCANCODE_BACKSPACE},
-        {IN_UP,SDL_SCANCODE_I}, {IN_DOWN,SDL_SCANCODE_K}, {IN_LEFT,SDL_SCANCODE_J}, {IN_RIGHT,SDL_SCANCODE_L},
+        {IN_UP,SDL_SCANCODE_1}, {IN_RIGHT,SDL_SCANCODE_2},
+        {IN_DOWN,SDL_SCANCODE_3}, {IN_LEFT,SDL_SCANCODE_4},
+        {IN_UP,SDL_SCANCODE_I}, {IN_RIGHT,SDL_SCANCODE_L},
+        {IN_DOWN,SDL_SCANCODE_K}, {IN_LEFT,SDL_SCANCODE_J},
         {IN_MOVE_UP,SDL_SCANCODE_W}, {IN_MOVE_DOWN,SDL_SCANCODE_S}, {IN_MOVE_LEFT,SDL_SCANCODE_A},
         {IN_MOVE_RIGHT,SDL_SCANCODE_D}, {IN_LOOK_UP,SDL_SCANCODE_UP}, {IN_LOOK_DOWN,SDL_SCANCODE_DOWN},
         {IN_LOOK_LEFT,SDL_SCANCODE_LEFT}, {IN_LOOK_RIGHT,SDL_SCANCODE_RIGHT},
-        {IN_R1,MOUSE_KEY+SDL_BUTTON_LEFT}, {IN_L2,MOUSE_KEY+SDL_BUTTON_RIGHT},
+        {IN_CIRCLE,MOUSE_KEY+SDL_BUTTON_LEFT}, {IN_L2,MOUSE_KEY+SDL_BUTTON_RIGHT},
         {IN_R3,MOUSE_KEY+SDL_BUTTON_MIDDLE}, {IN_R2,MOUSE_KEY+SDL_BUTTON_X1}, {IN_L1,MOUSE_KEY+SDL_BUTTON_X2},
         {IN_UP,MOUSE_WHEEL_UP}, {IN_DOWN,MOUSE_WHEEL_DOWN},
     };
@@ -366,6 +370,15 @@ static float mouse_sensitivity=1.0f;
 static void load_bindings(void) {
     bind_defaults();
     mouse_look=1; mouse_invert_y=0; mouse_sensitivity=1.0f;
+    const char *env_look=pad_env("RC_MOUSE_LOOK","BB_MOUSE_LOOK");
+    if (env_look && *env_look) mouse_look=atoi(env_look)!=0;
+    const char *env_sens=pad_env("RC_MOUSE_SENSITIVITY","BB_MOUSE_SENSITIVITY");
+    if (env_sens && *env_sens) {
+        const float v=strtof(env_sens,NULL);
+        if (v>=0.05f && v<=20.0f) mouse_sensitivity=v;
+    }
+    const char *env_inv=pad_env("RC_MOUSE_INVERT_Y","BB_MOUSE_INVERT_Y");
+    if (env_inv && *env_inv) mouse_invert_y=atoi(env_inv)!=0;
     const char *path=pad_env("RC_CONFIG","BB_CONFIG");
     if (!path) {
         FILE *try_f = fopen("recasted.ini", "r");
@@ -452,10 +465,23 @@ static int pad_value(SDL_Gamepad *g, int input) {
     return value;
 }
 
-/* key held for the negative / positive direction: the stick all the way, else the gamepad's. */
-static uint8_t key_axis(uint8_t value, int negative, int positive) {
-    return negative || positive ? (uint8_t)(128-(negative ? 128 : 0)+(positive ? 127 : 0)) : value;
+/* Direction keys held: deflects the stick onto the unit circle.
+ * In Luna Engine (FUN_027ea4d0), pushing outside the unit circle (e.g. 127, 127 -> sqrt(2) ~ 1.41)
+ * triggers a circular edge clamp that zeroes out the X axis entirely, breaking diagonals!
+ * Scaling diagonals by 1/sqrt(2) (~89.8f) yields |dx|=90, |dy|=90, length=127.28 <= 127.5,
+ * so both axes remain active and the character moves diagonally at 100% sprint speed. */
+static void apply_key_stick(uint8_t *axis_x, uint8_t *axis_y, int left, int right, int up, int down) {
+    int dx = (right ? 1 : 0) - (left ? 1 : 0);
+    int dy = (down ? 1 : 0) - (up ? 1 : 0);
+    if (!dx && !dy) return;
+
+    const float scale = (dx != 0 && dy != 0) ? 89.8f : 127.0f;
+    int x = 128 + (int)roundf((float)dx * scale);
+    int y = 128 + (int)roundf((float)dy * scale);
+    *axis_x = (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x);
+    *axis_y = (uint8_t)(y < 0 ? 0 : y > 255 ? 255 : y);
 }
+
 static void apply_keyboard(PadData *d, const bool *k) {
     for (int i=IN_CROSS;i<=IN_RIGHT;++i)
         if (i!=IN_TOUCHPAD && i!=IN_TOUCHPAD_RIGHT && key_down(k,i)) d->buttons|=input_buttons[i];
@@ -463,28 +489,25 @@ static void apply_keyboard(PadData *d, const bool *k) {
     if (key_down(k,IN_TOUCHPAD_RIGHT)) touch_click(d,1);
     if (key_down(k,IN_L2)) d->l2=255;
     if (key_down(k,IN_R2)) d->r2=255;
-    d->left_x=key_axis(d->left_x,key_down(k,IN_MOVE_LEFT),key_down(k,IN_MOVE_RIGHT));
-    d->left_y=key_axis(d->left_y,key_down(k,IN_MOVE_UP),key_down(k,IN_MOVE_DOWN));
-    d->right_x=key_axis(d->right_x,key_down(k,IN_LOOK_LEFT),key_down(k,IN_LOOK_RIGHT));
-    d->right_y=key_axis(d->right_y,key_down(k,IN_LOOK_UP),key_down(k,IN_LOOK_DOWN));
+    apply_key_stick(&d->left_x,&d->left_y,key_down(k,IN_MOVE_LEFT),key_down(k,IN_MOVE_RIGHT),
+                    key_down(k,IN_MOVE_UP),key_down(k,IN_MOVE_DOWN));
+    apply_key_stick(&d->right_x,&d->right_y,key_down(k,IN_LOOK_LEFT),key_down(k,IN_LOOK_RIGHT),
+                    key_down(k,IN_LOOK_UP),key_down(k,IN_LOOK_DOWN));
 }
 
 /* Mouse look: the game turns its camera at a rate set by the right stick, so the stick follows
- * the mouse's speed. Each sample adds the motion since the last one and the sum decays over
- * LOOK_TAU (linearly per sample: the level a steady speed holds, speed * gain * LOOK_TAU, is the
- * same at any frame rate). ~1000 pixels/s reach full deflection at sensitivity 1. The game ignores
- * small deflections, so a moving mouse starts past them (BB_MOUSE_DEADZONE, default 16 of 127):
- * slow aiming still turns the camera. While the mouse moves it replaces the right stick. */
-#define LOOK_TAU_US 60000.0f
+ * the mouse's speed. Motion decays over LOOK_TAU (25ms: crisp, responsive, no input lag/float).
+ * Reference speed ~400 pixels/s reaches full deflection at sensitivity 1.0 (easily configurable
+ * via RC_MOUSE_SENSITIVITY or recasted.ini).
+ *
+ * CRITICAL FIX: The accumulated stick vector is radially clamped to a circle of radius 127
+ * and the deadzone is applied in polar/radial fashion. Clamping per-axis into a [-127, 127] square
+ * or applying deadzones independently per axis produces vectors with magnitude ~180 on diagonals,
+ * which triggers Luna Engine's edge reconstruction clamp (FUN_027ea4d0) and zeroes out horizontal
+ * camera motion! Radial scaling guarantees length <= 127 in all directions. */
+#define LOOK_TAU_US 25000.0f
 static float look_x, look_y;
 static uint64_t look_last_us;
-static uint8_t look_axis(float value, uint8_t stick, int deadzone) {
-    if (value>-0.5f && value<0.5f) return stick;
-    const float magnitude=value<0 ? -value : value;
-    const float out=deadzone+magnitude*(127-deadzone)/127.0f;
-    const int v=128+(int)(value<0 ? -out : out);
-    return (uint8_t)(v<0 ? 0 : v>255 ? 255 : v);
-}
 static void apply_mouse_look(PadData *d, double dx, double dy, uint64_t now, int captured) {
     float dt=look_last_us && now>look_last_us ? (float)(now-look_last_us) : 0.0f;
     look_last_us=now;
@@ -496,13 +519,24 @@ static void apply_mouse_look(PadData *d, double dx, double dy, uint64_t now, int
         deadzone=env && *env ? atoi(env) : 16;
         if (deadzone<0 || deadzone>100) deadzone=16;
     }
-    const float gain=127.0f/(1000.0f*LOOK_TAU_US/1e6f)*mouse_sensitivity, decay=1.0f-dt/LOOK_TAU_US;
+    const float gain=127.0f/(400.0f*LOOK_TAU_US/1e6f)*mouse_sensitivity, decay=1.0f-dt/LOOK_TAU_US;
     look_x=look_x*decay+(float)dx*gain;
     look_y=look_y*decay+(float)(mouse_invert_y ? -dy : dy)*gain;
-    look_x=look_x<-127 ? -127 : look_x>127 ? 127 : look_x;
-    look_y=look_y<-127 ? -127 : look_y>127 ? 127 : look_y;
-    d->right_x=look_axis(look_x,d->right_x,deadzone);
-    d->right_y=look_axis(look_y,d->right_y,deadzone);
+
+    float mag=sqrtf(look_x*look_x+look_y*look_y);
+    if (mag>127.0f) {
+        look_x*=127.0f/mag;
+        look_y*=127.0f/mag;
+        mag=127.0f;
+    }
+    if (mag<0.5f) return;
+
+    const float out_mag=(float)deadzone+mag*(127.0f-(float)deadzone)/127.0f;
+    const float scale=out_mag/mag;
+    int rx=128+(int)roundf(look_x*scale);
+    int ry=128+(int)roundf(look_y*scale);
+    d->right_x=(uint8_t)(rx<0 ? 0 : rx>255 ? 255 : rx);
+    d->right_y=(uint8_t)(ry<0 ? 0 : ry>255 ? 255 : ry);
 }
 
 static void sample_host(PadData *d) {
