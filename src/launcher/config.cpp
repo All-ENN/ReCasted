@@ -80,9 +80,10 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (c.contains("mouse_invert_y")) cfg.controls.mouse_invert_y = c["mouse_invert_y"].get<bool>();
         }
 
-        if (j.contains("audio")) {
-            const auto& a = j["audio"];
-            if (a.contains("language")) cfg.audio.language = a["language"].get<int>();
+        if (j.contains("language")) {
+            cfg.language = j["language"].get<int>();
+        } else if (j.contains("audio") && j["audio"].contains("language")) {
+            cfg.language = j["audio"]["language"].get<int>();
         }
 
         if (j.contains("manual_override")) {
@@ -121,9 +122,7 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"mouse_invert_y", controls.mouse_invert_y}
         };
 
-        j["audio"] = {
-            {"language", audio.language}
-        };
+        j["language"] = language;
 
         j["manual_override"] = {
             {"enabled", manual_override.enabled},

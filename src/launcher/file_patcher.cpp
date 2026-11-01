@@ -46,35 +46,29 @@ std::string FilePatcher::ComputePatchedPkgSettings(
         }
     }
 
-    // 2. Motion Blur
-    std::regex mb_regex(R"((MotionBlurEnable\s*=\s*)(true|false))");
-    if (motion_blur) {
-        if (std::regex_search(text, mb_regex)) {
-            text = std::regex_replace(text, mb_regex, "$1true");
-        } else {
-            std::regex render_regex(R"(Render\s*\{)");
-            if (std::regex_search(text, render_regex)) {
-                text = std::regex_replace(text, render_regex, "Render {\n    MotionBlurEnable = true");
-            } else {
-                if (!text.empty() && text.back() != '\n') text += "\n";
-                text += "Render {\n    MotionBlurEnable = true\n}\n";
-            }
-        }
-        out_changes.push_back("MotionBlurEnable = true (Enabled Motion Blur)");
+    // 2. Motion Blur in RCPS4 Render block
+    // Specifically target the Render block with WindowTitle = "RCPS4"
+    std::regex rcps4_mb_regex(R"(Render\s*\{\s*MotionBlurEnable\s*=\s*(?:true|false)\s*WindowTitle\s*=\s*\"RCPS4\")");
+    std::regex rcps4_render_regex(R"(Render\s*\{\s*WindowTitle\s*=\s*\"RCPS4\")");
+
+    std::string val_str = motion_blur ? "true" : "false";
+    std::string replacement = "Render {\n    MotionBlurEnable = " + val_str + "\n    WindowTitle = \"RCPS4\"";
+
+    if (std::regex_search(text, rcps4_mb_regex)) {
+        text = std::regex_replace(text, rcps4_mb_regex, replacement);
+    } else if (std::regex_search(text, rcps4_render_regex)) {
+        text = std::regex_replace(text, rcps4_render_regex, replacement);
     } else {
-        if (std::regex_search(text, mb_regex)) {
-            text = std::regex_replace(text, mb_regex, "$1false");
+        // Fallback for custom or minimal pkg_settings.set
+        std::regex generic_render(R"(Render\s*\{)");
+        if (std::regex_search(text, generic_render)) {
+            text = std::regex_replace(text, generic_render, "Render {\n    MotionBlurEnable = " + val_str);
         } else {
-            std::regex render_regex(R"(Render\s*\{)");
-            if (std::regex_search(text, render_regex)) {
-                text = std::regex_replace(text, render_regex, "Render {\n    MotionBlurEnable = false");
-            } else {
-                if (!text.empty() && text.back() != '\n') text += "\n";
-                text += "Render {\n    MotionBlurEnable = false\n}\n";
-            }
+            if (!text.empty() && text.back() != '\n') text += "\n";
+            text += "Render {\n    MotionBlurEnable = " + val_str + "\n    WindowTitle = \"RCPS4\"\n}\n";
         }
-        out_changes.push_back("MotionBlurEnable = false (Disabled Motion Blur)");
     }
+    out_changes.push_back("MotionBlurEnable = " + val_str + (motion_blur ? " (Motion Blur Enabled)" : " (Motion Blur Disabled)"));
 
     return text;
 }

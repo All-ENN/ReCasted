@@ -23,10 +23,6 @@ struct ControlsConfig {
     bool mouse_invert_y = false;               // RC_MOUSE_INVERT_Y
 };
 
-struct AudioConfig {
-    int language = 1;                          // RC_AUDIO_LANG (1=Russian, 0=English, etc.)
-};
-
 struct ManualOverrideConfig {
     bool enabled = false;
     std::string custom_command = "";
@@ -38,7 +34,7 @@ struct LauncherConfig {
     std::string preset = "1080p_30";             // Default: "1080p_30" (Original 1080p PS4 Base)
     GraphicsConfig graphics;
     ControlsConfig controls;
-    AudioConfig audio;
+    int language = 1;                            // RC_LANGUAGE (1=English US, 8=Russian, 10=Portuguese, etc.)
     ManualOverrideConfig manual_override;
 
     static LauncherConfig LoadFromFile(const std::filesystem::path& path);

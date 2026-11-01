@@ -49,8 +49,8 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     envs["RC_MOUSE_SENSITIVITY"] = sens_ss.str();
     envs["RC_MOUSE_INVERT_Y"] = config.controls.mouse_invert_y ? "1" : "0";
 
-    envs["RC_LANGUAGE"] = std::to_string(config.audio.language);
-    envs["RC_AUDIO_LANG"] = std::to_string(config.audio.language);
+    envs["RC_LANGUAGE"] = std::to_string(config.language);
+    envs["RC_AUDIO_LANG"] = std::to_string(config.language);
     envs["DIRECT_MEM_GB"] = std::to_string(config.graphics.direct_memory_gb);
 
     return envs;
@@ -79,8 +79,8 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
         sens_ss << config.controls.mouse_sensitivity;
         overrides.push_back({"RC_MOUSE_SENSITIVITY", sens_ss.str()});
     }
-    if (config.audio.language != 1) {
-        overrides.push_back({"RC_LANGUAGE", std::to_string(config.audio.language)});
+    if (config.language != 1) {
+        overrides.push_back({"RC_LANGUAGE", std::to_string(config.language)});
     }
     int default_mem = (config.graphics.resolution_mode == "1440p_neo") ? 6 : 5;
     if (config.graphics.direct_memory_gb != default_mem) {

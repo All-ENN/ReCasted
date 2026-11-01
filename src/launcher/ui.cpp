@@ -635,7 +635,7 @@ void LauncherUI::RenderFooter(float width, float height) {
 
     std::string lang_str = "English (US)";
     for (int i = 0; i < kLanguageCount; ++i) {
-        if (config_.audio.language == kLanguages[i].id) {
+        if (config_.language == kLanguages[i].id) {
             lang_str = kLanguages[i].short_name;
             break;
         }
@@ -663,7 +663,7 @@ void LauncherUI::RenderFooter(float width, float height) {
     ImGui::PopStyleColor();
 
     ImGui::SameLine(0, 0);
-    ImGui::TextUnformatted(" | Audio: ");
+    ImGui::TextUnformatted(" | Lang: ");
     ImGui::SameLine(0, 0);
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
     ImGui::TextUnformatted(lang_str.c_str());
@@ -1077,21 +1077,21 @@ void LauncherUI::RenderSettingsTab() {
         RenderSettingRowCheckbox("Binary Patches", "Default is clean (--no-patches)",
                                  "##BinaryPatches", &config_.graphics.use_binary_patches, "Use patches.bin", &changed);
 
-        // Column 2: Audio & Voice Language
+        // Column 2: Game Language
         ImGui::TableSetColumnIndex(1);
         const char* lang_labels[kLanguageCount];
         int lang_idx = 0;
         for (int i = 0; i < kLanguageCount; ++i) {
             lang_labels[i] = kLanguages[i].label;
-            if (config_.audio.language == kLanguages[i].id) {
+            if (config_.language == kLanguages[i].id) {
                 lang_idx = i;
             }
         }
         bool lang_changed = false;
-        RenderSettingRowDropdown("Audio & Voice Language", "Sets RC_LANGUAGE environment variable",
-                                 "##AudioLang", &lang_idx, lang_labels, kLanguageCount, &lang_changed);
+        RenderSettingRowDropdown("Game Language", "Sets RC_LANGUAGE environment variable",
+                                 "##GameLang", &lang_idx, lang_labels, kLanguageCount, &lang_changed);
         if (lang_changed) {
-            config_.audio.language = kLanguages[lang_idx].id;
+            config_.language = kLanguages[lang_idx].id;
             changed = true;
         }
 
@@ -1323,16 +1323,16 @@ void LauncherUI::RenderManualEditTab() {
             ("RC_MOUSE_LOOK=1, RC_MOUSE_SENSITIVITY=" + sens_ss.str()) : "RC_MOUSE_LOOK=0";
         Row("Mouse Look", mouse_val.c_str(), "Environment Variable", false, mouse_rule.c_str());
 
-        // 10. Audio Language
+        // 10. Game Language
         std::string lang_name = "English (US) (1)";
         for (int i = 0; i < kLanguageCount; ++i) {
-            if (config_.audio.language == kLanguages[i].id) {
+            if (config_.language == kLanguages[i].id) {
                 lang_name = kLanguages[i].name;
                 break;
             }
         }
-        std::string lang_rule = "RC_LANGUAGE=" + std::to_string(config_.audio.language);
-        Row("Audio Language", lang_name.c_str(), "Environment Variable", false, lang_rule.c_str());
+        std::string lang_rule = "RC_LANGUAGE=" + std::to_string(config_.language);
+        Row("Game Language", lang_name.c_str(), "Environment Variable", false, lang_rule.c_str());
 
         ImGui::EndTable();
     }
