@@ -34,7 +34,7 @@ struct LauncherConfig {
     std::string preset = "1080p_30";             // Default: "1080p_30" (Original 1080p PS4 Base)
     GraphicsConfig graphics;
     ControlsConfig controls;
-    int language = 1;                            // RC_LANGUAGE (1=English US, 8=Russian, 10=Portuguese, etc.)
+    int language = 1;                            // RC_LANGUAGE (1=English US, 8=Russian, 7=Portuguese, 19=Turkish, etc.)
     ManualOverrideConfig manual_override;
 
     static LauncherConfig LoadFromFile(const std::filesystem::path& path);

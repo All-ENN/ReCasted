@@ -86,6 +86,12 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             cfg.language = j["audio"]["language"].get<int>();
         }
 
+        // Migrate legacy language IDs
+        if (cfg.language == 9)  cfg.language = 16; // Polish
+        if (cfg.language == 10) cfg.language = 7;  // Portuguese
+        if (cfg.language == 11) cfg.language = 19; // Turkish
+        if (cfg.language == 17) cfg.language = 7;  // Brazilian Portuguese fallback to PT
+
         if (j.contains("manual_override")) {
             const auto& m = j["manual_override"];
             if (m.contains("enabled")) cfg.manual_override.enabled = m["enabled"].get<bool>();

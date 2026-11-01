@@ -7,7 +7,7 @@ echo          ReCasted - Ratchet and Clank PS4 Loader
 echo =======================================================
 echo.
 
-:: Language: 1=English (US), 8=Russian, 2=French, 3=Spanish, 4=German, 5=Italian, 9=Polish
+:: Language: 1=English (US), 8=Russian, 2=French, 3=Spanish, 4=German, 5=Italian, 7=Portuguese, 16=Polish, 19=Turkish, etc.
 if not defined RC_LANGUAGE set "RC_LANGUAGE=1"
 
 set "GAME_DIR=%~1"
@@ -76,6 +76,8 @@ echo.
 
 set "PATCH_ARG=--patches patches.bin"
 if "%RC_NO_PATCHES%"=="1" set "PATCH_ARG=--no-patches"
+
+if not exist "user" mkdir "user"
 
 rcps4-probe.exe gamecore.so --app0 "%GAME_DIR%" --content-profile content.bin %PATCH_ARG% --user user --timeout 0 %*
 

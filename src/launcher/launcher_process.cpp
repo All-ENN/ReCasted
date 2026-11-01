@@ -101,12 +101,12 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
         for (const auto& [k, v] : overrides) {
             ss << "set " << k << "=" << v << " && ";
         }
-        ss << bin_name << " gamecore.so --app0 \"" << game_arg << "\" --content-profile content.bin " << patches_arg << " --timeout 0";
+        ss << bin_name << " gamecore.so --app0 \"" << game_arg << "\" --content-profile content.bin " << patches_arg << " --user user --timeout 0";
     } else {
         for (const auto& [k, v] : overrides) {
             ss << k << "=" << v << " ";
         }
-        ss << "./" << bin_name << " gamecore.so --app0 \"" << game_arg << "\" --content-profile content.bin " << patches_arg << " --timeout 0";
+        ss << "./" << bin_name << " gamecore.so --app0 \"" << game_arg << "\" --content-profile content.bin " << patches_arg << " --user user --timeout 0";
     }
 
     return ss.str();
@@ -262,6 +262,11 @@ bool ProcessManager::Launch(
         reader_thread_.join();
     }
 
+    // Ensure portable 'user' directory exists to prevent shadPS4 fallback to %APPDATA%
+    // which can fail on systems with non-ASCII / localized username paths.
+    std::error_code ec;
+    std::filesystem::create_directories(base_dir / "user", ec);
+
 #if defined(_WIN32)
     bool is_win = true;
 #else
@@ -314,7 +319,7 @@ bool ProcessManager::Launch(
         std::string game_arg = config.game_path;
         for (char& c : game_arg) if (c == '/') c = '\\';
         std::string patches_arg = config.graphics.use_binary_patches ? "--patches patches/patches_cusa01073.bin" : "--no-patches";
-        full_cmd = bin_path.string() + " gamecore.so --app0 \"" + game_arg + "\" --content-profile content.bin " + patches_arg + " --timeout 0";
+        full_cmd = bin_path.string() + " gamecore.so --app0 \"" + game_arg + "\" --content-profile content.bin " + patches_arg + " --user user --timeout 0";
     }
 
     char cmd_buf[4096];
@@ -392,6 +397,8 @@ bool ProcessManager::Launch(
             } else {
                 args_vec.push_back("--no-patches");
             }
+            args_vec.push_back("--user");
+            args_vec.push_back("user");
             args_vec.push_back("--timeout");
             args_vec.push_back("0");
 

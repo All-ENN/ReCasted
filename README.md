@@ -78,12 +78,15 @@ run.bat
 
 | ID | Language | ID | Language |
 |---|---|---|---|
-| `1` | English (United States) | `8` | Russian (Русский) |
-| `2` | French (Français) | `9` | Polish (Polski) |
-| `3` | Spanish (Español) | `10`| Portuguese (Português) |
-| `4` | German (Deutsch) | `11`| Turkish (Türkçe) |
-| `5` | Italian (Italiano) | `17`| Portuguese - Brazil |
-| `6` | Dutch (Nederlands) | `18`| English (United Kingdom) |
+| `1` | English (United States) | `13`| Swedish (Svenska) |
+| `2` | French (Français) | `14`| Danish (Dansk) |
+| `3` | Spanish (Español) | `15`| Norwegian (Norsk) |
+| `4` | German (Deutsch) | `16`| Polish (Polski) |
+| `5` | Italian (Italiano) | `18`| English (United Kingdom) |
+| `6` | Dutch (Nederlands) | `19`| Turkish (Türkçe) |
+| `7` | Portuguese (Português) | `21`| Arabic (العربية) |
+| `8` | Russian (Русский) | | |
+| `12`| Finnish (Suomi) | | |
 
 ## Building from Source
 

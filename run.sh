@@ -100,11 +100,14 @@ if [ "${RC_NO_PATCHES:-0}" = "1" ]; then
     PATCH_ARG=("--no-patches")
 fi
 
+mkdir -p "$ROOT/user"
+
 CMD=("$BIN" \
     "$BOOT_BIN" \
     --app0 "$GAME_DIR" \
     --content-profile "$CONTENT" \
     "${PATCH_ARG[@]}" \
+    --user "$ROOT/user" \
     --timeout 0 "$@")
 
 if [ "${MANGOHUD:-0}" = "1" ]; then

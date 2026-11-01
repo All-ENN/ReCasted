@@ -61,12 +61,16 @@ static const LanguageEntry kLanguages[] = {
     { 4,  "4 - German (Deutsch)",           "German",          "German (4)" },
     { 5,  "5 - Italian (Italiano)",         "Italian",         "Italian (5)" },
     { 6,  "6 - Dutch (Nederlands)",         "Dutch",           "Dutch (6)" },
+    { 7,  "7 - Portuguese (Portugu\xC3\xAA\x73)", "Portuguese", "Portuguese (7)" },
     { 8,  "8 - Russian (\xD0\xA0\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9)", "Russian", "Russian (8)" },
-    { 9,  "9 - Polish (Polski)",            "Polish",          "Polish (9)" },
-    { 10, "10 - Portuguese (Portugu\xC3\xAA\x73)", "Portuguese", "Portuguese (10)" },
-    { 11, "11 - Turkish (T\xC3\xBCrk\xC3\xA7\x65)", "Turkish",    "Turkish (11)" },
-    { 17, "17 - Portuguese (Brazil)",       "Portuguese (BR)", "Portuguese - Brazil (17)" },
-    { 18, "18 - English (United Kingdom)",  "English (UK)",    "English (UK) (18)" }
+    { 12, "12 - Finnish (Suomi)",           "Finnish",         "Finnish (12)" },
+    { 13, "13 - Swedish (Svenska)",         "Swedish",         "Swedish (13)" },
+    { 14, "14 - Danish (Dansk)",           "Danish",          "Danish (14)" },
+    { 15, "15 - Norwegian (Norsk)",         "Norwegian",       "Norwegian (15)" },
+    { 16, "16 - Polish (Polski)",           "Polish",          "Polish (16)" },
+    { 18, "18 - English (United Kingdom)",  "English (UK)",    "English (UK) (18)" },
+    { 19, "19 - Turkish (T\xC3\xBCrk\xC3\xA7\x65)", "Turkish",    "Turkish (19)" },
+    { 21, "21 - Arabic",                    "Arabic",          "Arabic (21)" }
 };
 static const int kLanguageCount = sizeof(kLanguages) / sizeof(kLanguages[0]);
 
