@@ -8,3 +8,9 @@ out/
 libs/dl/
 user/
 *.log
+recasted_config.json
+imgui.ini
+gamecore.so
+content.bin
+boot.bin
+rcps4-link.json

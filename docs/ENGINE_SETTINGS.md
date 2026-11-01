@@ -90,3 +90,19 @@ Add `-disable_texture_streaming` to `commandline.txt` on its own line:
 -disable_texture_streaming
 ```
 
+---
+
+## 5. Forcing 60 FPS (`Game.Force60FPS`)
+
+The engine includes an internal frame rate target override that unlocks 60 FPS simulation and rendering without requiring binary patches.
+
+### How to apply:
+Append `Game.Force60FPS = true` at the very end of `pkg_settings.set`:
+
+```hocon
+Game.Force60FPS = true
+```
+
+*(Note: The ReCasted Launcher toggles this automatically when selecting 60 FPS presets or the "Force 60 FPS" setting).*
+
+

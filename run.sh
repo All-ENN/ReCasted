@@ -61,11 +61,17 @@ if [ ! -f "$BOOT_BIN" ]; then
     if [ -d "$ROOT/out/rcps4-build" ]; then
         PREP_OUT="$ROOT/out/rcps4-build"
     fi
-    PREP_PY="$ROOT/rc_prepare.py"
-    if [ ! -f "$PREP_PY" ] && [ -f "$ROOT/tools/rc_prepare.py" ]; then
-        PREP_PY="$ROOT/tools/rc_prepare.py"
+    if [ -f "$ROOT/rc_prepare" ]; then
+        "$ROOT/rc_prepare" "$GAME_DIR" "$PREP_OUT"
+    elif [ -f "$ROOT/out/tools/rc_prepare" ]; then
+        "$ROOT/out/tools/rc_prepare" "$GAME_DIR" "$PREP_OUT"
+    else
+        PREP_PY="$ROOT/rc_prepare.py"
+        if [ ! -f "$PREP_PY" ] && [ -f "$ROOT/tools/rc_prepare.py" ]; then
+            PREP_PY="$ROOT/tools/rc_prepare.py"
+        fi
+        python3 "$PREP_PY" "$GAME_DIR" "$PREP_OUT"
     fi
-    python3 "$PREP_PY" "$GAME_DIR" "$PREP_OUT"
     BOOT_BIN="$PREP_OUT/gamecore.so"
     CONTENT="$PREP_OUT/content.bin"
 fi

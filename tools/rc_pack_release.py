@@ -103,6 +103,12 @@ def build_linux_release(out_dir: Path) -> Path:
     # 1. Core binaries
     whitelist.append((ROOT / "out" / "rcps4-build" / "rcps4-gpu", f"{prefix}/rcps4-gpu"))
     whitelist.append((ROOT / "out" / "gpu" / "librcgpu.so", f"{prefix}/librcgpu.so"))
+    launcher_linux = ROOT / "out" / "launcher" / "recasted-launcher"
+    if launcher_linux.exists():
+        whitelist.append((launcher_linux, f"{prefix}/recasted-launcher"))
+    rc_prepare_linux = ROOT / "out" / "tools" / "rc_prepare"
+    if rc_prepare_linux.exists():
+        whitelist.append((rc_prepare_linux, f"{prefix}/rc_prepare"))
 
     # 2. Bundled shared libraries in lib/
     for lib in sorted(staged_lib.glob("*.so*")):
@@ -142,7 +148,7 @@ def build_linux_release(out_dir: Path) -> Path:
         for src, arc_name, size, digest in manifest:
             tarinfo = tar.gettarinfo(str(src), arcname=arc_name)
             # Standardize permissions
-            if arc_name.endswith(".sh") or arc_name.endswith("rcps4-gpu"):
+            if arc_name.endswith(".sh") or arc_name.endswith("rcps4-gpu") or arc_name.endswith("recasted-launcher") or arc_name.endswith("rc_prepare"):
                 tarinfo.mode = 0o755
             else:
                 tarinfo.mode = 0o644
@@ -176,6 +182,12 @@ def build_windows_release(out_dir: Path) -> Path | None:
 
     # 1. Core Windows executable
     whitelist.append((exe_path, f"{prefix}/rcps4-probe.exe"))
+    launcher_win = win_bin / "recasted-launcher.exe"
+    if launcher_win.exists():
+        whitelist.append((launcher_win, f"{prefix}/recasted-launcher.exe"))
+    rc_prepare_win = ROOT / "out" / "tools" / "rc_prepare.exe"
+    if rc_prepare_win.exists():
+        whitelist.append((rc_prepare_win, f"{prefix}/rc_prepare.exe"))
 
     # 2. Bundled MinGW/SDL3 runtime DLLs
     for dll in sorted(win_bin.glob("*.dll")):

@@ -1,0 +1,51 @@
+#pragma once
+
+#include <string>
+#include <vector>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <atomic>
+#include <filesystem>
+#include "config.h"
+
+namespace rc {
+
+class ProcessManager {
+public:
+    ProcessManager();
+    ~ProcessManager();
+
+    // Generate formatted command string for preview / execution
+    static std::string GenerateCommandLine(const LauncherConfig& config, bool is_windows);
+    static std::map<std::string, std::string> BuildEnvironment(const LauncherConfig& config);
+    static std::string GetDefaultBinaryName(bool is_windows);
+
+    // Launch game with current config
+    bool Launch(const LauncherConfig& config, const std::filesystem::path& base_dir, std::string* error_msg = nullptr);
+    bool IsRunning();
+    void Terminate();
+
+    // Thread-safe log retrieval
+    std::vector<std::string> GetLogs();
+    void ClearLogs();
+    void AppendLog(const std::string& line);
+
+private:
+    std::atomic<bool> is_running_{false};
+    std::mutex log_mutex_;
+    std::vector<std::string> logs_;
+    std::thread reader_thread_;
+
+#if defined(_WIN32)
+    void* process_handle_{nullptr};
+    void* stdout_read_handle_{nullptr};
+#else
+    pid_t child_pid_{-1};
+    int stdout_pipe_fd_{-1};
+#endif
+
+    void ReadPipeLoop();
+};
+
+} // namespace rc

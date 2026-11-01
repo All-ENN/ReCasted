@@ -41,7 +41,9 @@ if not exist "gamecore.so" (
     echo Generating native boot image from game files...
     echo =======================================================
     echo.
-    if exist "rc_prepare.py" (
+    if exist "rc_prepare.exe" (
+        rc_prepare.exe "%GAME_DIR%" .
+    ) else if exist "rc_prepare.py" (
         python rc_prepare.py "%GAME_DIR%" .
     ) else if exist "tools\rc_prepare.py" (
         python tools\rc_prepare.py "%GAME_DIR%" .

@@ -1,0 +1,70 @@
+cmake_minimum_required(VERSION 3.20)
+project(recasted-launcher CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+
+set(LAUNCHER_SOURCES
+    main.cpp
+    ui.cpp
+    ui_theme.cpp
+    config.cpp
+    file_patcher.cpp
+    launcher_process.cpp
+    ${ROOT_DIR}/src/tools/rc_prepare/rc_prepare.cpp
+    ${ROOT_DIR}/libs/imgui/imgui.cpp
+    ${ROOT_DIR}/libs/imgui/imgui_draw.cpp
+    ${ROOT_DIR}/libs/imgui/imgui_tables.cpp
+    ${ROOT_DIR}/libs/imgui/imgui_widgets.cpp
+    ${ROOT_DIR}/libs/imgui/backends/imgui_impl_sdl3.cpp
+    ${ROOT_DIR}/libs/imgui/backends/imgui_impl_sdlrenderer3.cpp
+)
+
+add_executable(recasted-launcher ${LAUNCHER_SOURCES})
+
+target_include_directories(recasted-launcher PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${ROOT_DIR}/libs
+    ${ROOT_DIR}/libs/imgui
+    ${ROOT_DIR}/libs/imgui/backends
+)
+
+if (WIN32)
+    set_target_properties(recasted-launcher PROPERTIES
+        WIN32_EXECUTABLE TRUE
+    )
+    target_link_directories(recasted-launcher PRIVATE
+        /usr/x86_64-w64-mingw32/sys-root/mingw/lib
+    )
+    target_link_libraries(recasted-launcher PRIVATE
+        SDL3
+        ws2_32
+        shlwapi
+    )
+    if (NOT DEFINED CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+        set_target_properties(recasted-launcher PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${ROOT_DIR}/out/windows/bin"
+        )
+    endif()
+
+    if (EXISTS "/usr/x86_64-w64-mingw32/sys-root/mingw/bin/SDL3.dll")
+        add_custom_command(TARGET recasted-launcher POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "/usr/x86_64-w64-mingw32/sys-root/mingw/bin/SDL3.dll"
+            $<TARGET_FILE_DIR:recasted-launcher>
+        )
+    endif()
+else()
+    target_link_libraries(recasted-launcher PRIVATE
+        SDL3
+        pthread
+        dl
+    )
+    if (NOT DEFINED CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+        set_target_properties(recasted-launcher PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${ROOT_DIR}/out/launcher"
+        )
+    endif()
+endif()

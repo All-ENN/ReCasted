@@ -1,0 +1,143 @@
+#include "config.h"
+#include <fstream>
+#include <iostream>
+
+namespace rc {
+
+using nlohmann::json;
+
+void LauncherConfig::ApplyPreset(const std::string& name) {
+    preset = name;
+    if (name == "neo_60") {
+        graphics.resolution_mode = "1440p_neo";
+        graphics.force_60fps = true;
+        graphics.motion_blur = true; // Motion blur ON
+        graphics.disable_bloom = false;
+        graphics.cap_texture_streaming = false;
+        graphics.use_binary_patches = false;
+        graphics.direct_memory_gb = 6;
+    } else if (name == "1080p_60" || name == "p1080_60") {
+        preset = "1080p_60";
+        graphics.resolution_mode = "1080p";
+        graphics.force_60fps = true;
+        graphics.motion_blur = true; // Motion blur ON
+        graphics.disable_bloom = false;
+        graphics.cap_texture_streaming = false;
+        graphics.use_binary_patches = false;
+        graphics.direct_memory_gb = 5;
+    } else if (name == "1080p_30" || name == "vanilla") {
+        preset = "1080p_30";
+        graphics.resolution_mode = "1080p";
+        graphics.force_60fps = false;
+        graphics.motion_blur = true;
+        graphics.disable_bloom = false;
+        graphics.cap_texture_streaming = false;
+        graphics.use_binary_patches = false;
+        graphics.direct_memory_gb = 5;
+    } else if (name == "deck_720") {
+        graphics.resolution_mode = "720p";
+        graphics.force_60fps = true;
+        graphics.motion_blur = true;
+        graphics.disable_bloom = false;
+        graphics.cap_texture_streaming = true;
+        graphics.use_binary_patches = false;
+        graphics.direct_memory_gb = 4;
+    }
+}
+
+LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
+    LauncherConfig cfg;
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        return cfg;
+    }
+
+    try {
+        json j;
+        file >> j;
+
+        if (j.contains("version")) cfg.version = j["version"].get<int>();
+        if (j.contains("game_path")) cfg.game_path = j["game_path"].get<std::string>();
+        if (j.contains("preset")) cfg.preset = j["preset"].get<std::string>();
+
+        if (j.contains("graphics")) {
+            const auto& g = j["graphics"];
+            if (g.contains("resolution_mode")) cfg.graphics.resolution_mode = g["resolution_mode"].get<std::string>();
+            if (g.contains("fullscreen")) cfg.graphics.fullscreen = g["fullscreen"].get<bool>();
+            if (g.contains("force_60fps")) cfg.graphics.force_60fps = g["force_60fps"].get<bool>();
+            if (g.contains("motion_blur")) cfg.graphics.motion_blur = g["motion_blur"].get<bool>();
+            else if (g.contains("disable_motion_blur")) cfg.graphics.motion_blur = !g["disable_motion_blur"].get<bool>();
+            if (g.contains("disable_bloom")) cfg.graphics.disable_bloom = g["disable_bloom"].get<bool>();
+            if (g.contains("cap_texture_streaming")) cfg.graphics.cap_texture_streaming = g["cap_texture_streaming"].get<bool>();
+            if (g.contains("use_binary_patches")) cfg.graphics.use_binary_patches = g["use_binary_patches"].get<bool>();
+            if (g.contains("direct_memory_gb")) cfg.graphics.direct_memory_gb = g["direct_memory_gb"].get<int>();
+        }
+
+        if (j.contains("controls")) {
+            const auto& c = j["controls"];
+            if (c.contains("mouse_look")) cfg.controls.mouse_look = c["mouse_look"].get<bool>();
+            if (c.contains("mouse_sensitivity")) cfg.controls.mouse_sensitivity = c["mouse_sensitivity"].get<float>();
+            if (c.contains("mouse_invert_y")) cfg.controls.mouse_invert_y = c["mouse_invert_y"].get<bool>();
+        }
+
+        if (j.contains("audio")) {
+            const auto& a = j["audio"];
+            if (a.contains("language")) cfg.audio.language = a["language"].get<int>();
+        }
+
+        if (j.contains("manual_override")) {
+            const auto& m = j["manual_override"];
+            if (m.contains("enabled")) cfg.manual_override.enabled = m["enabled"].get<bool>();
+            if (m.contains("custom_command")) cfg.manual_override.custom_command = m["custom_command"].get<std::string>();
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "[LauncherConfig] Failed to parse config JSON: " << e.what() << ", using defaults\n";
+    }
+
+    return cfg;
+}
+
+bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
+    try {
+        json j;
+        j["version"] = version;
+        j["game_path"] = game_path;
+        j["preset"] = preset;
+
+        j["graphics"] = {
+            {"resolution_mode", graphics.resolution_mode},
+            {"fullscreen", graphics.fullscreen},
+            {"force_60fps", graphics.force_60fps},
+            {"motion_blur", graphics.motion_blur},
+            {"disable_bloom", graphics.disable_bloom},
+            {"cap_texture_streaming", graphics.cap_texture_streaming},
+            {"use_binary_patches", graphics.use_binary_patches},
+            {"direct_memory_gb", graphics.direct_memory_gb}
+        };
+
+        j["controls"] = {
+            {"mouse_look", controls.mouse_look},
+            {"mouse_sensitivity", controls.mouse_sensitivity},
+            {"mouse_invert_y", controls.mouse_invert_y}
+        };
+
+        j["audio"] = {
+            {"language", audio.language}
+        };
+
+        j["manual_override"] = {
+            {"enabled", manual_override.enabled},
+            {"custom_command", manual_override.custom_command}
+        };
+
+        std::ofstream file(path);
+        if (!file.is_open()) return false;
+        file << j.dump(2) << std::endl;
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "[LauncherConfig] Failed to save config: " << e.what() << "\n";
+        return false;
+    }
+}
+
+} // namespace rc
