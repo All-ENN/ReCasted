@@ -45,6 +45,7 @@ int ABI attr_setschedparam_mirrored(void* slot, int prio);
 
 uint64_t ABI tsc_frequency();
 int32_t ABI is_neo_mode();
+int32_t ABI has_neo_mode();
 int32_t ABI is_prospero();
 int32_t ABI is_stack(void* addr, void** start, void** end);
 int32_t ABI set_prt_aperture(int32_t id, uint64_t address, uint64_t size);

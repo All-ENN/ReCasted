@@ -213,6 +213,7 @@ const Route kRoutes[] = {
     {"sceKernelWaitEventFlag", (void*)&evf_wait},
     {"sceKernelGetTscFrequency", (void*)&tsc_frequency},
     {"sceKernelIsNeoMode", (void*)&is_neo_mode},
+    {"sceKernelHasNeoMode", (void*)&has_neo_mode},
     {"sceKernelIsProspero", (void*)&is_prospero},
     {"sceKernelIsStack", (void*)&is_stack},
     {"sceKernelSetPrtAperture", (void*)&set_prt_aperture},

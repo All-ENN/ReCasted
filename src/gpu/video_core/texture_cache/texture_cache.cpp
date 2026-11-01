@@ -601,9 +601,26 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {is_compatible ? result_id : ImageId{}, -1, -1};
         }
 
-        // Size and resources are greater, expand the image.
+        // Same type, tile mode, pixel dimensions, and resources:
+        // Guest size is greater purely due to GCN tile padding or slice alignment variation.
+        // Update guest_size to cover the wider range and track pages, reusing the existing image.
         if (image_info.type == cache_image.info.type &&
-            image_info.resources > cache_image.info.resources) {
+            image_info.tile_mode == cache_image.info.tile_mode &&
+            image_info.size == cache_image.info.size &&
+            image_info.pitch == cache_image.info.pitch &&
+            image_info.pixel_format == cache_image.info.pixel_format &&
+            image_info.resources == cache_image.info.resources) {
+            cache_image.info.guest_size =
+                std::max(cache_image.info.guest_size, image_info.guest_size);
+            TrackImage(cache_image_id);
+            auto result_id = merged_image_id ? merged_image_id : cache_image_id;
+            return {result_id, -1, -1};
+        }
+
+        // Size and/or resources are greater, expand the image.
+        if (image_info.type == cache_image.info.type &&
+            (image_info.resources > cache_image.info.resources ||
+             image_info.guest_size > cache_image.info.guest_size)) {
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
@@ -731,7 +748,9 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                   merged_image_id.index, static_cast<int>(binding), gc_tick,
                   gc_tick - cache_image.gc_tick_accessed_last);
 
-        UNREACHABLE_MSG("Encountered unresolvable image overlap with equal memory address.");
+        LOG_WARNING(Render_Vulkan,
+                    "Encountered unresolvable image overlap with equal memory address, attempting fallback ExpandImage.");
+        return {ExpandImage(image_info, cache_image_id), -1, -1};
     }
 
     // Right overlap, the image requested is a possible subresource of the image from cache.

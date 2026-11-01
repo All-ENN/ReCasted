@@ -30,8 +30,33 @@ public:
 
     s32 GetGpuId() { static const auto value = s32(Number("RC_GPU_ID", "BB_GPU_ID", -1)); return value; }
     std::filesystem::path GetSysModulesDir() { return ""; }
-    u32 GetInternalScreenWidth() { static const auto value = u32(Number("RC_INTERNAL_WIDTH", "BB_INTERNAL_WIDTH", 1280)); return value; }
-    u32 GetInternalScreenHeight() { static const auto value = u32(Number("RC_INTERNAL_HEIGHT", "BB_INTERNAL_HEIGHT", 720)); return value; }
+    bool IsNeo() {
+        static const auto value = [] {
+            const char* v = std::getenv("RC_NEO_MODE");
+            return v && v[0] != '0';
+        }();
+        return value;
+    }
+    u32 GetInternalScreenWidth() {
+        static const auto value = [] {
+            const char* v = std::getenv("RC_INTERNAL_WIDTH");
+            if (!v) v = std::getenv("BB_INTERNAL_WIDTH");
+            if (v) return u32(std::strtol(v, nullptr, 10));
+            const char* neo = std::getenv("RC_NEO_MODE");
+            return (neo && neo[0] != '0') ? 3840u : 1920u;
+        }();
+        return value;
+    }
+    u32 GetInternalScreenHeight() {
+        static const auto value = [] {
+            const char* v = std::getenv("RC_INTERNAL_HEIGHT");
+            if (!v) v = std::getenv("BB_INTERNAL_HEIGHT");
+            if (v) return u32(std::strtol(v, nullptr, 10));
+            const char* neo = std::getenv("RC_NEO_MODE");
+            return (neo && neo[0] != '0') ? 2160u : 1080u;
+        }();
+        return value;
+    }
     std::string GetPresentMode() {
         const char* v = std::getenv("RC_PRESENT_MODE");
         if (!v) v = std::getenv("BB_PRESENT_MODE");

@@ -353,6 +353,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     vk::ImageView image_view = image.FindViewHandle(view_info);
     const vk::Extent2D image_size = {image.info.size.width, image.info.size.height};
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
+    static uint32_t last_w = 0, last_h = 0;
+    if (image_size.width != last_w || image_size.height != last_h) {
+        last_w = image_size.width;
+        last_h = image_size.height;
+        printf("[VK Presenter] Game swapchain image resolution: %ux%u (aspect: %.3f)\n",
+               last_w, last_h, static_cast<double>(expected_ratio));
+        fflush(stdout);
+    }
 
     runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
                     vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);

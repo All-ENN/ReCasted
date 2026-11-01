@@ -292,6 +292,13 @@ s32 PS4_SYSV_ABI sceVideoOutGetResolutionStatus(s32 handle, SceVideoOutResolutio
     }
 
     *status = port->resolution;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        printf("[VideoOut] sceVideoOutGetResolutionStatus: display %ux%u (pane %ux%u)\n",
+               status->full_width, status->full_height, status->pane_width, status->pane_height);
+        fflush(stdout);
+    }
     return ORBIS_OK;
 }
 

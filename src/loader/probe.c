@@ -1057,12 +1057,13 @@ int main(int argc, char **argv) {
 #endif
     if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
     check_cpu();
-    int cpu_only = 0, strict_imports = 0;
+    int cpu_only = 0, strict_imports = 0, no_patches = 0;
     unsigned timeout_seconds = 10;
     const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
         else if (!strcmp(argv[i], "--strict-imports")) strict_imports = 1;
+        else if (!strcmp(argv[i], "--no-patches")) no_patches = 1;
         else if (!strcmp(argv[i], "--content-profile") && i+1<argc) content_profile=argv[++i];
         else if (!strcmp(argv[i], "--app0") && i+1<argc) app0=argv[++i];
         else if (!strcmp(argv[i], "--user") && i+1<argc) user_dir=argv[++i];
@@ -1070,8 +1071,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--timeout") && i+1<argc) timeout_seconds=(unsigned)strtoul(argv[++i],NULL,10);
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
     }
+    const char *no_patch_env = getenv("RC_NO_PATCHES");
+    if (no_patch_env && no_patch_env[0] != '0') no_patches = 1;
+    if (patch_file && (!strcmp(patch_file, "none") || !strcmp(patch_file, "off"))) no_patches = 1;
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only\n", argv[0]);
+        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--no-patches] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only\n", argv[0]);
         return 1;
     }
     if (content_profile) {
@@ -1271,7 +1275,11 @@ int main(int argc, char **argv) {
         }
         memcpy(image + relocs[i].target, &value, 8);
     }
-    if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+    if (patch_file && !no_patches) {
+        apply_patches(patch_file, segments, ns, relocs, nr);
+    } else if (no_patches) {
+        printf("Patches disabled (--no-patches or RC_NO_PATCHES set); running clean unpatched binary.\n");
+    }
     if (!cpu_only) bbgpu_patch_image(image, size);
     patch_sse4a(image, size, segments, ns, sse4a_trampolines, sse4a_tramp_cap);
     patch_red_zones(image, size, rz_trampolines, rz_tramp_cap);

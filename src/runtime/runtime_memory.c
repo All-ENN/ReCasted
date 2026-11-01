@@ -23,15 +23,19 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
-/* sceKernelGetDirectMemorySize on retail PS4: 5056 MiB. BB_DMEM_MB raises it (the resolution
- * patches above 1080p need about 4 GiB more; run.sh sets it). */
+int rcps4_is_neo_mode(void);
+/* sceKernelGetDirectMemorySize on retail PS4: 5056 MiB (base) / 6144 MiB (Neo).
+ * RC_DMEM_MB raises it. */
 static uint64_t pool_size_bytes(void) {
     static uint64_t size;
     if (!size) {
         const char *env = getenv("RC_DMEM_MB");
         if (!env) env = getenv("BB_DMEM_MB");
         uint64_t mb = env ? strtoull(env, NULL, 10) : 0;
-        if (mb < 5056 || mb > 16384) mb = 5056;
+        uint64_t base_mb = rcps4_is_neo_mode() ? 6144 : 5056;
+        if (mb < base_mb || mb > 16384) mb = base_mb;
+        printf("[Memory] Direct memory pool: %" PRIu64 " MiB (Neo mode: %d)\n", mb, rcps4_is_neo_mode());
+        fflush(stdout);
         size = mb * 1024 * 1024;
     }
     return size;

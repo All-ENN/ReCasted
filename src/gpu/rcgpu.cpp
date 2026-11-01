@@ -202,7 +202,17 @@ u64 PS4_SYSV_ABI sceKernelReadTsc() { return Common::FencedRDTSC(); }
 u64 PS4_SYSV_ABI sceKernelGetProcessTime() { return runtime_process_time_us(); }
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() { return runtime_process_time_counter(); }
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() { return 1'000'000'000; }
-s32 PS4_SYSV_ABI sceKernelIsNeoMode() { return 0; }
+s32 PS4_SYSV_ABI sceKernelIsNeoMode() {
+    static s32 cached = -1;
+    if (cached < 0) {
+        const char* e = getenv("RC_NEO_MODE");
+        cached = (e && e[0] != '0') ? 1 : 0;
+        printf("[RC GPU] sceKernelIsNeoMode -> %d\n", cached);
+        fflush(stdout);
+    }
+    return cached;
+}
+s32 PS4_SYSV_ABI sceKernelHasNeoMode() { return sceKernelIsNeoMode(); }
 s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
     if (!ver) return ORBIS_KERNEL_ERROR_EINVAL;
     *ver = s32(g_sdk_version);

@@ -89,11 +89,16 @@ fi
 
 shift $(( $# > 0 ? 1 : 0 )) || true
 
+PATCH_ARG=("--patches" "$PATCHES")
+if [ "${RC_NO_PATCHES:-0}" = "1" ]; then
+    PATCH_ARG=("--no-patches")
+fi
+
 CMD=("$BIN" \
     "$BOOT_BIN" \
     --app0 "$GAME_DIR" \
     --content-profile "$CONTENT" \
-    --patches "$PATCHES" \
+    "${PATCH_ARG[@]}" \
     --timeout 0 "$@")
 
 if [ "${MANGOHUD:-0}" = "1" ]; then

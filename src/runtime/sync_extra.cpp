@@ -568,7 +568,22 @@ uint64_t ABI tsc_frequency() {
 }
 
 int32_t ABI is_neo_mode() {
-    return 0; // base title, no Pro modes
+    static int cached = -1;
+    if (cached < 0) {
+        const char* e = getenv("RC_NEO_MODE");
+        cached = (e && e[0] != '0') ? 1 : 0;
+        printf("[RC Runtime] sceKernelIsNeoMode -> %d\n", cached);
+        fflush(stdout);
+    }
+    return cached;
+}
+
+int32_t ABI has_neo_mode() {
+    return is_neo_mode();
+}
+
+extern "C" int rcps4_is_neo_mode() {
+    return is_neo_mode();
 }
 
 int32_t ABI is_prospero() {

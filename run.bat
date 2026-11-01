@@ -72,7 +72,10 @@ echo Launching game from: %GAME_DIR%
 echo -------------------------------------------------------
 echo.
 
-rcps4-probe.exe gamecore.so --app0 "%GAME_DIR%" --content-profile content.bin --patches patches.bin --user user --timeout 0
+set "PATCH_ARG=--patches patches.bin"
+if "%RC_NO_PATCHES%"=="1" set "PATCH_ARG=--no-patches"
+
+rcps4-probe.exe gamecore.so --app0 "%GAME_DIR%" --content-profile content.bin %PATCH_ARG% --user user --timeout 0 %*
 
 echo.
 echo -------------------------------------------------------
