@@ -55,7 +55,8 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/resolve_stub.cpp "$ROOT"/src/runtime/resolve_adapt.cpp \
          "$ROOT"/src/runtime/stub_extra.cpp "$ROOT"/src/runtime/playgo.cpp \
          "$ROOT"/src/runtime/resolve_chain.cpp "$ROOT"/src/runtime/posix_file.cpp \
-         "$ROOT"/src/runtime/sync_extra.cpp "$ROOT"/src/runtime/trace_gpu.cpp; do cxxob "$s"; done
+         "$ROOT"/src/runtime/sync_extra.cpp "$ROOT"/src/runtime/trace_gpu.cpp \
+         "$ROOT"/src/loader/redzone_aot.cpp; do cxxob "$s"; done
 # rcps4: dispatch refill MUST use /usr/include (v341), the same headers
 # librcgpu was built with (its CMake found system FindVulkan despite
 # CMAKE_PREFIX_PATH; /usr/local v365 would mismatch DispatchLoaderDynamic's

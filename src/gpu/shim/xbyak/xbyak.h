@@ -398,8 +398,9 @@ struct SystemInfo {
 inline size_t getPageSize()
 {
 #ifdef _WIN32
-	static const SystemInfo si;
-	return si.info.dwPageSize;
+	SYSTEM_INFO si;
+	GetSystemInfo(&si);
+	return si.dwPageSize;
 #else
 #ifdef __GNUC__
 	static const long pageSize = sysconf(_SC_PAGESIZE);

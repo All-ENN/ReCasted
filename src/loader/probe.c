@@ -530,21 +530,18 @@ static void patch_sse4a(unsigned char *image, size_t size, Segment *segments, ui
     printf("AOT SSE4a patching complete: %llu instructions patched, %zu bytes trampolines generated\n",
            patch_count, tramp_offset);
 }
-#include "redzone_table.inc"
+#include "redzone_aot.h"
 
-/* rcps4: System V AMD64 Red Zone protector for Windows.
+/* rcps4: Ahead-Of-Time System V AMD64 Red Zone protector for Windows.
  * On Windows x64, OS exception dispatch (KiUserExceptionDispatch) does not respect
- * the SysV 128-byte red zone below RSP. If a leaf function writes to GPU-tracked
- * memory ([rbx]), the resulting page fault saves CONTEXT over [rsp-0x8..-0x20],
+ * the SysV 128-byte red zone below RSP. If a leaf function reads or writes GPU-tracked
+ * memory, the resulting page fault saves CONTEXT over [rsp-0x8..-0x20],
  * corrupting local pointers.
- * This patch wraps vulnerable guest stores with:
- *   lea rsp, [rsp - 0x80]  ; shift RSP below red zone
- *   <original store>
- *   lea rsp, [rsp + 0x80]  ; restore RSP
- *   jmp <continuation>
- * If a page fault occurs during the store, Windows writes CONTEXT below the lowered
- * RSP, leaving the real red zone completely intact. */
+ * Ahead-Of-Time analysis (shadPS4 PR #4802) decodes functions via DWARF .eh_frame_hdr,
+ * traces Red Zone liveness with Zydis disassembler, and redirects vulnerable memory
+ * operations through red-zone-safe trampolines. */
 static void patch_red_zones(unsigned char *image, size_t size,
+                            const Segment *segments, uint64_t ns,
                             unsigned char *tramp_buf, size_t tramp_cap) {
     int enabled = 0;
 #ifdef _WIN32
@@ -560,110 +557,18 @@ static void patch_red_zones(unsigned char *image, size_t size,
         return;
     }
 
-    if (sizeof(rcps4_redzone_data) < 16 || memcmp(rcps4_redzone_data, "RCREDZN1", 8) != 0) {
-        printf("Red zone protection: no valid embedded table found.\n");
-        return;
-    }
-
-    uint32_t count = 0, version = 0;
-    memcpy(&count, rcps4_redzone_data + 8, 4);
-    memcpy(&version, rcps4_redzone_data + 12, 4);
-
-    static const unsigned char LEA_DOWN[5] = { 0x48, 0x8d, 0x64, 0x24, 0x80 };
-    static const unsigned char LEA_UP[8]   = { 0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00 };
-
-    size_t tramp_offset = 0;
-    uint32_t applied = 0, skipped_bytes = 0, skipped_e9 = 0;
-    const unsigned char *p = rcps4_redzone_data + 16;
-    const unsigned char *end = rcps4_redzone_data + sizeof(rcps4_redzone_data);
-
-    for (uint32_t i = 0; i < count && p + 8 <= end; ++i) {
-        uint32_t offset = 0;
-        uint16_t orig_len = 0, num_lens = 0;
-        memcpy(&offset, p, 4); p += 4;
-        memcpy(&orig_len, p, 2); p += 2;
-        memcpy(&num_lens, p, 2); p += 2;
-
-        if (p + num_lens + orig_len > end) break;
-        const int8_t *lens = (const int8_t *)p; p += num_lens;
-        const unsigned char *orig = p; p += orig_len;
-
-        if (offset + orig_len > size) continue;
-
-        /* If already patched with jmp rel32 (e.g. offline prepare) */
-        if (image[offset] == 0xe9) {
-            skipped_e9++;
-            continue;
-        }
-
-        /* Check original bytes match eboot */
-        if (memcmp(image + offset, orig, orig_len) != 0) {
-            skipped_bytes++;
-            continue;
-        }
-
-        /* Estimate trampoline space needed */
-        size_t needed = 0;
-        for (uint16_t j = 0; j < num_lens; ++j) {
-            int len = lens[j];
-            int abs_l = len < 0 ? -len : len;
-            needed += (size_t)abs_l + (len < 0 ? (sizeof(LEA_DOWN) + sizeof(LEA_UP)) : 0);
-        }
-        needed += 5; /* jmp rel32 */
-        needed += (-needed) & 15; /* 16-byte alignment */
-
-        if (tramp_offset + needed > tramp_cap) {
-            fail("Red zone trampoline buffer exhausted");
-        }
-
-        unsigned char *t = tramp_buf + tramp_offset;
-        unsigned char *out = t;
-        size_t pos = 0;
-
-        for (uint16_t j = 0; j < num_lens; ++j) {
-            int len = lens[j];
-            int abs_l = len < 0 ? -len : len;
-            if (len < 0) {
-                memcpy(out, LEA_DOWN, sizeof(LEA_DOWN)); out += sizeof(LEA_DOWN);
-                memcpy(out, orig + pos, abs_l); out += abs_l;
-                memcpy(out, LEA_UP, sizeof(LEA_UP)); out += sizeof(LEA_UP);
-            } else {
-                memcpy(out, orig + pos, abs_l); out += abs_l;
+    for (uint64_t s = 0; s < ns; ++s) {
+        if (segments[s].flags & 1) {
+            uint64_t seg_addr = segments[s].address;
+            uint64_t seg_size = segments[s].size;
+            printf("Red zone protection: analyzing executable segment +0x%llx (size: 0x%llx)...\n",
+                   (unsigned long long)seg_addr, (unsigned long long)seg_size);
+            if (!aot_patch_redzone(image, size, seg_addr, seg_size, tramp_buf, tramp_cap)) {
+                fprintf(stderr, "Red zone protection: AOT analysis failed for segment +0x%llx\n",
+                        (unsigned long long)seg_addr);
             }
-            pos += abs_l;
         }
-
-        /* jmp back to image + offset + orig_len */
-        uintptr_t ret_addr = (uintptr_t)(image + offset + orig_len);
-        uintptr_t curr_jmp = (uintptr_t)out;
-        int64_t rel_ret = (int64_t)ret_addr - (int64_t)(curr_jmp + 5);
-        if (rel_ret < INT32_MIN || rel_ret > INT32_MAX) {
-            fail("Red zone trampoline return jump out of 32-bit range");
-        }
-        int32_t rel_ret32 = (int32_t)rel_ret;
-        *out++ = 0xe9;
-        memcpy(out, &rel_ret32, 4); out += 4;
-
-        while ((out - t) & 15) *out++ = 0xcc;
-        tramp_offset += (out - t);
-
-        /* Rewrite original instruction at image + offset */
-        uintptr_t t_addr = (uintptr_t)t;
-        uintptr_t site_addr = (uintptr_t)(image + offset);
-        int64_t rel_to_tramp = (int64_t)t_addr - (int64_t)(site_addr + 5);
-        if (rel_to_tramp < INT32_MIN || rel_to_tramp > INT32_MAX) {
-            fail("Red zone trampoline entry jump out of 32-bit range");
-        }
-        int32_t rel_patch = (int32_t)rel_to_tramp;
-        image[offset] = 0xe9;
-        memcpy(image + offset + 1, &rel_patch, 4);
-        memset(image + offset + 5, 0xcc, orig_len - 5);
-
-        applied++;
     }
-
-    printf("Red zone protection: %u / %u sites protected (%zu bytes trampolines, %u skipped offline, %u mismatches).\n",
-           applied, count, tramp_offset, skipped_e9, skipped_bytes);
 }
 #ifdef _WIN32
 static void describe_address(char *out, size_t size, uintptr_t address) {
@@ -1233,7 +1138,7 @@ int main(int argc, char **argv) {
     load_init_meta(argv[1]); /* rcps4: rcps4-link.json next to the boot file */
     size_t sse4a_tramp_cap = page_size;
     unsigned char *sse4a_trampolines = allocate_near(image, sse4a_tramp_cap);
-    size_t rz_tramp_cap = 64 * 1024;
+    size_t rz_tramp_cap = 8 * 1024 * 1024; /* 8 MiB for AOT Red Zone trampolines */
     unsigned char *rz_trampolines = allocate_near(image, rz_tramp_cap);
     if (!cpu_only) {
         /* rcps4: SFO overrides this; Ratchet & Clank is only the fallback. */
@@ -1290,7 +1195,7 @@ int main(int argc, char **argv) {
     }
     if (!cpu_only) bbgpu_patch_image(image, size);
     patch_sse4a(image, size, segments, ns, sse4a_trampolines, sse4a_tramp_cap);
-    patch_red_zones(image, size, rz_trampolines, rz_tramp_cap);
+    patch_red_zones(image, size, segments, ns, rz_trampolines, rz_tramp_cap);
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif

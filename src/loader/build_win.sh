@@ -69,7 +69,8 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/stub_extra.cpp "$ROOT"/src/runtime/playgo.cpp \
          "$ROOT"/src/runtime/resolve_chain.cpp "$ROOT"/src/runtime/posix_file.cpp \
          "$ROOT"/src/runtime/sync_extra.cpp "$ROOT"/src/runtime/trace_gpu.cpp \
-         "$ROOT"/src/runtime/dispatch_refill.cpp; do cxxob "$s"; done
+         "$ROOT"/src/runtime/dispatch_refill.cpp \
+         "$ROOT"/src/loader/redzone_aot.cpp; do cxxob "$s"; done
 
 echo "== Linking rcps4-probe.exe =="
 # Linker options:
@@ -77,6 +78,7 @@ echo "== Linking rcps4-probe.exe =="
 # -Xlinker --stack -Xlinker 67108864,67108864: 64 MiB reserved AND committed stack.
 $CXX -pthread \
     -Wl,--disable-high-entropy-va -Xlinker --stack -Xlinker 67108864,67108864 \
+    -Wl,--allow-multiple-definition \
     -mconsole -Wl,-subsystem,console \
     "$BUILD_TMP"/objs/*.o "$BUILD_TMP/libatrac9.a" \
     "$ROOT/out/windows/gpu/librcgpu.a" \
