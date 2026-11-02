@@ -15,6 +15,7 @@
 #include <setjmp.h>
 #include <errno.h>
 #include <unistd.h>
+#include <xmmintrin.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -106,6 +107,14 @@ static void attach(GuestThread *t) {
     tcb[2]=(uint64_t)(uintptr_t)t;           /* tcb_thread */
     t->tls_block=block; t->tcb=tcb;
     set_gs(tcb);
+
+    /* Set MXCSR and FPUCW registers to Orbis OS values (FTZ=1, DAZ=1) */
+    _mm_setcsr(0x9fc0);
+#if defined(__x86_64__) || defined(_M_X64)
+    uint16_t fpucw = 0x037f;
+    __asm__ __volatile__("fldcw %0" : : "m"(fpucw));
+#endif
+
     current=t;
 }
 static GuestThread *new_thread(void) {

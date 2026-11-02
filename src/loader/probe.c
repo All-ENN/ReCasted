@@ -20,6 +20,7 @@
 #include <sched.h>
 #include <inttypes.h>
 #include <cpuid.h>
+#include <xmmintrin.h>
 #include "runtime.h"
 #include "gpu/bbgpu.h"
 /* rcps4: our resolve chain (delta -> stock runtime -> bbgpu), C linkage. */
@@ -1031,6 +1032,13 @@ static void cleanup_timer(void) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+
+    /* Set MXCSR and FPUCW registers to Orbis OS values (FTZ=1, DAZ=1) */
+    _mm_setcsr(0x9fc0);
+#if defined(__x86_64__) || defined(_M_X64)
+    uint16_t fpucw = 0x037f;
+    __asm__ __volatile__("fldcw %0" : : "m"(fpucw));
+#endif
 #ifdef _WIN32
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         freopen("CONOUT$", "w", stdout);
