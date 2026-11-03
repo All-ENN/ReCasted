@@ -38,6 +38,11 @@ typedef struct ThreadAttr {
     struct ThreadAttr *next;
 } ThreadAttr;
 typedef struct GuestThread {
+    /* Orbis pthread objects begin with a 32-bit thread id.
+     * Guest code can read this field directly from pthread_t immediately
+     * after pthread_create_name_np returns (e.g. movslq (%rax), %rax). */
+    int32_t tid;
+    uint32_t tid_pad;
     /* Guest-visible TCB is allocated separately; this is the ScePthread handle. */
     uint64_t *tcb;
     unsigned char *tls_block;
@@ -65,6 +70,7 @@ static _Thread_local GuestThread *current;
 static _Thread_local int32_t guest_errno;
 static const unsigned char *tls_template;
 static uint64_t tls_filesz, tls_memsz, tls_align=16;
+static uint32_t next_tid = 1;
 static size_t created, joined_count, exited;
 
 void runtime_set_main_tls(const void *data,uint64_t filesz,uint64_t memsz,uint64_t align) {
@@ -120,6 +126,7 @@ static void attach(GuestThread *t) {
 static GuestThread *new_thread(void) {
     GuestThread *t=calloc(1,sizeof(*t));
     if (!t) return NULL;
+    t->tid = (int32_t)__atomic_add_fetch(&next_tid, 1, __ATOMIC_RELAXED);
     t->attr=(ThreadAttr){.magic=ATTR_MAGIC,.policy=1,.prio=DEFAULT_PRIO,.stack=DEFAULT_STACK,.affinity=0x7f};
     return t;
 }

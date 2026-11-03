@@ -33,7 +33,7 @@ int32_t create_await_attach(int32_t r, void** out) {
     if (r != 0 || !out || !*out) {
         return r;
     }
-    void* const* tcb = (void* const*)*out; // GuestThread.tcb, first word
+    void* const* tcb = (void* const*)*out + 1; // GuestThread.tcb, second word (after 32-bit tid + pad)
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     while (__atomic_load_n(tcb, __ATOMIC_ACQUIRE) == nullptr) {

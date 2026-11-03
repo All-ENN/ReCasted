@@ -666,6 +666,7 @@ std::optional<std::vector<uintptr_t>> ResolveBoundedJumpTable(
     constexpr size_t MaxPatternInstructions = 64;
     std::optional<size_t> table_size;
     std::optional<uintptr_t> guarded_path_start;
+    bool is_inverted = false;
     auto cursor = load;
     for (size_t count = 0; count < MaxPatternInstructions; ++count) {
         cursor = previous_contiguous(cursor);
@@ -690,12 +691,21 @@ std::optional<std::vector<uintptr_t>> ResolveBoundedJumpTable(
             }
             if (bounds_branch->second.instruction.mnemonic == ZYDIS_MNEMONIC_JNBE) {
                 table_size = static_cast<size_t>(bound) + 1;
+                guarded_path_start = next_address + bounds_branch->second.instruction.length;
             } else if (bounds_branch->second.instruction.mnemonic == ZYDIS_MNEMONIC_JNB) {
                 table_size = static_cast<size_t>(bound);
+                guarded_path_start = next_address + bounds_branch->second.instruction.length;
+            } else if (bounds_branch->second.instruction.mnemonic == ZYDIS_MNEMONIC_JBE) {
+                table_size = static_cast<size_t>(bound) + 1;
+                guarded_path_start = GetRelativeTarget(bounds_branch->second);
+                is_inverted = true;
+            } else if (bounds_branch->second.instruction.mnemonic == ZYDIS_MNEMONIC_JB) {
+                table_size = static_cast<size_t>(bound);
+                guarded_path_start = GetRelativeTarget(bounds_branch->second);
+                is_inverted = true;
             } else {
                 return std::nullopt;
             }
-            guarded_path_start = next_address + bounds_branch->second.instruction.length;
             break;
         }
         if (WritesRegister(decoded, index_reg)) {
@@ -703,10 +713,57 @@ std::optional<std::vector<uintptr_t>> ResolveBoundedJumpTable(
         }
     }
     if (!table_size) {
+        // Fallback for inverted jump tables:
+        // When the compiler places the table setup out-of-line:
+        //   cmp index, max
+        //   jbe table_setup
+        //   <default block>
+        //   table_setup:
+        //     lea table, %reg
+        //     movsxd (%reg, index, 4), %target
+        //     add %reg, %target
+        //     jmp %target
+        for (const auto& [addr, decoded] : function.instructions) {
+            if (addr >= branch_address) break;
+            if (decoded.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
+                uintptr_t target = GetRelativeTarget(decoded);
+                if (target <= load->first && (load->first - target) <= 64) {
+                    auto it = function.instructions.find(addr);
+                    if (it != function.instructions.begin()) {
+                        auto prev = std::prev(it);
+                        const auto& cmp_dec = prev->second;
+                        if (cmp_dec.instruction.mnemonic == ZYDIS_MNEMONIC_CMP &&
+                            cmp_dec.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                            IsSameRegister(cmp_dec.operands[0].reg.value, index_reg) &&
+                            cmp_dec.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                            const s64 bound = cmp_dec.operands[1].imm.is_signed
+                                                  ? cmp_dec.operands[1].imm.value.s
+                                                  : static_cast<s64>(cmp_dec.operands[1].imm.value.u);
+                            if (bound >= 0) {
+                                if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_JBE) {
+                                    table_size = static_cast<size_t>(bound) + 1;
+                                    guarded_path_start = target;
+                                    is_inverted = true;
+                                    break;
+                                } else if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_JB) {
+                                    table_size = static_cast<size_t>(bound);
+                                    guarded_path_start = target;
+                                    is_inverted = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!table_size) {
         return std::nullopt;
     }
     if (std::ranges::any_of(function.branch_targets, [&](uintptr_t target) {
-            return target >= *guarded_path_start && target <= branch_address;
+            return is_inverted ? (target > *guarded_path_start && target <= branch_address)
+                               : (target >= *guarded_path_start && target <= branch_address);
         })) {
         return std::nullopt;
     }
