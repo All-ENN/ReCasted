@@ -132,7 +132,7 @@ public:
     bool IsSpecFpCache() { return true; }
     bool IsDynStateMemo() { return true; }
     bool IsRuntimeInfoStampGate() { return true; }
-    bool IsOccludeAll() { return false; }
+    bool IsOccludeAll() { static const auto value = Flag("RC_OCCLUDE_ALL", nullptr, false); return value; }
     u32 GetFlushDrawInterval() { return 384; }
     bool IsPipelineKeyStampReuse() { return true; }
     bool IsShaderParamsMemo() { return true; }
