@@ -257,13 +257,43 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     fflush(NULL);
     _exit(20); /* no destructors: GPU, audio and guest threads are still running */
 }
-#ifndef _WIN32
-/* enter_on_stack(entry, arg0, arg1, stack_top): call entry(arg0,arg1) on a new stack. */void enter_on_stack(void *entry, void *arg0, void *arg1, void *top);
+/* enter_on_stack(entry, arg0, arg1, stack_top): call entry(arg0,arg1) on a new stack. */
+void ABI enter_on_stack(void *entry, void *arg0, void *arg1, void *top);
 __asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
-        " push %rbp\n mov %rsp,%rbp\n and $-16,%rcx\n mov %rcx,%rsp\n"
-        " mov %rdi,%rax\n mov %rsi,%rdi\n mov %rdx,%rsi\n call *%rax\n"
-        " mov %rbp,%rsp\n pop %rbp\n ret\n");
+        " push %rbp\n"
+        " push %r12\n"
+        " push %r13\n"
+#ifdef _WIN32
+        " push %r14\n"
+        " push %r15\n"
+        " mov %gs:0x08, %r14\n"
+        " mov %gs:0x10, %r15\n"
+        " mov $-1, %rax\n"
+        " mov %rax, %gs:0x08\n"
+        " xor %rax, %rax\n"
+        " mov %rax, %gs:0x10\n"
 #endif
+        " mov %rsp, %r12\n"
+        " mov %rbp, %r13\n"
+        " and $-64, %rcx\n"
+        " mov %rcx, %rsp\n"
+        " mov %rcx, %rbp\n"
+        " mov %rdi, %rax\n"
+        " mov %rsi, %rdi\n"
+        " mov %rdx, %rsi\n"
+        " call *%rax\n"
+        " mov %r13, %rbp\n"
+        " mov %r12, %rsp\n"
+#ifdef _WIN32
+        " mov %r14, %gs:0x08\n"
+        " mov %r15, %gs:0x10\n"
+        " pop %r15\n"
+        " pop %r14\n"
+#endif
+        " pop %r13\n"
+        " pop %r12\n"
+        " pop %rbp\n"
+        " ret\n");
 static ABI void guest_exit(void) { puts("Runtime: process finalizer callback reached"); }
 #ifndef _WIN32
 /* rcps4: AMD SSE4a (EXTRQ/INSERTQ) emulation for non-AMD hosts. The PS4's
@@ -1262,15 +1292,12 @@ int main(int argc, char **argv) {
 #endif
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
-#ifdef _WIN32
-    typedef void (ABI *Entry)(void *, void (ABI *)(void));
-    ((Entry)(image + entry))(&params, guest_exit);
-#else
-    /* The guest main thread runs on a stack below 1 TiB like PS4 stacks. */
+    /* The guest main thread runs on a zeroed stack below 1 TiB like PS4 stacks. */
     enum { MAIN_STACK=8*1024*1024 };
     unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
     if (!stack) fail("cannot allocate guest main stack");
+    memset(stack, 0, MAIN_STACK);
+    printf("rcps4: main thread guest stack at %p (size %u MB)\n", stack, (unsigned)(MAIN_STACK / (1024*1024)));
     enter_on_stack(image+entry,&params,(void *)guest_exit,stack+MAIN_STACK-64);
-#endif
     fail("entry unexpectedly returned");
 }

@@ -52,6 +52,8 @@ typedef struct GuestThread {
     ThreadAttr attr;
     char name[32];
     int detached, finished, joined, host_owned;
+    void *guest_stack;
+    size_t guest_stack_size;
 #ifdef _WIN32
     rc_jmp_buf exit_jump; /* no SEH unwinding through guest frames */
 #else
@@ -274,6 +276,40 @@ static void set_host_name(const char *name) {
 #define exit_setjmp(t) setjmp((t)->exit_jump)
 #define exit_longjmp(t) longjmp((t)->exit_jump,1)
 #endif
+/* _runOnAnotherStack(arg, func, stack_top): switches rsp/rbp to stack_top and invokes func(arg).
+ * On Windows, also widens TEB StackBase/StackLimit to allow the guest stack. */
+void *ABI _runOnAnotherStack(void *arg, GuestEntry func, void *stack_top);
+__asm__(".text\n.globl _runOnAnotherStack\n_runOnAnotherStack:\n"
+        " push %r12\n"
+        " push %r13\n"
+#ifdef _WIN32
+        " push %r14\n"
+        " push %r15\n"
+        " mov %gs:0x08, %r14\n"
+        " mov %gs:0x10, %r15\n"
+        " mov $-1, %rcx\n"
+        " mov %rcx, %gs:0x08\n"
+        " xor %rcx, %rcx\n"
+        " mov %rcx, %gs:0x10\n"
+#endif
+        " mov %rsp, %r12\n"
+        " mov %rbp, %r13\n"
+        " and $-64, %rdx\n"
+        " mov %rdx, %rsp\n"
+        " mov %rdx, %rbp\n"
+        " call *%rsi\n"
+        " mov %r13, %rbp\n"
+        " mov %r12, %rsp\n"
+#ifdef _WIN32
+        " mov %r14, %gs:0x08\n"
+        " mov %r15, %gs:0x10\n"
+        " pop %r15\n"
+        " pop %r14\n"
+#endif
+        " pop %r13\n"
+        " pop %r12\n"
+        " ret\n");
+
 static void *host_start(void *p) {
     GuestThread *t=p;
 #ifdef _WIN32
@@ -285,7 +321,23 @@ static void *host_start(void *p) {
 #endif
     attach(t);
     set_host_name(t->name);
-    if (!exit_setjmp(t)) t->result=t->entry(t->argument);
+    if (!exit_setjmp(t)) {
+#ifdef _WIN32
+        if (t->guest_stack) {
+            void *top = (char *)t->guest_stack + t->guest_stack_size - 64;
+            t->result = _runOnAnotherStack(t->argument, t->entry, top);
+        } else {
+            t->result = t->entry(t->argument);
+        }
+#else
+        t->result = t->entry(t->argument);
+#endif
+    }
+#ifdef _WIN32
+    if (stack_low && stack_high) {
+        __asm__ __volatile__("movq %0, %%gs:0x08\nmovq %1, %%gs:0x10" : : "r"(stack_high), "r"(stack_low) : "memory");
+    }
+#endif
     runtime_thread_keys_cleanup();
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
     return t->result;
@@ -304,12 +356,15 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     uint64_t stack=t->attr.stack<MIN_STACK ? MIN_STACK : t->attr.stack;
     /* Stacks below 1 TiB as on PS4; guest code may pack stack addresses. */
     size_t stack_bytes=(size_t)stack+STACK_MARGIN;
-#ifdef _WIN32
-    /* Windows places the stack itself (low: no high-entropy ASLR) and commits all of it:
-     * guest code has no stack probes and would step over the guard page. */
-    pthread_attr_setstacksize(&host,stack_bytes);
-#else
     void *stack_memory=runtime_low_map(stack_bytes,PROT_READ|PROT_WRITE);
+    if (stack_memory) {
+        memset(stack_memory,0,stack_bytes);
+        t->guest_stack=stack_memory;
+        t->guest_stack_size=stack_bytes;
+    }
+#ifdef _WIN32
+    pthread_attr_setstacksize(&host,1024*1024);
+#else
     if (stack_memory) pthread_attr_setstack(&host,stack_memory,stack_bytes);
     else pthread_attr_setstacksize(&host,stack_bytes);
 #endif
@@ -321,7 +376,8 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     if (e) { fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); exit(21); }
     if (t->detached) pthread_detach(t->host);
     pthread_mutex_lock(&lock); ++created; pthread_mutex_unlock(&lock);
-    printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",t->name,(unsigned long long)stack,t->attr.prio);
+    printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d, guest_stack=%p)\n",
+           t->name,(unsigned long long)stack,t->attr.prio,t->guest_stack);
     return 0;
 }
 static ABI int32_t thread_create(GuestThread **out,ThreadAttr **attr,GuestEntry entry,void *argument,const char *name) {
