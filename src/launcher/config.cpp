@@ -64,6 +64,10 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             const auto& g = j["graphics"];
             if (g.contains("resolution_mode")) cfg.graphics.resolution_mode = g["resolution_mode"].get<std::string>();
             if (g.contains("fullscreen")) cfg.graphics.fullscreen = g["fullscreen"].get<bool>();
+            if (g.contains("window_width")) cfg.graphics.window_width = g["window_width"].get<int>();
+            if (g.contains("window_height")) cfg.graphics.window_height = g["window_height"].get<int>();
+            if (g.contains("internal_width")) cfg.graphics.internal_width = g["internal_width"].get<int>();
+            if (g.contains("internal_height")) cfg.graphics.internal_height = g["internal_height"].get<int>();
             if (g.contains("force_60fps")) cfg.graphics.force_60fps = g["force_60fps"].get<bool>();
             if (g.contains("motion_blur")) cfg.graphics.motion_blur = g["motion_blur"].get<bool>();
             else if (g.contains("disable_motion_blur")) cfg.graphics.motion_blur = !g["disable_motion_blur"].get<bool>();
@@ -78,6 +82,11 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (c.contains("mouse_look")) cfg.controls.mouse_look = c["mouse_look"].get<bool>();
             if (c.contains("mouse_sensitivity")) cfg.controls.mouse_sensitivity = c["mouse_sensitivity"].get<float>();
             if (c.contains("mouse_invert_y")) cfg.controls.mouse_invert_y = c["mouse_invert_y"].get<bool>();
+        }
+
+        if (j.contains("experimental")) {
+            const auto& ex = j["experimental"];
+            if (ex.contains("occlude_all")) cfg.experimental.occlude_all = ex["occlude_all"].get<bool>();
         }
 
         if (j.contains("language")) {
@@ -114,6 +123,10 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
         j["graphics"] = {
             {"resolution_mode", graphics.resolution_mode},
             {"fullscreen", graphics.fullscreen},
+            {"window_width", graphics.window_width},
+            {"window_height", graphics.window_height},
+            {"internal_width", graphics.internal_width},
+            {"internal_height", graphics.internal_height},
             {"force_60fps", graphics.force_60fps},
             {"motion_blur", graphics.motion_blur},
             {"disable_bloom", graphics.disable_bloom},
@@ -126,6 +139,10 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"mouse_look", controls.mouse_look},
             {"mouse_sensitivity", controls.mouse_sensitivity},
             {"mouse_invert_y", controls.mouse_invert_y}
+        };
+
+        j["experimental"] = {
+            {"occlude_all", experimental.occlude_all}
         };
 
         j["language"] = language;

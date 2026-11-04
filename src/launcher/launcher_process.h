@@ -30,6 +30,13 @@ public:
     std::vector<std::string> GetLogs();
     void ClearLogs();
     void AppendLog(const std::string& line);
+    void AppendLogs(const std::vector<std::string>& lines);
+
+    template <typename F>
+    void LockLogs(F&& func) {
+        std::lock_guard<std::mutex> lock(log_mutex_);
+        func(logs_);
+    }
 
 private:
     std::atomic<bool> is_running_{false};

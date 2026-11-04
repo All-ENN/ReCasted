@@ -289,7 +289,7 @@ static void BeginSectionPanel(const char* id, const char* title, const char* des
     ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgCard());
     ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 16.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 12.0f));
 
     ImGuiChildFlags child_flags = ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding;
     ImGuiWindowFlags flags = extra_flags | ImGuiWindowFlags_NoScrollbar;
@@ -305,12 +305,12 @@ static void BeginSectionPanel(const char* id, const char* title, const char* des
         ImGui::PopStyleColor();
         ImGui::PopFont();
 
-        ImGui::Dummy(ImVec2(0, 4));
+        ImGui::Dummy(ImVec2(0, 2));
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ImVec2 cur = ImGui::GetCursorScreenPos();
         float avail = ImGui::GetContentRegionAvail().x;
         dl->AddLine(cur, ImVec2(cur.x + avail, cur.y), IM_COL32(56, 56, 56, 255));
-        ImGui::Dummy(ImVec2(0, 8));
+        ImGui::Dummy(ImVec2(0, 6));
     }
 
     if (desc) {
@@ -441,6 +441,40 @@ static void RenderSettingRowSlider(const char* label, const char* subtext, const
 }
 
 // =============================================================================
+// Helper: Setting Row with Resolution Pair Inputs ([ Width ] x [ Height ])
+// =============================================================================
+static void RenderSettingRowResolution(const char* label, const char* subtext,
+                                       const char* id_w, const char* id_h,
+                                       int* w, int* h, bool* out_changed) {
+    DrawSettingLabel(label, subtext);
+
+    float box_w = 90.0f;
+    float sep_w = 20.0f;
+    float total_w = box_w * 2.0f + sep_w;
+
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - total_w);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 6.0f));
+    ImGui::SetNextItemWidth(box_w);
+    if (ImGui::InputInt(id_w, w, 0, 0)) {
+        if (*w < 0) *w = 0;
+        if (out_changed) *out_changed = true;
+    }
+
+    ImGui::SameLine(0, 4);
+    ImGui::TextUnformatted("x");
+
+    ImGui::SameLine(0, 4);
+    ImGui::SetNextItemWidth(box_w);
+    if (ImGui::InputInt(id_h, h, 0, 0)) {
+        if (*h < 0) *h = 0;
+        if (out_changed) *out_changed = true;
+    }
+    ImGui::PopStyleVar();
+}
+
+// =============================================================================
 // Helper: Key Badge (matching .key-badge from style.css: #1a1a1a bg, #4e4e4e border, cyan text)
 // =============================================================================
 static void DrawKeyBadge(const char* key) {
@@ -472,6 +506,12 @@ static void DrawKeyBadge(const char* key) {
 // =============================================================================
 void LauncherUI::Render() {
     ProcessPendingUpdates();
+
+    if (auto_launch_pending_) {
+        auto_launch_pending_ = false;
+        process_manager_.AppendLog("[" + GetCurrentTimeString() + "] [Launcher] Auto-launch flag (--playnow) detected.");
+        LaunchGame();
+    }
 
     if (copy_feedback_timer_ > 0.0f) {
         copy_feedback_timer_ -= ImGui::GetIO().DeltaTime;
@@ -737,6 +777,69 @@ void LauncherUI::RenderContentArea(float width, float height) {
     ImGui::PopStyleColor();
 }
 
+bool LauncherUI::LaunchGame() {
+    std::string t = GetCurrentTimeString();
+    process_manager_.AppendLog("[" + t + "] --- INITIATING GAME LAUNCH ---");
+
+    auto game_info = CheckGameIntegrity(config_.game_path);
+
+    // Check if gamecore.so exists
+    if (!game_info.has_core) {
+        if (game_info.has_eboot) {
+            process_manager_.AppendLog("[" + t + "] [WARNING] gamecore.so not found! Game must be prepared from eboot.bin first.");
+            process_manager_.AppendLog("[" + t + "] Switching to 'Game Setup' tab. Click 'PREPARE GAME NOW' to build native image.");
+            current_tab_ = LauncherTab::GameSetup;
+        } else {
+            process_manager_.AppendLog("[" + t + "] [ERROR] Game files not found in '" + config_.game_path + "'.");
+            process_manager_.AppendLog("[" + t + "] Please select your CUSA01073 directory in the 'Game Setup' tab.");
+            current_tab_ = LauncherTab::GameSetup;
+        }
+        return false;
+    }
+
+    // Apply engine file modifications
+    std::filesystem::path game_dir = app_dir_ / config_.game_path;
+    std::string err;
+    if (!FilePatcher::ApplyAll(game_dir, config_, &err)) {
+        process_manager_.AppendLog("[" + t + "] [Launcher Warning] File patcher: " + err);
+    } else {
+        if (config_.graphics.force_60fps) {
+            process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Appending: Game.Force60FPS = true");
+        }
+        if (config_.graphics.motion_blur) {
+            process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Render block: MotionBlurEnable = true");
+        } else {
+            process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Render block: MotionBlurEnable = false");
+        }
+        if (config_.graphics.resolution_mode != "1080p" && config_.graphics.resolution_mode != "1440p_neo") {
+            process_manager_.AppendLog("[" + t + "] [commandline.txt] Adding flag: -framebuffer " + config_.graphics.resolution_mode);
+        }
+        if (config_.graphics.disable_bloom) {
+            process_manager_.AppendLog("[" + t + "] [commandline.txt] Adding flag: -no_bloom");
+        }
+        if (config_.graphics.cap_texture_streaming) {
+            process_manager_.AppendLog("[" + t + "] [commandline.txt] Adding flag: -disable_texture_streaming");
+        }
+    }
+
+    if (config_.graphics.resolution_mode == "1440p_neo") {
+        process_manager_.AppendLog("[" + t + "] [Environment] RC_NEO_MODE=1 (PS4 Pro / Neo, 6GB Direct Memory)");
+    }
+    if (config_.experimental.occlude_all) {
+        process_manager_.AppendLog("[" + t + "] [Environment] RC_OCCLUDE_ALL=1 (Freeze occlusion counter / no flare wall-bleed)");
+    }
+
+    // Execute game binary
+    if (!process_manager_.Launch(config_, app_dir_, &err)) {
+        process_manager_.AppendLog("[" + t + "] [Launcher Launch Error] " + err);
+        return false;
+    } else {
+        process_manager_.AppendLog("[" + t + "] Process spawned successfully.");
+        process_manager_.AppendLog("[" + t + "] Game core running in background.");
+        return true;
+    }
+}
+
 // =============================================================================
 // TAB 1: PLAY (Presets Cards, Launch Button, Console Output)
 // =============================================================================
@@ -868,58 +971,7 @@ void LauncherUI::RenderPlayTab() {
 
         if (LauncherFonts::Button) ImGui::PushFont(LauncherFonts::Button);
         if (ImGui::Button("LAUNCH GAME", action_sz)) {
-            std::string t = GetCurrentTimeString();
-            process_manager_.AppendLog("[" + t + "] --- INITIATING GAME LAUNCH ---");
-
-            // Check if gamecore.so exists
-            if (!game_info.has_core) {
-                if (game_info.has_eboot) {
-                    process_manager_.AppendLog("[" + t + "] [WARNING] gamecore.so not found! Game must be prepared from eboot.bin first.");
-                    process_manager_.AppendLog("[" + t + "] Switching to 'Game Setup' tab. Click 'PREPARE GAME NOW' to build native image.");
-                    current_tab_ = LauncherTab::GameSetup;
-                } else {
-                    process_manager_.AppendLog("[" + t + "] [ERROR] Game files not found in '" + config_.game_path + "'.");
-                    process_manager_.AppendLog("[" + t + "] Please select your CUSA01073 directory in the 'Game Setup' tab.");
-                    current_tab_ = LauncherTab::GameSetup;
-                }
-            } else {
-                // Apply engine file modifications
-                std::filesystem::path game_dir = app_dir_ / config_.game_path;
-                std::string err;
-                if (!FilePatcher::ApplyAll(game_dir, config_, &err)) {
-                    process_manager_.AppendLog("[" + t + "] [Launcher Warning] File patcher: " + err);
-                } else {
-                    if (config_.graphics.force_60fps) {
-                        process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Appending: Game.Force60FPS = true");
-                    }
-                    if (config_.graphics.motion_blur) {
-                        process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Render block: MotionBlurEnable = true");
-                    } else {
-                        process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Render block: MotionBlurEnable = false");
-                    }
-                    if (config_.graphics.resolution_mode != "1080p" && config_.graphics.resolution_mode != "1440p_neo") {
-                        process_manager_.AppendLog("[" + t + "] [commandline.txt] Adding flag: -framebuffer " + config_.graphics.resolution_mode);
-                    }
-                    if (config_.graphics.disable_bloom) {
-                        process_manager_.AppendLog("[" + t + "] [commandline.txt] Adding flag: -no_bloom");
-                    }
-                    if (config_.graphics.cap_texture_streaming) {
-                        process_manager_.AppendLog("[" + t + "] [commandline.txt] Adding flag: -disable_texture_streaming");
-                    }
-                }
-
-                if (config_.graphics.resolution_mode == "1440p_neo") {
-                    process_manager_.AppendLog("[" + t + "] [Environment] RC_NEO_MODE=1 (PS4 Pro / Neo 4K Target, 6GB Direct Memory)");
-                }
-
-                // Execute game binary
-                if (!process_manager_.Launch(config_, app_dir_, &err)) {
-                    process_manager_.AppendLog("[" + t + "] [Launcher Launch Error] " + err);
-                } else {
-                    process_manager_.AppendLog("[" + t + "] Process spawned successfully.");
-                    process_manager_.AppendLog("[" + t + "] Game core running in background.");
-                }
-            }
+            LaunchGame();
         }
         if (LauncherFonts::Button) ImGui::PopFont();
         ImGui::PopStyleColor(5);
@@ -966,23 +1018,29 @@ void LauncherUI::RenderPlayTab() {
     ImGui::BeginChild("LogBody", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
 
     if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
-    auto logs = process_manager_.GetLogs();
-    for (const auto& line : logs) {
-        if (line.find("[ERROR]") != std::string::npos || line.find("[Error]") != std::string::npos || line.find("Error") != std::string::npos) {
-            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorRed());
-        } else if (line.find("[WARNING]") != std::string::npos || line.find("[Warning]") != std::string::npos) {
-            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorWarn());
-        } else if (line.find("[SUCCESS]") != std::string::npos || line.find("successfully") != std::string::npos || line.find("detected") != std::string::npos) {
-            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorGreen());
-        } else if (line.find("---") != std::string::npos) {
-            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
-        }
+    process_manager_.LockLogs([&](const std::vector<std::string>& logs) {
+        ImGuiListClipper clipper;
+        clipper.Begin((int)logs.size());
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                const auto& line = logs[i];
+                if (line.find("[ERROR]") != std::string::npos || line.find("[Error]") != std::string::npos || line.find("Error") != std::string::npos) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorRed());
+                } else if (line.find("[WARNING]") != std::string::npos || line.find("[Warning]") != std::string::npos) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorWarn());
+                } else if (line.find("[SUCCESS]") != std::string::npos || line.find("successfully") != std::string::npos || line.find("detected") != std::string::npos) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorGreen());
+                } else if (line.find("---") != std::string::npos) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
+                } else {
+                    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
+                }
 
-        ImGui::TextUnformatted(line.c_str());
-        ImGui::PopStyleColor();
-    }
+                ImGui::TextUnformatted(line.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+    });
 
     if (auto_scroll_log_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 32.0f) {
         ImGui::SetScrollHereY(1.0f);
@@ -999,16 +1057,48 @@ void LauncherUI::RenderPlayTab() {
 }
 
 // =============================================================================
-// TAB 2: SETTINGS (2-Column Grid: Graphics & Performance)
+// TAB 2: SETTINGS (Display, Graphics & Experimental)
 // =============================================================================
 void LauncherUI::RenderSettingsTab() {
-    BeginSectionPanel("SettingsPanel", "GRAPHICS & PERFORMANCE", nullptr);
-
     bool changed = false;
 
+    // 1. DISPLAY & WINDOW Panel
+    BeginSectionPanel("DisplayPanel", "DISPLAY & WINDOW", nullptr);
+    if (ImGui::BeginTable("DisplayGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        // --- ROW 1 ---
+        ImGui::TableNextRow(0, 46.0f);
+
+        // Column 1: Fullscreen Mode
+        ImGui::TableSetColumnIndex(0);
+        RenderSettingRowCheckbox("Fullscreen Mode", "Sets RC_FULLSCREEN=1 environment variable",
+                                 "##Fullscreen", &config_.graphics.fullscreen, nullptr, &changed);
+
+        // --- ROW 2 ---
+        ImGui::TableNextRow(0, 46.0f);
+
+        // Column 1: Window Dimensions
+        ImGui::TableSetColumnIndex(0);
+        RenderSettingRowResolution("Window Dimensions", "Desktop window size (RC_WINDOW_WIDTH x RC_WINDOW_HEIGHT)",
+                                   "##WinW", "##WinH",
+                                   &config_.graphics.window_width, &config_.graphics.window_height, &changed);
+
+        // Column 2: Internal Render Resolution
+        ImGui::TableSetColumnIndex(1);
+        RenderSettingRowResolution("Internal Render Resolution", "Console output reported to game (RC_INTERNAL_WIDTH x RC_INTERNAL_HEIGHT)",
+                                   "##IntW", "##IntH",
+                                   &config_.graphics.internal_width, &config_.graphics.internal_height, &changed);
+
+        ImGui::EndTable();
+    }
+    EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f));
+
+    // 2. GRAPHICS & PERFORMANCE Panel
+    BeginSectionPanel("SettingsPanel", "GRAPHICS & PERFORMANCE", nullptr);
     if (ImGui::BeginTable("SettingsGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
         // --- ROW 1 ---
-        ImGui::TableNextRow(0, 56.0f);
+        ImGui::TableNextRow(0, 46.0f);
 
         // Column 1: Resolution Mode
         ImGui::TableSetColumnIndex(0);
@@ -1048,7 +1138,7 @@ void LauncherUI::RenderSettingsTab() {
         }
 
         // --- ROW 2 ---
-        ImGui::TableNextRow(0, 56.0f);
+        ImGui::TableNextRow(0, 46.0f);
 
         // Column 1: Force 60 FPS
         ImGui::TableSetColumnIndex(0);
@@ -1061,7 +1151,7 @@ void LauncherUI::RenderSettingsTab() {
                                  "##MotionBlur", &config_.graphics.motion_blur, nullptr, &changed);
 
         // --- ROW 3 ---
-        ImGui::TableNextRow(0, 56.0f);
+        ImGui::TableNextRow(0, 46.0f);
 
         // Column 1: Disable Bloom
         ImGui::TableSetColumnIndex(0);
@@ -1074,7 +1164,7 @@ void LauncherUI::RenderSettingsTab() {
                                  "##CapTexStreaming", &config_.graphics.cap_texture_streaming, nullptr, &changed);
 
         // --- ROW 4 ---
-        ImGui::TableNextRow(0, 56.0f);
+        ImGui::TableNextRow(0, 46.0f);
 
         // Column 1: Binary Patches
         ImGui::TableSetColumnIndex(0);
@@ -1099,23 +1189,27 @@ void LauncherUI::RenderSettingsTab() {
             changed = true;
         }
 
-        // --- ROW 5 ---
-        ImGui::TableNextRow(0, 56.0f);
-
-        // Column 1: Fullscreen Mode
-        ImGui::TableSetColumnIndex(0);
-        RenderSettingRowCheckbox("Fullscreen Mode", "Sets RC_FULLSCREEN=1 environment variable",
-                                 "##Fullscreen", &config_.graphics.fullscreen, nullptr, &changed);
-
         ImGui::EndTable();
     }
+    EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f));
+
+    // 3. EXPERIMENTAL Panel
+    BeginSectionPanel("ExperimentalPanel", "EXPERIMENTAL", nullptr);
+    if (ImGui::BeginTable("ExperimentalGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableNextRow(0, 46.0f);
+        ImGui::TableSetColumnIndex(0);
+        RenderSettingRowCheckbox("Occlude All Lights", "Sets RC_OCCLUDE_ALL=1 (freezes ZpassDone counter to stop wall-bleed glow)",
+                                 "##OccludeAll", &config_.experimental.occlude_all, nullptr, &changed);
+        ImGui::EndTable();
+    }
+    EndSectionPanel();
 
     if (changed) {
         UpdateManualCommandFromConfig();
         SaveConfig();
     }
-
-    EndSectionPanel();
 }
 
 // =============================================================================
@@ -1318,7 +1412,17 @@ void LauncherUI::RenderManualEditTab() {
             "Environment Variable", false,
             config_.graphics.fullscreen ? "RC_FULLSCREEN=1" : "(Default windowed: 0)");
 
-        // 8. Mouse Look Controls
+        // 8. Window Dimensions
+        std::string win_val = std::to_string(config_.graphics.window_width) + "x" + std::to_string(config_.graphics.window_height);
+        std::string win_rule = "RC_WINDOW_WIDTH=" + std::to_string(config_.graphics.window_width) + ", RC_WINDOW_HEIGHT=" + std::to_string(config_.graphics.window_height);
+        Row("Window Dimensions", win_val.c_str(), "Environment Variable", false, win_rule.c_str());
+
+        // 9. Internal Render Size
+        std::string int_val = std::to_string(config_.graphics.internal_width) + "x" + std::to_string(config_.graphics.internal_height);
+        std::string int_rule = "RC_INTERNAL_WIDTH=" + std::to_string(config_.graphics.internal_width) + ", RC_INTERNAL_HEIGHT=" + std::to_string(config_.graphics.internal_height);
+        Row("Internal Render Size", int_val.c_str(), "Environment Variable", false, int_rule.c_str());
+
+        // 10. Mouse Look Controls
         std::ostringstream sens_ss;
         sens_ss << config_.controls.mouse_sensitivity;
         std::string mouse_val = config_.controls.mouse_look ?
@@ -1327,7 +1431,7 @@ void LauncherUI::RenderManualEditTab() {
             ("RC_MOUSE_LOOK=1, RC_MOUSE_SENSITIVITY=" + sens_ss.str()) : "RC_MOUSE_LOOK=0";
         Row("Mouse Look", mouse_val.c_str(), "Environment Variable", false, mouse_rule.c_str());
 
-        // 10. Game Language
+        // 11. Game Language
         std::string lang_name = "English (US) (1)";
         for (int i = 0; i < kLanguageCount; ++i) {
             if (config_.language == kLanguages[i].id) {
@@ -1337,6 +1441,12 @@ void LauncherUI::RenderManualEditTab() {
         }
         std::string lang_rule = "RC_LANGUAGE=" + std::to_string(config_.language);
         Row("Game Language", lang_name.c_str(), "Environment Variable", false, lang_rule.c_str());
+
+        // 12. Experimental Occlusion Freeze
+        Row("Occlude All Lights",
+            config_.experimental.occlude_all ? "Active (Freeze ZpassDone)" : "Disabled (Default)",
+            "Environment Variable", false,
+            config_.experimental.occlude_all ? "RC_OCCLUDE_ALL=1" : "(Default disabled: 0)");
 
         ImGui::EndTable();
     }

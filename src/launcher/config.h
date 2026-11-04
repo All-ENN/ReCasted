@@ -9,6 +9,10 @@ namespace rc {
 struct GraphicsConfig {
     std::string resolution_mode = "1080p";     // "1080p", "1440p_neo", "900p", "720p", "480p", "240p"
     bool fullscreen = false;                   // RC_FULLSCREEN
+    int window_width = 1280;                   // RC_WINDOW_WIDTH
+    int window_height = 720;                   // RC_WINDOW_HEIGHT
+    int internal_width = 1920;                 // RC_INTERNAL_WIDTH
+    int internal_height = 1080;                // RC_INTERNAL_HEIGHT
     bool force_60fps = false;                  // Game.Force60FPS in pkg_settings.set (default false for 30 FPS base)
     bool motion_blur = true;                   // MotionBlurEnable in pkg_settings.set (default true)
     bool disable_bloom = false;                // -no_bloom in commandline.txt
@@ -23,6 +27,10 @@ struct ControlsConfig {
     bool mouse_invert_y = false;               // RC_MOUSE_INVERT_Y
 };
 
+struct ExperimentalConfig {
+    bool occlude_all = false;                  // RC_OCCLUDE_ALL (freezes ZpassDone occlusion counter)
+};
+
 struct ManualOverrideConfig {
     bool enabled = false;
     std::string custom_command = "";
@@ -34,6 +42,7 @@ struct LauncherConfig {
     std::string preset = "1080p_30";             // Default: "1080p_30" (Original 1080p PS4 Base)
     GraphicsConfig graphics;
     ControlsConfig controls;
+    ExperimentalConfig experimental;
     int language = 1;                            // RC_LANGUAGE (1=English US, 8=Russian, 7=Portuguese, 19=Turkish, etc.)
     ManualOverrideConfig manual_override;
 

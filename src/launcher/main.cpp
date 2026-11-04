@@ -27,10 +27,13 @@ int main(int argc, char* argv[]) {
     rc::LauncherTab initial_tab = rc::LauncherTab::Play;
     int window_width = 1280;
     int window_height = 800;
+    bool play_now = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--dump-screenshot" && i + 1 < argc) {
             dump_screenshot_path = argv[++i];
+        } else if (std::string(argv[i]) == "--playnow") {
+            play_now = true;
         } else if (std::string(argv[i]) == "--tab" && i + 1 < argc) {
             std::string t = argv[++i];
             if (t == "settings" || t == "1") initial_tab = rc::LauncherTab::Settings;
@@ -90,10 +93,15 @@ int main(int argc, char* argv[]) {
     rc::LauncherUI launcher(app_dir);
     launcher.SetWindow(window);
     launcher.SetTab(initial_tab);
+    if (play_now) {
+        launcher.SetAutoLaunch(true);
+    }
 
     bool running = true;
     int frame_count = 0;
     while (running) {
+        Uint64 frame_start = SDL_GetTicks();
+
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL3_ProcessEvent(&event);
@@ -109,7 +117,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
-            SDL_Delay(16);
+            SDL_Delay(50);
             continue;
         }
 
@@ -137,6 +145,16 @@ int main(int argc, char* argv[]) {
                 }
                 running = false;
             }
+        }
+
+        // Power Saver & Background Throttle:
+        // When game is running, throttle launcher down to 10 FPS (100ms)
+        // so it yields CPU, GPU and memory bandwidth to the game!
+        // When idle in menu, maintain 60 FPS (16ms).
+        Uint64 frame_elapsed = SDL_GetTicks() - frame_start;
+        Uint32 target_frame_ms = launcher.IsProcessRunning() ? 100 : 16;
+        if (frame_elapsed < target_frame_ms) {
+            SDL_Delay(target_frame_ms - frame_elapsed);
         }
     }
 

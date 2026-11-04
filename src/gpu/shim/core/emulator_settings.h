@@ -42,8 +42,7 @@ public:
             const char* v = std::getenv("RC_INTERNAL_WIDTH");
             if (!v) v = std::getenv("BB_INTERNAL_WIDTH");
             if (v) return u32(std::strtol(v, nullptr, 10));
-            const char* neo = std::getenv("RC_NEO_MODE");
-            return (neo && neo[0] != '0') ? 3840u : 1920u;
+            return 1920u;
         }();
         return value;
     }
@@ -52,8 +51,7 @@ public:
             const char* v = std::getenv("RC_INTERNAL_HEIGHT");
             if (!v) v = std::getenv("BB_INTERNAL_HEIGHT");
             if (v) return u32(std::strtol(v, nullptr, 10));
-            const char* neo = std::getenv("RC_NEO_MODE");
-            return (neo && neo[0] != '0') ? 2160u : 1080u;
+            return 1080u;
         }();
         return value;
     }

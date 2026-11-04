@@ -48,6 +48,9 @@ public:
     void HandleFileDrop(const char* dropped_path);
     void QueueNewGamePath(const std::string& path);
     void SetGamePath(const std::string& path);
+    void SetAutoLaunch(bool val) { auto_launch_pending_ = val; }
+    bool LaunchGame();
+    bool IsProcessRunning() { return process_manager_.IsRunning(); }
 
     std::vector<std::string> DetectGameInstallations();
     GameIntegrityInfo CheckGameIntegrity(const std::filesystem::path& path);
@@ -66,6 +69,7 @@ private:
     std::string status_message_;
     bool auto_scroll_log_{true};
     bool is_preparing_{false};
+    bool auto_launch_pending_{false};
     std::string prep_log_;
     float copy_feedback_timer_{0.0f};
 

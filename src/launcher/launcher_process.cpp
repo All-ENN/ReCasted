@@ -20,6 +20,9 @@ ProcessManager::ProcessManager() = default;
 
 ProcessManager::~ProcessManager() {
     Terminate();
+    if (reader_thread_.joinable()) {
+        reader_thread_.join();
+    }
 }
 
 std::string ProcessManager::GetDefaultBinaryName(bool is_windows) {
@@ -42,6 +45,21 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
 
     // User settings
     envs["RC_FULLSCREEN"] = config.graphics.fullscreen ? "1" : "0";
+    if (config.graphics.window_width > 0) {
+        envs["RC_WINDOW_WIDTH"] = std::to_string(config.graphics.window_width);
+    }
+    if (config.graphics.window_height > 0) {
+        envs["RC_WINDOW_HEIGHT"] = std::to_string(config.graphics.window_height);
+    }
+    if (config.graphics.internal_width > 0) {
+        envs["RC_INTERNAL_WIDTH"] = std::to_string(config.graphics.internal_width);
+    }
+    if (config.graphics.internal_height > 0) {
+        envs["RC_INTERNAL_HEIGHT"] = std::to_string(config.graphics.internal_height);
+    }
+
+    envs["RC_OCCLUDE_ALL"] = config.experimental.occlude_all ? "1" : "0";
+
     envs["RC_MOUSE_LOOK"] = config.controls.mouse_look ? "1" : "0";
 
     std::ostringstream sens_ss;
@@ -67,6 +85,19 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     if (config.graphics.fullscreen) {
         overrides.push_back({"RC_FULLSCREEN", "1"});
+    }
+    if (config.graphics.window_width > 0 && config.graphics.window_height > 0 &&
+        (config.graphics.window_width != 1280 || config.graphics.window_height != 720)) {
+        overrides.push_back({"RC_WINDOW_WIDTH", std::to_string(config.graphics.window_width)});
+        overrides.push_back({"RC_WINDOW_HEIGHT", std::to_string(config.graphics.window_height)});
+    }
+    if (config.graphics.internal_width > 0 && config.graphics.internal_height > 0 &&
+        (config.graphics.internal_width != 1920 || config.graphics.internal_height != 1080)) {
+        overrides.push_back({"RC_INTERNAL_WIDTH", std::to_string(config.graphics.internal_width)});
+        overrides.push_back({"RC_INTERNAL_HEIGHT", std::to_string(config.graphics.internal_height)});
+    }
+    if (config.experimental.occlude_all) {
+        overrides.push_back({"RC_OCCLUDE_ALL", "1"});
     }
     if (!config.controls.mouse_look) {
         overrides.push_back({"RC_MOUSE_LOOK", "0"});
@@ -143,7 +174,7 @@ bool ProcessManager::IsRunning() {
 }
 
 void ProcessManager::Terminate() {
-    if (!is_running_.load()) return;
+    bool was_running = is_running_.exchange(false);
 
 #if defined(_WIN32)
     if (process_handle_ != nullptr) {
@@ -170,11 +201,12 @@ void ProcessManager::Terminate() {
     }
 #endif
 
-    is_running_.store(false);
     if (reader_thread_.joinable()) {
         reader_thread_.join();
     }
-    AppendLog("[Launcher] Process terminated.");
+    if (was_running) {
+        AppendLog("[Launcher] Process terminated.");
+    }
 }
 
 std::vector<std::string> ProcessManager::GetLogs() {
@@ -191,14 +223,24 @@ void ProcessManager::AppendLog(const std::string& line) {
     std::lock_guard<std::mutex> lock(log_mutex_);
     logs_.push_back(line);
     // Keep reasonable ring buffer size
-    if (logs_.size() > 2000) {
-        logs_.erase(logs_.begin(), logs_.begin() + 200);
+    if (logs_.size() > 2500) {
+        logs_.erase(logs_.begin(), logs_.begin() + (logs_.size() - 2000));
+    }
+}
+
+void ProcessManager::AppendLogs(const std::vector<std::string>& lines) {
+    if (lines.empty()) return;
+    std::lock_guard<std::mutex> lock(log_mutex_);
+    logs_.insert(logs_.end(), lines.begin(), lines.end());
+    if (logs_.size() > 2500) {
+        logs_.erase(logs_.begin(), logs_.begin() + (logs_.size() - 2000));
     }
 }
 
 void ProcessManager::ReadPipeLoop() {
-    char buffer[512];
+    char buffer[65536];
     std::string current_line;
+    std::vector<std::string> batch;
 
 #if defined(_WIN32)
     HANDLE read_h = (HANDLE)stdout_read_handle_;
@@ -209,12 +251,16 @@ void ProcessManager::ReadPipeLoop() {
             for (DWORD i = 0; i < bytes_read; ++i) {
                 if (buffer[i] == '\n' || buffer[i] == '\r') {
                     if (!current_line.empty()) {
-                        AppendLog(current_line);
+                        batch.push_back(std::move(current_line));
                         current_line.clear();
                     }
                 } else {
                     current_line += buffer[i];
                 }
+            }
+            if (!batch.empty()) {
+                AppendLogs(batch);
+                batch.clear();
             }
         } else {
             break;
@@ -229,12 +275,16 @@ void ProcessManager::ReadPipeLoop() {
             for (ssize_t i = 0; i < bytes_read; ++i) {
                 if (buffer[i] == '\n' || buffer[i] == '\r') {
                     if (!current_line.empty()) {
-                        AppendLog(current_line);
+                        batch.push_back(std::move(current_line));
                         current_line.clear();
                     }
                 } else {
                     current_line += buffer[i];
                 }
+            }
+            if (!batch.empty()) {
+                AppendLogs(batch);
+                batch.clear();
             }
         } else {
             break;
@@ -243,7 +293,10 @@ void ProcessManager::ReadPipeLoop() {
 #endif
 
     if (!current_line.empty()) {
-        AppendLog(current_line);
+        batch.push_back(std::move(current_line));
+    }
+    if (!batch.empty()) {
+        AppendLogs(batch);
     }
     is_running_.store(false);
 }
@@ -290,7 +343,7 @@ bool ProcessManager::Launch(
     sa.bInheritHandle = TRUE;
     sa.lpSecurityDescriptor = NULL;
 
-    if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
+    if (!CreatePipe(&h_read, &h_write, &sa, 1048576)) {
         if (error_msg) *error_msg = "Failed to create stdout pipe.";
         return false;
     }
@@ -326,7 +379,8 @@ bool ProcessManager::Launch(
     strncpy(cmd_buf, full_cmd.c_str(), sizeof(cmd_buf) - 1);
     cmd_buf[sizeof(cmd_buf) - 1] = '\0';
 
-    if (!CreateProcessA(NULL, cmd_buf, NULL, NULL, TRUE, 0, NULL, base_dir.string().c_str(), &si, &pi)) {
+    DWORD creation_flags = ABOVE_NORMAL_PRIORITY_CLASS;
+    if (!CreateProcessA(NULL, cmd_buf, NULL, NULL, TRUE, creation_flags, NULL, base_dir.string().c_str(), &si, &pi)) {
         CloseHandle(h_read);
         CloseHandle(h_write);
         if (error_msg) *error_msg = "CreateProcess failed (error " + std::to_string(GetLastError()) + ")";
@@ -346,6 +400,9 @@ bool ProcessManager::Launch(
         if (error_msg) *error_msg = "Failed to create pipe.";
         return false;
     }
+#if defined(F_SETPIPE_SZ)
+    fcntl(pipe_fds[0], F_SETPIPE_SZ, 1048576);
+#endif
 
     // Resolve binary path
     std::string bin_name = GetDefaultBinaryName(false);
