@@ -3,13 +3,15 @@
 
 **Target:** *Ratchet & Clank (PS4)* — **CUSA01073 v1.09**
 
-ReCasted is a minimal, lightweight High-Level Emulation (HLE) runtime environment designed to execute *Ratchet & Clank (PS4)* game code natively on host x86-64 systems without virtualization, full-system emulation, or LLE operating system overhead.
+ReCasted is a minimal, lightweight High-Level Emulation (HLE) compatibility layer and native PC loader designed to execute *Ratchet & Clank (PS4)* directly on host x86-64 hardware without full-system emulation or virtualization overhead.
 
-By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline directly to Win32/Linux POSIX APIs and Vulkan 1.3, ReCasted allows the unmodified game binary to execute as a native host process.
+By bridging Sony Orbis OS system calls and the Liverpool GNM graphics pipeline directly into Win32/Linux POSIX APIs and Vulkan 1.3, ReCasted allows the unmodified game binary to execute as a native host process.
 
 ## Key Features
 
+- **Graphical Launcher & Presets:** Built-in launcher with one-click presets (1080p 30/60 FPS, Steam Deck 720p 30 FPS, PS4 Pro 1440p Native), full display and window mode management (Fullscreen, Borderless, VSync, Multi-monitor), interactive copyable log console, and `--playnow` instant launch mode for Steam shortcuts.
 - **Zero Emulator Stuttering:** Eliminates CPU-bound scheduler hiccups and virtual machine context switches through true zero-copy direct memory mapping and asynchronous synchronization.
+- **PS4 Pro (Neo) Mode & IGTI Reconstruction:** Supports native 1440p rendering with Insomniac Games Temporal Injection (IGTI) dynamic reconstruction targeting 4K.
 - **Stable 60 FPS Target\*:** Built-in frame interval unlocks and delta-time scaling for smooth 60 FPS gameplay.
   - *\*Note:* Ongoing verification; end-to-end stability across the full campaign is actively being tested.
 - **Seamless Level Streaming & Hyperspace Transitions:** Stabilizes planet-to-planet transitions and real-time asset streaming by synchronizing host virtual memory management directly with the GPU submission queue, paired with hardware-style fault recovery for dynamic command buffer operations.
@@ -22,71 +24,50 @@ By bridging Sony Orbis OS system calls and the GNM/Liverpool graphics pipeline d
 | Platform / Specifications | Target Resolution & FPS | Observed Performance |
 |---|---|---|
 | **Desktop:** AMD Ryzen 5 5600, 32 GB DDR4-3600 MHz, NVIDIA GeForce RTX 3070 | 1080p @ 60 FPS | Steady 60 FPS across combat and level transitions |
+| **Desktop:** AMD Ryzen 5 5600, 32 GB DDR4-3600 MHz, NVIDIA GeForce RTX 3070 | 1440p -> 1080p @ 50–60 FPS | Playable in PS4 Pro (Neo) mode with presenter scaling |
 | **Handheld:** Steam Deck OLED (AMD Van Gogh APU, 15W TDP) | 720p @ 30 FPS | Rock-solid 30 FPS, smooth frame pacing throughout |
-| **Mobile / iGPU:** Intel Core i5-1145G7, 16 GB LPDDR4X-4266 MHz, Intel Iris Xe G7 (96 EU) | 540p @ 26–30 FPS | Playable handheld/iGPU testing baseline |
+| **Mobile / iGPU:** Intel Core i5-1145G7, 16 GB LPDDR4X-4266 MHz, Intel Iris Xe G7 (96 EU) | 480p @ 26–30 FPS | Low-power / iGPU testing baseline |
 
 ## How to Run
-
-> [!IMPORTANT]
-> **Default Framerate & Resolution:** Out of the box, ReCasted runs at stock **1080p @ 30 FPS** for baseline stability and frame-pacing (especially on Steam Deck and mid-range hardware).
-> 
-> **Want 60 FPS (as shown in the gameplay preview)?**  
-> Simply copy `patches/patches_1080p_60fps.bin` over `patches.bin` (or set `set RC_60FPS=1` in `run.bat` / `RC_60FPS=1 ./run.sh`). See the **[Patches & Presets Guide](docs/PATCHES.md)** for details.
 
 ### Requirements
 - 64-bit Windows 10 (1903+) or Windows 11 / 64-bit Linux.
 - A Vulkan 1.3 capable GPU with up-to-date drivers.
-- Python 3.8+ (for initial offline boot image preparation).
 - A legally obtained dump of *Ratchet & Clank (PS4)* (**CUSA01073 v1.09**).
+- *(No Python required — initial setup is handled automatically by the built-in native tool).*
 
-### Quick Start (Windows)
-1. Download the latest release from the Releases section.
-2. Extract the archive into a folder of your choice.
-3. Drag and drop your `CUSA01073` game folder directly onto `run.bat` (or run `run.bat` and enter the folder path when prompted).
-   - **First Launch (Automatic Preparation):** If `gamecore.so` is not yet present, `run.bat` will automatically invoke `rc_prepare.py` to extract and link `libc.prx` and `libSceFios2.prx` directly from your dump into the native probe image.
+### Quick Start (GUI Launcher — Recommended)
 
-### Quick Start (Linux)
+#### Windows
+1. Download and extract `recasted-windows-x86_64.zip` from the [Releases](https://gitlab.com/AndyALRLabs/ReCasted/-/releases) section.
+2. Double-click **`recasted-launcher.exe`**.
+3. In the **Game Setup** tab, point to your `CUSA01073` game folder (or let the launcher auto-detect it).
+4. Choose your preferred preset on the main screen (**1080p 60 FPS**, **Steam Deck 720p**, or **PS4 Pro 1440p**) and click **Launch Game**!  
+   *(Initial preparation runs automatically in the background on your first launch).*
+
+#### Linux & Steam Deck
 1. Extract the release archive:
    ```bash
    tar -xzf recasted-linux-x86_64.tar.gz
    cd recasted-linux-x86_64
+   ./recasted-launcher
    ```
-2. Run the launch script with the path to your dump:
-   ```bash
-   ./run.sh /path/to/CUSA01073
-   ```
-   *(First-time preparation runs automatically if `gamecore.so` is missing).*
+2. Select your game folder in the Setup tab and launch.
 
-### Manual Preparation (Optional)
-If you prefer to generate the boot images manually ahead of time:
-```bash
-python3 tools/rc_prepare.py /path/to/CUSA01073 [output-directory]
-```
-This generates `gamecore.so`, `content.bin` (AppContent profile), and `rcps4-link.json` (module init arrays) without touching or modifying your original game files. ReCasted does not distribute any proprietary Sony or game binary code.
+> [!TIP]
+> **Steam & Steam Deck Integration (`--playnow`)**  
+> You can add `recasted-launcher` directly as a non-Steam game. Set the launch options to `--playnow` to skip the launcher UI and boot straight into the game with your saved preset and display settings!
 
-### Performance, Patches & Engine Tweaks
-- **Resolution & 60 FPS Presets (1080p / 1440p @ 30/60 FPS):** Switch between pre-compiled binary patches in the `patches/` folder or via environment variables (`RC_RES=1440p`, `RC_60FPS=1`). See the **[Patches & Presets Guide](docs/PATCHES.md)** for instructions on how to switch them without a launcher.
-- **In-Engine Resolution Scaling & Post-Processing:** For handhelds (Steam Deck) or iGPUs, scale 3D rendering natively to 720p/900p without breaking cutscenes, or disable motion blur and bloom. See the **[Engine Settings Guide](docs/ENGINE_SETTINGS.md)**.
+### Command-Line & Headless Execution (Optional)
+If you prefer running via terminal or batch scripts:
+- **Windows:** Run `run.bat C:\path\to\CUSA01073` (or drag and drop the folder onto `run.bat`).
+- **Linux:** Run `./run.sh /path/to/CUSA01073`.
 
-### Language Selection
-To change the game language, set `RC_LANGUAGE` in `run.bat` or in your environment prior to launching:
-
-```cmd
-set RC_LANGUAGE=8
-run.bat
-```
-
-| ID | Language | ID | Language |
-|---|---|---|---|
-| `1` | English (United States) | `13`| Swedish (Svenska) |
-| `2` | French (Français) | `14`| Danish (Dansk) |
-| `3` | Spanish (Español) | `15`| Norwegian (Norsk) |
-| `4` | German (Deutsch) | `16`| Polish (Polski) |
-| `5` | Italian (Italiano) | `18`| English (United Kingdom) |
-| `6` | Dutch (Nederlands) | `19`| Turkish (Türkçe) |
-| `7` | Portuguese (Português) | `21`| Arabic (العربية) |
-| `8` | Russian (Русский) | | |
-| `12`| Finnish (Suomi) | | |
+### Settings & Customization
+- **Display & Windowing:** Configure Fullscreen, Borderless, Exclusive Fullscreen, custom resolutions, VSync, and multi-monitor output directly in the launcher's **Display** tab.
+- **Controls & Performance:** Adjust mouse sensitivity, audio volume, disable motion blur, bloom, or enable experimental light occlusion in the launcher's **Settings** tab.
+- **In-Engine Config Details:** See the **[Engine Settings Guide](docs/ENGINE_SETTINGS.md)** for native `commandline.txt` and `pkg_settings.set` overrides.
+- **Legacy Patches:** See the **[Legacy Patches Guide](docs/PATCHES.md)** for manual binary patch presets.
 
 ## Building from Source
 
@@ -95,29 +76,39 @@ run.bat
 git clone --recurse-submodules --shallow-submodules https://gitlab.com/AndyALRLabs/ReCasted.git
 cd ReCasted
 ```
-*If already cloned without submodules:*
-```bash
-git submodule update --init --recursive --depth 1
-```
 
-### 2. Build for Windows (MinGW-w64 / MSYS2)
+### 2. Build for Linux
 ```bash
 # 1. Compile the GPU backend library
-cmake -S src/gpu -B out/windows/gpu -GNinja -DCMAKE_TOOLCHAIN_FILE=tools/toolchain-clang-mingw.cmake
-ninja -C out/windows/gpu rcgpu
-
-# 2. Compile and link the native loader
-bash src/loader/build_win.sh
-```
-
-### 3. Build for Linux
-```bash
-# 1. Compile the GPU backend
-cmake -S src/gpu -B out/gpu -GNinja
+cmake -B out/gpu -S src/gpu -GNinja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 ninja -C out/gpu rcgpu
 
-# 2. Compile and link probe binaries
+# 2. Compile the native loader and runtime
 bash src/loader/build.sh all
+
+# 3. Compile the native preparation tool
+bash src/tools/rc_prepare/build.sh linux
+
+# 4. Compile the GUI launcher
+bash src/launcher/build.sh
+```
+
+### 3. Build for Windows (Cross-compilation via MinGW / Clang)
+```bash
+# 1. Compile the Windows GPU static library
+cmake -B out/windows/gpu -S src/gpu -GNinja \
+    -DCMAKE_TOOLCHAIN_FILE=tools/toolchain-clang-mingw.cmake \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo
+ninja -C out/windows/gpu rcgpu
+
+# 2. Compile the Windows loader
+bash src/loader/build_win.sh
+
+# 3. Compile the Windows native preparation tool
+bash src/tools/rc_prepare/build.sh windows
+
+# 4. Compile the Windows GUI launcher
+bash src/launcher/build_win.sh
 ```
 
 ## Special Thanks & Acknowledgements

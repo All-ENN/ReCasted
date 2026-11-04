@@ -1,4 +1,12 @@
-# Game Patches & Resolution/FPS Presets
+# Game Patches & Resolution/FPS Presets (Legacy)
+
+> [!WARNING]
+> **LEGACY ARCHITECTURE — ADVANCED / MANUAL USE ONLY**
+> As of ReCasted **v0.2.0+**, the project has transitioned away from binary patch files (`patches.bin`) in favor of native engine configuration (`pkg_settings.set`, `commandline.txt`) managed directly through the **ReCasted Launcher**.
+> 
+> When using the launcher, presets (30 FPS, 60 FPS, Steam Deck 720p, PS4 Pro 1440p) configure the engine natively without modifying binary code. This document is maintained solely for legacy environments, manual CLI testing, and binary patch reverse engineering.
+
+---
 
 ReCasted applies binary patches at startup from `patches.bin` (`RCPATCH2` format) to enhance the game beyond retail PlayStation 4 limits:
 - **60 FPS Unlock:** Scales the engine delta-timer from 30 FPS lock to full 60 FPS gameplay.
