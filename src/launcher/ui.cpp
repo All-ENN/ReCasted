@@ -362,7 +362,7 @@ static void RenderSettingRowDropdown(const char* label, const char* subtext, con
                                      int* current_idx, const char* const items[], int item_count, bool* out_changed) {
     DrawSettingLabel(label, subtext);
 
-    float combo_w = 340.0f;
+    float combo_w = 280.0f;
     ImGui::SameLine();
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - combo_w);
 
@@ -1114,6 +1114,24 @@ void LauncherUI::RenderSettingsTab() {
 
         ImGui::EndTable();
     }
+
+    ImGui::Dummy(ImVec2(0, 4.0f));
+
+    if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
+    ImGui::TextUnformatted("NOTE: Engine Rendering & IGTI Scaling");
+    ImGui::PopStyleColor();
+
+    ImGui::Dummy(ImVec2(0, 2.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
+    ImGui::TextWrapped(
+        "- When Internal Render Resolution matches Resolution Mode, the engine uses native TAA.\n"
+        "- If Internal Resolution is higher than Resolution Mode, Luna Engine engages IGTI (temporal injection) as an upscaler.\n"
+        "- At any Internal Resolution above 1080p with Neo Mode active, the engine automatically targets 4K and uses IGTI for reprojection."
+    );
+    ImGui::PopStyleColor();
+    if (LauncherFonts::Small) ImGui::PopFont();
+
     EndSectionPanel();
 
     ImGui::Dummy(ImVec2(0, 6.0f));
