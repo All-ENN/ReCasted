@@ -1,6 +1,7 @@
 #include "launcher_process.h"
 #include <iostream>
 #include <sstream>
+#include <iomanip>
 #include <cstring>
 
 #if defined(_WIN32)
@@ -63,7 +64,7 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     envs["RC_MOUSE_LOOK"] = config.controls.mouse_look ? "1" : "0";
 
     std::ostringstream sens_ss;
-    sens_ss << config.controls.mouse_sensitivity;
+    sens_ss << std::fixed << std::setprecision(2) << config.controls.mouse_sensitivity;
     envs["RC_MOUSE_SENSITIVITY"] = sens_ss.str();
     envs["RC_MOUSE_INVERT_Y"] = config.controls.mouse_invert_y ? "1" : "0";
 
@@ -107,7 +108,7 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     if (std::abs(config.controls.mouse_sensitivity - 1.0f) > 0.05f) {
         std::ostringstream sens_ss;
-        sens_ss << config.controls.mouse_sensitivity;
+        sens_ss << std::fixed << std::setprecision(2) << config.controls.mouse_sensitivity;
         overrides.push_back({"RC_MOUSE_SENSITIVITY", sens_ss.str()});
     }
     if (config.language != 1) {
@@ -126,7 +127,8 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
         for (char& c : game_arg) if (c == '/') c = '\\';
     }
 
-    std::string patches_arg = config.graphics.use_binary_patches ? "--patches patches/patches_cusa01073.bin" : "--no-patches";
+    std::string patch_path = "patches/patches.bin";
+    std::string patches_arg = config.graphics.use_binary_patches ? ("--patches " + patch_path) : "--no-patches";
 
     if (is_windows) {
         for (const auto& [k, v] : overrides) {
@@ -371,7 +373,8 @@ bool ProcessManager::Launch(
     } else {
         std::string game_arg = config.game_path;
         for (char& c : game_arg) if (c == '/') c = '\\';
-        std::string patches_arg = config.graphics.use_binary_patches ? "--patches patches/patches_cusa01073.bin" : "--no-patches";
+        std::string patch_path = "patches/patches.bin";
+    std::string patches_arg = config.graphics.use_binary_patches ? ("--patches " + patch_path) : "--no-patches";
         full_cmd = bin_path.string() + " gamecore.so --app0 \"" + game_arg + "\" --content-profile content.bin " + patches_arg + " --user user --timeout 0";
     }
 
@@ -450,7 +453,7 @@ bool ProcessManager::Launch(
             args_vec.push_back("content.bin");
             if (config.graphics.use_binary_patches) {
                 args_vec.push_back("--patches");
-                args_vec.push_back("patches/patches_cusa01073.bin");
+                args_vec.push_back("patches/patches.bin");
             } else {
                 args_vec.push_back("--no-patches");
             }

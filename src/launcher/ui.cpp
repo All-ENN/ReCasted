@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "ui_theme.h"
 #include "../tools/rc_prepare/rc_prepare.h"
+#include <imgui_internal.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_dialog.h>
 #include <cstring>
@@ -170,6 +171,10 @@ std::vector<std::string> LauncherUI::DetectGameInstallations() {
         "CUSA01073",
         "../game/CUSA01073",
         "../CUSA01073",
+        "game/CUSA01047",
+        "CUSA01047",
+        "../game/CUSA01047",
+        "../CUSA01047",
         "game",
         "../game"
     };
@@ -230,6 +235,8 @@ void LauncherUI::HandleFileDrop(const char* dropped_path) {
     if (std::filesystem::is_directory(p, ec)) {
         if (std::filesystem::exists(p / "CUSA01073" / "eboot.bin", ec)) {
             QueueNewGamePath((p / "CUSA01073").string());
+        } else if (std::filesystem::exists(p / "CUSA01047" / "eboot.bin", ec)) {
+            QueueNewGamePath((p / "CUSA01047").string());
         } else {
             QueueNewGamePath(p.string());
         }
@@ -667,7 +674,7 @@ void LauncherUI::RenderFooter(float width, float height) {
 
     // Mode resolution description
     std::string mode_str = config_.graphics.resolution_mode;
-    if (config_.graphics.resolution_mode == "1440p_neo") mode_str = "Neo 60 fps (1440p -> 4K)";
+    if (config_.graphics.resolution_mode == "1440p_neo") mode_str = "PS4 Pro (Neo) - 1440p Native";
     else if (config_.graphics.resolution_mode == "1080p") mode_str = "1080p Direct";
     else if (config_.graphics.resolution_mode == "900p") mode_str = "900p (-framebuffer 900)";
     else if (config_.graphics.resolution_mode == "720p") mode_str = "720p (-framebuffer 720)";
@@ -791,7 +798,7 @@ bool LauncherUI::LaunchGame() {
             current_tab_ = LauncherTab::GameSetup;
         } else {
             process_manager_.AppendLog("[" + t + "] [ERROR] Game files not found in '" + config_.game_path + "'.");
-            process_manager_.AppendLog("[" + t + "] Please select your CUSA01073 directory in the 'Game Setup' tab.");
+            process_manager_.AppendLog("[" + t + "] Please select your game directory (CUSA01073 / CUSA01047) in the 'Game Setup' tab.");
             current_tab_ = LauncherTab::GameSetup;
         }
         return false;
@@ -849,13 +856,14 @@ void LauncherUI::RenderPlayTab() {
 
     float avail_w = ImGui::GetContentRegionAvail().x;
     float gap = 12.0f;
-    float card_w = (avail_w - 2.0f * gap) / 3.0f;
+    float card_w = (avail_w - 3.0f * gap) / 4.0f;
     float card_h = 86.0f;
 
     auto DrawPresetCard = [this](const char* id, const char* title, const char* desc, float w, float h) {
         bool is_active = (config_.preset == id) ||
                          (std::string(id) == "1080p_60" && config_.preset == "p1080_60") ||
-                         (std::string(id) == "1080p_30" && config_.preset == "vanilla");
+                         (std::string(id) == "1080p_30" && config_.preset == "vanilla") ||
+                         (std::string(id) == "deck_720" && config_.preset == "deck_30");
         ImVec2 p = ImGui::GetCursorScreenPos();
 
         ImGui::InvisibleButton(id, ImVec2(w, h));
@@ -867,11 +875,13 @@ void LauncherUI::RenderPlayTab() {
 
             std::string t = GetCurrentTimeString();
             if (std::string(id) == "neo_60") {
-                process_manager_.AppendLog("[" + t + "] Preset applied: Neo 60 fps (1440p -> 4K, MotionBlur=on, Force60FPS=on, RC_NEO_MODE=1).");
+                process_manager_.AppendLog("[" + t + "] Preset applied: Neo 60 FPS (PS4 Pro 1440p Native, Force60FPS=on, RC_NEO_MODE=1).");
             } else if (std::string(id) == "1080p_60") {
-                process_manager_.AppendLog("[" + t + "] Preset applied: 1080p 60 FPS (Native 1080p, MotionBlur=on, Force60FPS=on, Base PS4).");
-            } else {
-                process_manager_.AppendLog("[" + t + "] Preset applied: Original 1080p 30 FPS (PS4 Base experience, MotionBlur=on).");
+                process_manager_.AppendLog("[" + t + "] Preset applied: 1080p 60 FPS (Native 1080p, Force60FPS=on, Base PS4).");
+            } else if (std::string(id) == "1080p_30") {
+                process_manager_.AppendLog("[" + t + "] Preset applied: Original 1080p 30 FPS (PS4 Base experience).");
+            } else if (std::string(id) == "deck_720") {
+                process_manager_.AppendLog("[" + t + "] Preset applied: Steam Deck 720p 30 FPS (720p, 30 FPS, Blur=off, Bloom=off).");
             }
         }
 
@@ -890,17 +900,19 @@ void LauncherUI::RenderPlayTab() {
 
         // Desc
         if (LauncherFonts::Small) {
-            dl->AddText(LauncherFonts::Small, 14.0f, ImVec2(p.x + 14.0f, p.y + 36.0f), IM_COL32(160, 160, 160, 255), desc, nullptr, w - 28.0f);
+            dl->AddText(LauncherFonts::Small, 14.0f, ImVec2(p.x + 14.0f, p.y + 36.0f), IM_COL32(160, 160, 160, 255), desc, nullptr, w - 24.0f);
         } else {
             dl->AddText(ImVec2(p.x + 14.0f, p.y + 36.0f), IM_COL32(160, 160, 160, 255), desc);
         }
     };
 
-    DrawPresetCard("neo_60", "Neo 60 fps", "1440p native with 4K reconstruction. Forced 60 FPS. RC_NEO_MODE=1.", card_w, card_h);
+    DrawPresetCard("neo_60", "Neo 60 FPS", "1440p Native.\n60 FPS. Pro mode.", card_w, card_h);
     ImGui::SameLine(0, gap);
-    DrawPresetCard("1080p_60", "1080p 60 FPS", "Direct 1080p rendering. Forced 60 FPS. Base PS4 mode.", card_w, card_h);
+    DrawPresetCard("1080p_60", "1080p 60 FPS", "1080p Native.\n60 FPS. Base mode.", card_w, card_h);
     ImGui::SameLine(0, gap);
-    DrawPresetCard("1080p_30", "Original 1080p", "PS4 base experience. Standard 30 FPS target.", card_w, card_h);
+    DrawPresetCard("1080p_30", "1080p 30 FPS", "1080p Native.\n30 FPS. Original.", card_w, card_h);
+    ImGui::SameLine(0, gap);
+    DrawPresetCard("deck_720", "Deck 720p 30 FPS", "720p Window. 30 FPS.\nBlur & Bloom disabled.", card_w, card_h);
 
     EndSectionPanel();
 
@@ -1000,11 +1012,20 @@ void LauncherUI::RenderPlayTab() {
     ImGui::TextUnformatted("CONSOLE LOG");
     ImGui::PopStyleColor();
 
-    // Clear button on right
-    float clear_w = 60.0f;
-    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - clear_w - 14.0f, (34.0f - 24.0f) * 0.5f));
-    if (ImGui::Button("Clear", ImVec2(clear_w, 24.0f))) {
+    // Copy and Clear buttons on right
+    float btn_w = 60.0f;
+    float btn_gap = 8.0f;
+    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - 2.0f * btn_w - btn_gap - 14.0f, (34.0f - 24.0f) * 0.5f));
+    if (ImGui::Button("Copy", ImVec2(btn_w, 24.0f))) {
+        if (!flat_log_text_.empty()) {
+            ImGui::SetClipboardText(flat_log_text_.c_str());
+        }
+    }
+    ImGui::SameLine(0, btn_gap);
+    if (ImGui::Button("Clear", ImVec2(btn_w, 24.0f))) {
         process_manager_.ClearLogs();
+        flat_log_text_.clear();
+        last_log_count_ = 0;
     }
     if (LauncherFonts::Small) ImGui::PopFont();
 
@@ -1012,44 +1033,47 @@ void LauncherUI::RenderPlayTab() {
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
 
-    // Log Body (bg #121212)
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgConsole());
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
-    ImGui::BeginChild("LogBody", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
-
-    if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+    // Sync log string
     process_manager_.LockLogs([&](const std::vector<std::string>& logs) {
-        ImGuiListClipper clipper;
-        clipper.Begin((int)logs.size());
-        while (clipper.Step()) {
-            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-                const auto& line = logs[i];
-                if (line.find("[ERROR]") != std::string::npos || line.find("[Error]") != std::string::npos || line.find("Error") != std::string::npos) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorRed());
-                } else if (line.find("[WARNING]") != std::string::npos || line.find("[Warning]") != std::string::npos) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorWarn());
-                } else if (line.find("[SUCCESS]") != std::string::npos || line.find("successfully") != std::string::npos || line.find("detected") != std::string::npos) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorGreen());
-                } else if (line.find("---") != std::string::npos) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
-                } else {
-                    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
-                }
-
-                ImGui::TextUnformatted(line.c_str());
-                ImGui::PopStyleColor();
+        if (logs.size() != last_log_count_) {
+            flat_log_text_.clear();
+            for (const auto& l : logs) {
+                flat_log_text_ += l;
+                flat_log_text_ += '\n';
             }
+            last_log_count_ = logs.size();
+            should_scroll_bottom_ = true;
         }
     });
 
-    if (auto_scroll_log_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 32.0f) {
-        ImGui::SetScrollHereY(1.0f);
-    }
-    if (LauncherFonts::Small) ImGui::PopFont();
+    // Native console text box: supports full click-and-drag mouse text selection,
+    // word selection on double-click, line selection on triple-click, Ctrl+C to copy selection,
+    // Ctrl+A to select all, and right-click context menu.
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, UITheme::BgConsole());
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
+    ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, IM_COL32(0, 120, 215, 200));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(14.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
 
-    ImGui::EndChild();
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor();
+    if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+
+    ImGuiInputTextFlags input_flags = ImGuiInputTextFlags_ReadOnly;
+    ImVec2 log_body_size = ImGui::GetContentRegionAvail();
+    ImGui::InputTextMultiline("##ConsoleLogBuffer", (char*)flat_log_text_.c_str(), flat_log_text_.size() + 1,
+                              log_body_size, input_flags);
+
+    ImGuiID child_id = ImGui::GetID("##ConsoleLogBuffer");
+    if (auto_scroll_log_ && should_scroll_bottom_ && ImGui::GetActiveID() != child_id) {
+        ImGuiWindow* child_win = ImGui::FindWindowByID(child_id);
+        if (child_win != nullptr) {
+            child_win->Scroll.y = child_win->ScrollMax.y;
+            should_scroll_bottom_ = false;
+        }
+    }
+
+    if (LauncherFonts::Small) ImGui::PopFont();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(3);
 
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
@@ -1103,7 +1127,7 @@ void LauncherUI::RenderSettingsTab() {
         // Column 1: Resolution Mode
         ImGui::TableSetColumnIndex(0);
         const char* res_modes[] = {
-            "PS4 Pro Neo (1440p -> 4K Reconstructed)",
+            "PS4 Pro (Neo) - 1440p Native",
             "Direct 1080p (Native 1920x1080)",
             "900p (-framebuffer 900)",
             "720p (-framebuffer 720) [Deck Native]",
@@ -1145,10 +1169,16 @@ void LauncherUI::RenderSettingsTab() {
         RenderSettingRowCheckbox("Force 60 FPS", "Writes Game.Force60FPS = true to pkg_settings.set",
                                  "##Force60FPS", &config_.graphics.force_60fps, nullptr, &changed);
 
-        // Column 2: Motion Blur
+        // Column 2: Disable Motion Blur
         ImGui::TableSetColumnIndex(1);
-        RenderSettingRowCheckbox("Motion Blur", "Writes MotionBlurEnable = true to pkg_settings.set",
-                                 "##MotionBlur", &config_.graphics.motion_blur, nullptr, &changed);
+        bool disable_motion_blur = !config_.graphics.motion_blur;
+        bool mb_changed = false;
+        RenderSettingRowCheckbox("Disable Motion Blur", "Writes MotionBlurEnable = false to pkg_settings.set",
+                                 "##DisableMotionBlur", &disable_motion_blur, nullptr, &mb_changed);
+        if (mb_changed) {
+            config_.graphics.motion_blur = !disable_motion_blur;
+            changed = true;
+        }
 
         // --- ROW 3 ---
         ImGui::TableNextRow(0, 46.0f);
@@ -1356,7 +1386,7 @@ void LauncherUI::RenderManualEditTab() {
         // 3. PS4 Hardware Target (Neo Mode)
         bool is_neo = (config_.graphics.resolution_mode == "1440p_neo");
         Row("PS4 Hardware Target",
-            is_neo ? "PS4 Pro / Neo (4K Target, 6GB RAM)" : "PS4 Base Model (Standard 5GB RAM)",
+            is_neo ? "PS4 Pro (Neo) - 1440p Native (6GB RAM)" : "PS4 Base Model (Standard 5GB RAM)",
             "Environment Variable", false,
             is_neo ? "RC_NEO_MODE=1" : "(Base PS4: RC_NEO_MODE=0)");
 
@@ -1366,10 +1396,10 @@ void LauncherUI::RenderManualEditTab() {
         bool res_is_file = true;
         std::string res_rule = "(PS4 Base 1080p native)";
         if (config_.graphics.resolution_mode == "1440p_neo") {
-            res_val = "1440p -> 4K (Neo Reconstruct)";
+            res_val = "1440p (Native PS4 Pro)";
             res_target = "Environment Variable";
             res_is_file = false;
-            res_rule = "RC_NEO_MODE=1 (Dynamic 1440p -> 4K)";
+            res_rule = "RC_NEO_MODE=1 (PS4 Pro Mode)";
         } else if (config_.graphics.resolution_mode == "1080p") {
             res_val = "1080p (Native 1920x1080)";
             res_rule = "(PS4 Base 1080p native)";
@@ -1424,7 +1454,7 @@ void LauncherUI::RenderManualEditTab() {
 
         // 10. Mouse Look Controls
         std::ostringstream sens_ss;
-        sens_ss << config_.controls.mouse_sensitivity;
+        sens_ss << std::fixed << std::setprecision(2) << config_.controls.mouse_sensitivity;
         std::string mouse_val = config_.controls.mouse_look ?
             ("Active (Sens: " + sens_ss.str() + "x)") : "Disabled";
         std::string mouse_rule = config_.controls.mouse_look ?
@@ -1546,7 +1576,7 @@ void LauncherUI::RenderManualEditTab() {
 // =============================================================================
 void LauncherUI::RenderGameSetupTab() {
     // 1. Game Directory Panel
-    BeginSectionPanel("GameDirPanel", "GAME DIRECTORY (CUSA01073)", nullptr);
+    BeginSectionPanel("GameDirPanel", "GAME DIRECTORY (CUSA01073 / CUSA01047)", nullptr);
 
     float browse_folder_w = 160.0f;
     float browse_file_w = 170.0f;
@@ -1612,7 +1642,7 @@ void LauncherUI::RenderGameSetupTab() {
     }
 
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
-    ImGui::TextUnformatted("(Or drag & drop CUSA01073 / eboot.bin directly onto this window)");
+    ImGui::TextUnformatted("(Or drag & drop CUSA01073 / CUSA01047 / eboot.bin directly onto this window)");
     ImGui::PopStyleColor();
     if (LauncherFonts::Small) ImGui::PopFont();
 
@@ -1651,7 +1681,7 @@ void LauncherUI::RenderGameSetupTab() {
         ImGui::PopStyleColor();
         if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
         ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
-        ImGui::TextUnformatted("Please select or drag & drop a valid CUSA01073 folder containing eboot.bin.");
+        ImGui::TextUnformatted("Please select or drag & drop a valid game folder (CUSA01073 or CUSA01047) containing eboot.bin.");
         ImGui::PopStyleColor();
         if (LauncherFonts::Small) ImGui::PopFont();
     }

@@ -68,6 +68,9 @@ private:
     char game_path_buf_[1024]{0};
     std::string status_message_;
     bool auto_scroll_log_{true};
+    std::string flat_log_text_;
+    size_t last_log_count_{0};
+    bool should_scroll_bottom_{true};
     bool is_preparing_{false};
     bool auto_launch_pending_{false};
     std::string prep_log_;

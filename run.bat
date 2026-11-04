@@ -17,13 +17,17 @@ if "%GAME_DIR%"=="" (
     if exist "..\CUSA01073" set "GAME_DIR=..\CUSA01073"
     if exist "game\CUSA01073" set "GAME_DIR=game\CUSA01073"
     if exist "..\game\CUSA01073" set "GAME_DIR=..\game\CUSA01073"
+    if exist "CUSA01047" set "GAME_DIR=CUSA01047"
+    if exist "..\CUSA01047" set "GAME_DIR=..\CUSA01047"
+    if exist "game\CUSA01047" set "GAME_DIR=game\CUSA01047"
+    if exist "..\game\CUSA01047" set "GAME_DIR=..\game\CUSA01047"
 )
 
 if "%GAME_DIR%"=="" (
-    echo Please enter path to CUSA01073 game directory.
-    echo (Or drag and drop the CUSA01073 folder onto this bat file)
+    echo Please enter path to CUSA01073 or CUSA01047 game directory.
+    echo (Or drag and drop the CUSA01073/CUSA01047 folder onto this bat file)
     echo.
-    set /p "GAME_DIR=Path to CUSA01073: "
+    set /p "GAME_DIR=Path to game directory: "
 )
 
 set GAME_DIR=%GAME_DIR:"=%

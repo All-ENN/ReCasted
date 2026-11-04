@@ -134,7 +134,6 @@ int main(int argc, char* argv[]) {
         SDL_SetRenderDrawColorFloat(renderer, 0.094f, 0.094f, 0.094f, 1.0f);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
-        SDL_RenderPresent(renderer);
 
         if (!dump_screenshot_path.empty()) {
             if (++frame_count >= 5) {
@@ -146,6 +145,8 @@ int main(int argc, char* argv[]) {
                 running = false;
             }
         }
+
+        SDL_RenderPresent(renderer);
 
         // Power Saver & Background Throttle:
         // When game is running, throttle launcher down to 10 FPS (100ms)

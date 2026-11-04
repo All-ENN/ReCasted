@@ -34,14 +34,19 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.cap_texture_streaming = false;
         graphics.use_binary_patches = false;
         graphics.direct_memory_gb = 5;
-    } else if (name == "deck_720") {
+    } else if (name == "deck_720" || name == "deck_30") {
+        preset = "deck_720";
         graphics.resolution_mode = "720p";
-        graphics.force_60fps = true;
-        graphics.motion_blur = true;
-        graphics.disable_bloom = false;
-        graphics.cap_texture_streaming = true;
+        graphics.force_60fps = false; // 30 FPS target
+        graphics.motion_blur = false; // Motion blur off by default for Deck
+        graphics.disable_bloom = true; // Bloom off by default for Deck
+        graphics.cap_texture_streaming = false;
         graphics.use_binary_patches = false;
-        graphics.direct_memory_gb = 4;
+        graphics.direct_memory_gb = 5;
+        graphics.window_width = 1280;
+        graphics.window_height = 720;
+        graphics.internal_width = 1280;
+        graphics.internal_height = 720;
     }
 }
 

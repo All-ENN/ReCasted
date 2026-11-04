@@ -362,20 +362,49 @@ static int key_from_name(const char *name) {
     const SDL_Scancode s=SDL_GetScancodeFromName(name);
     return s==SDL_SCANCODE_UNKNOWN ? -1 : (int)s;
 }
+/* Locale-invariant float parser supporting both '.' and ',' decimal separators */
+static float parse_float_invariant(const char *s) {
+    if (!s) return 0.0f;
+    while (*s == ' ' || *s == '\t') s++;
+    float sign = 1.0f;
+    if (*s == '-') { sign = -1.0f; s++; }
+    else if (*s == '+') { s++; }
+    double int_part = 0.0;
+    while (*s >= '0' && *s <= '9') {
+        int_part = int_part * 10.0 + (*s - '0');
+        s++;
+    }
+    double frac_part = 0.0;
+    double div = 1.0;
+    if (*s == '.' || *s == ',') {
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            frac_part = frac_part * 10.0 + (*s - '0');
+            div *= 10.0;
+            s++;
+        }
+    }
+    return (float)(sign * (int_part + frac_part / div));
+}
+
 /* Mouse look (bbport.ini): mouse_look=0 leaves the mouse alone; mouse_sensitivity (default 1:
- * ~1000 pixels/s turn the camera at full speed), mouse_invert_y=1. */
+ * ~1200 pixels/s turn the camera at full speed), mouse_invert_y=1. */
 static int mouse_look=1, mouse_invert_y;
 static float mouse_sensitivity=1.0f;
 /* key.<input>= / pad.<input>= lines of the settings file. */
 static void load_bindings(void) {
     bind_defaults();
     mouse_look=1; mouse_invert_y=0; mouse_sensitivity=1.0f;
+    int sens_from_env = 0;
     const char *env_look=pad_env("RC_MOUSE_LOOK","BB_MOUSE_LOOK");
     if (env_look && *env_look) mouse_look=atoi(env_look)!=0;
     const char *env_sens=pad_env("RC_MOUSE_SENSITIVITY","BB_MOUSE_SENSITIVITY");
     if (env_sens && *env_sens) {
-        const float v=strtof(env_sens,NULL);
-        if (v>=0.05f && v<=20.0f) mouse_sensitivity=v;
+        const float v=parse_float_invariant(env_sens);
+        if (v>=0.05f && v<=20.0f) {
+            mouse_sensitivity=v;
+            sens_from_env = 1;
+        }
     }
     const char *env_inv=pad_env("RC_MOUSE_INVERT_Y","BB_MOUSE_INVERT_Y");
     if (env_inv && *env_inv) mouse_invert_y=atoi(env_inv)!=0;
@@ -386,7 +415,11 @@ static void load_bindings(void) {
         else if ((try_f = fopen("bbport.ini", "r"))) { fclose(try_f); path = "bbport.ini"; }
     }
     FILE *f=path ? fopen(path,"r") : NULL;
-    if (!f) return;
+    if (!f) {
+        printf("Runtime: mouse controls: look=%d, sensitivity=%.2f, invert_y=%d\n",
+               mouse_look, mouse_sensitivity, mouse_invert_y);
+        return;
+    }
     char line[512];
     while (fgets(line,sizeof line,f)) {
         const int keyboard=!strncmp(line,"key.",4), pad=!strncmp(line,"pad.",4);
@@ -396,8 +429,10 @@ static void load_bindings(void) {
             if (!strncmp(line,"mouse_look=",11)) mouse_look=atoi(value)!=0;
             else if (!strncmp(line,"mouse_invert_y=",15)) mouse_invert_y=atoi(value)!=0;
             else if (!strncmp(line,"mouse_sensitivity=",18)) {
-                const float v=strtof(value,NULL);
-                if (v>=0.05f && v<=20.0f) mouse_sensitivity=v;
+                if (!sens_from_env) {
+                    const float v=parse_float_invariant(value);
+                    if (v>=0.05f && v<=20.0f) mouse_sensitivity=v;
+                }
             }
             continue;
         }
@@ -424,6 +459,8 @@ static void load_bindings(void) {
         }
     }
     fclose(f);
+    printf("Runtime: mouse controls: look=%d, sensitivity=%.2f, invert_y=%d\n",
+           mouse_look, mouse_sensitivity, mouse_invert_y);
 }
 /* The mouse while the window holds it: buttons, and the wheel as short presses (one per notch,
  * each held and released for a few frames so the game sees it). */
@@ -519,7 +556,13 @@ static void apply_mouse_look(PadData *d, double dx, double dy, uint64_t now, int
         deadzone=env && *env ? atoi(env) : 16;
         if (deadzone<0 || deadzone>100) deadzone=16;
     }
-    const float gain=127.0f/(400.0f*LOOK_TAU_US/1e6f)*mouse_sensitivity, decay=1.0f-dt/LOOK_TAU_US;
+    static float ref_speed = -1.0f;
+    if (ref_speed < 0.0f) {
+        const char *env_ref = pad_env("RC_MOUSE_REF_SPEED", NULL);
+        ref_speed = env_ref && *env_ref ? parse_float_invariant(env_ref) : 1000.0f;
+        if (ref_speed < 100.0f || ref_speed > 10000.0f) ref_speed = 1000.0f;
+    }
+    const float gain=127.0f/(ref_speed*LOOK_TAU_US/1e6f)*mouse_sensitivity, decay=1.0f-dt/LOOK_TAU_US;
     look_x=look_x*decay+(float)dx*gain;
     look_y=look_y*decay+(float)(mouse_invert_y ? -dy : dy)*gain;
 

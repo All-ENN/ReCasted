@@ -21,6 +21,10 @@ if [ -z "$GAME_DIR" ]; then
         GAME_DIR="$ROOT/game/CUSA01073"
     elif [ -d "$ROOT/CUSA01073" ]; then
         GAME_DIR="$ROOT/CUSA01073"
+    elif [ -d "$ROOT/game/CUSA01047" ]; then
+        GAME_DIR="$ROOT/game/CUSA01047"
+    elif [ -d "$ROOT/CUSA01047" ]; then
+        GAME_DIR="$ROOT/CUSA01047"
     fi
 fi
 
@@ -28,8 +32,8 @@ if [ -z "$GAME_DIR" ]; then
     echo "======================================================="
     echo "        ReCasted - Ratchet & Clank PS4 Loader"
     echo "======================================================="
-    echo "Please enter path to CUSA01073 game directory:"
-    read -r -p "Path to CUSA01073: " GAME_DIR
+    echo "Please enter path to game directory (CUSA01073 / CUSA01047):"
+    read -r -p "Path to CUSA01073 / CUSA01047: " GAME_DIR
 fi
 
 if [ ! -d "$GAME_DIR" ]; then
