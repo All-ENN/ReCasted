@@ -1,7 +1,9 @@
 # ReCasted
 ---
 
-**Target:** *Ratchet & Clank (PS4)* — **CUSA01073 v1.09**
+**Target:** *Ratchet & Clank (PS4)*
+- **CUSA01073 v1.09 (EU)** — Status: Fully Playable
+- **CUSA01047 v1.09 (USA)** — Status: Supported
 
 ReCasted is a minimal, lightweight High-Level Emulation (HLE) compatibility layer and native PC loader designed to execute *Ratchet & Clank (PS4)* directly on host x86-64 hardware without full-system emulation or virtualization overhead.
 
@@ -35,7 +37,7 @@ By bridging Sony Orbis OS system calls and the Liverpool GNM graphics pipeline d
 ### Requirements
 - 64-bit Windows 10 (1903+) or Windows 11 / 64-bit Linux.
 - A Vulkan 1.3 capable GPU with up-to-date drivers.
-- A legally obtained dump of *Ratchet & Clank (PS4)* (**CUSA01073 v1.09**).
+- A legally obtained dump of *Ratchet & Clank (PS4)* (**CUSA01073** or **CUSA01047**, v1.09).
 - *(No Python required — initial setup is handled automatically by the built-in native tool).*
 
 ### Quick Start (GUI Launcher — Recommended)
@@ -126,7 +128,7 @@ ReCasted is built upon the groundbreaking work of the open-source PlayStation 4 
 
 - ReCasted is an independent, non-commercial research and preservation project and is not affiliated with, endorsed by, or associated with Sony Interactive Entertainment, Insomniac Games, or any of their subsidiaries.
 - This software contains **no proprietary code, game assets, decrypted firmware, or Sony encryption keys**.
-- To use ReCasted, you must provide your own legally obtained copy of *Ratchet & Clank (PS4)* (**CUSA01073 v1.09**) dumped from your own PlayStation 4 console.
+- To use ReCasted, you must provide your own legally obtained copy of *Ratchet & Clank (PS4)* (**CUSA01073** or **CUSA01047**, v1.09) dumped from your own PlayStation 4 console.
 
 ## License
 
