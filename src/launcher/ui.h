@@ -124,7 +124,6 @@ private:
     void ResetTrophyProgress();
     void CheckTrophiesRefresh(bool force = false);
     std::filesystem::path GetTrophiesLogPath() const;
-    void UnlockSneakyTradeTrophy();
 
     // Helper utilities
     void UpdateManualCommandFromConfig();

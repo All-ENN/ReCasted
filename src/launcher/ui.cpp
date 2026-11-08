@@ -1585,84 +1585,6 @@ void LauncherUI::CheckTrophiesRefresh(bool force) {
     RefreshTrophies();
 }
 
-void LauncherUI::UnlockSneakyTradeTrophy() {
-    constexpr int TRADE_TROPHY_ID = 46;
-    if (trophy_states_[TRADE_TROPHY_ID].unlocked) {
-        return;
-    }
-
-    auto now_ts = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-
-    auto append_trophy = [](const std::filesystem::path& p, int id, int64_t ts) {
-        std::error_code ec;
-        std::filesystem::create_directories(p.parent_path(), ec);
-
-        bool already_has_id = false;
-        if (std::filesystem::exists(p, ec)) {
-            std::ifstream in(p);
-            std::string line;
-            while (std::getline(in, line)) {
-                std::istringstream iss(line);
-                int cur_id = -1;
-                if (iss >> cur_id && cur_id == id) {
-                    already_has_id = true;
-                    break;
-                }
-            }
-        }
-        if (!already_has_id) {
-            std::ofstream out(p, std::ios::app);
-            if (out.is_open()) {
-                out << id << " " << ts << "\n";
-            }
-        }
-    };
-
-    std::vector<std::filesystem::path> log_targets = {
-        GetTrophiesLogPath(),
-        app_dir_ / "trophies" / "trophies.log",
-        std::filesystem::path("trophies/trophies.log"),
-    };
-    if (!config_.user_dir.empty()) {
-        std::filesystem::path u(config_.user_dir);
-        if (u.is_relative()) u = app_dir_ / u;
-        log_targets.push_back(u / "trophies" / "trophies.log");
-        log_targets.push_back(u / "trophies.log");
-    }
-
-    for (const auto& target : log_targets) {
-        append_trophy(target, TRADE_TROPHY_ID, now_ts);
-    }
-
-    trophy_states_[TRADE_TROPHY_ID].unlocked = true;
-    trophy_states_[TRADE_TROPHY_ID].timestamp = now_ts;
-
-    // Check if Platinum is unlocked by completing this trophy
-    bool unlocked_arr[rc::trophy::TOTAL_TROPHIES];
-    for (int i = 0; i < rc::trophy::TOTAL_TROPHIES; ++i) {
-        unlocked_arr[i] = trophy_states_[i].unlocked;
-    }
-    bool plat_awarded = false;
-    if (rc::trophy::IsPlatinumDue(unlocked_arr) && !trophy_states_[rc::trophy::PLATINUM_ID].unlocked) {
-        trophy_states_[rc::trophy::PLATINUM_ID].unlocked = true;
-        trophy_states_[rc::trophy::PLATINUM_ID].timestamp = now_ts;
-        for (const auto& target : log_targets) {
-            append_trophy(target, rc::trophy::PLATINUM_ID, now_ts);
-        }
-        plat_awarded = true;
-    }
-
-    RefreshTrophies();
-
-    std::string t = GetCurrentTimeString();
-    process_manager_.AppendLog("[" + t + "] [Trophies] Sneaky Button activated: P2P holocard trade loopback transaction simulated.");
-    process_manager_.AppendLog("[" + t + "] [Trophies] Trophy #46 (Trade Up) unlocked.");
-    if (plat_awarded) {
-        process_manager_.AppendLog("[" + t + "] [Trophies] All base trophies satisfied. Platinum Trophy #0 (The Hero of Heroes) unlocked.");
-    }
-}
-
 void LauncherUI::ResetTrophyProgress() {
     std::vector<std::filesystem::path> targets = {
         GetTrophiesLogPath(),
@@ -1868,20 +1790,6 @@ void LauncherUI::RenderTrophiesTab() {
     ImGui::Checkbox("Show Hidden Trophies", &show_hidden_trophies_);
     ImGui::PopStyleColor();
 
-    // Sneaky Button for Holocard Trading (Trophy #46: Trade Up)
-    if (!trophy_states_[46].unlocked) {
-        ImGui::SameLine(0, 20.0f);
-        ImGui::SetCursorPosY(row_y);
-        ImVec2 p_btn = ImGui::GetCursorScreenPos();
-        if (DrawCustomButton("SneakyBtnTop", "Sneaky Button", p_btn, ImVec2(130.0f, 28.0f),
-                             IM_COL32(255, 140, 0, 255), IM_COL32(255, 160, 36, 255),
-                             IM_COL32(255, 140, 0, 255), IM_COL32(0, 0, 0, 255),
-                             LauncherFonts::Regular,
-                             "P2P holocard trade negotiation bypassed.\nEmulate loopback trade transaction to unlock trophy #46 ('Trade Up').")) {
-            UnlockSneakyTradeTrophy();
-        }
-    }
-
     EndSectionPanel();
 
     ImGui::Dummy(ImVec2(0, 4.0f));
@@ -1939,10 +1847,6 @@ void LauncherUI::RenderTrophiesTab() {
         float text_offset_x = pad_x + badge_w + 14.0f;
         float right_pad = 16.0f;
 
-        bool is_sneaky_target = (i == 46 && !is_unlocked);
-        float sneaky_btn_w = 140.0f;
-        float sneaky_btn_h = 26.0f;
-
         std::string status_str;
         std::string time_str;
         if (is_unlocked) {
@@ -1953,9 +1857,6 @@ void LauncherUI::RenderTrophiesTab() {
         }
 
         float wrap_w = card_w - text_offset_x - right_pad;
-        if (is_sneaky_target) {
-            wrap_w -= (sneaky_btn_w + 14.0f);
-        }
         if (wrap_w < 100.0f) wrap_w = 100.0f;
 
         float card_h = 76.0f;
@@ -1965,8 +1866,7 @@ void LauncherUI::RenderTrophiesTab() {
             if (needed_h > card_h) card_h = needed_h;
         }
 
-        float inv_w = is_sneaky_target ? (card_w - sneaky_btn_w - right_pad - 10.0f) : card_w;
-        ImGui::InvisibleButton("CardBtn", ImVec2(inv_w, card_h));
+        ImGui::InvisibleButton("CardBtn", ImVec2(card_w, card_h));
         bool is_hovered = ImGui::IsItemHovered();
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -2012,9 +1912,6 @@ void LauncherUI::RenderTrophiesTab() {
         float total_st_w = status_sz.x + (time_str.empty() ? 0.0f : (time_sz.x + 8.0f));
 
         float st_x = p.x + card_w - right_pad - total_st_w;
-        if (is_sneaky_target) {
-            st_x -= (sneaky_btn_w + 12.0f);
-        }
         float st_y = p.y + 13.0f;
 
         if (is_unlocked) {
@@ -2050,20 +1947,6 @@ void LauncherUI::RenderTrophiesTab() {
             dl->AddText(LauncherFonts::Small, 14.5f, ImVec2(p.x + text_offset_x, p.y + 38.0f), desc_col, desc.c_str(), nullptr, wrap_w);
         } else {
             dl->AddText(ImVec2(p.x + text_offset_x, p.y + 38.0f), desc_col, desc.c_str());
-        }
-
-        if (is_sneaky_target) {
-            float btn_x = p.x + card_w - right_pad - sneaky_btn_w;
-            float btn_y = p.y + (card_h - sneaky_btn_h) * 0.5f;
-            if (DrawCustomButton("SneakyBtnCard", "Sneaky Button", ImVec2(btn_x, btn_y),
-                                 ImVec2(sneaky_btn_w, sneaky_btn_h),
-                                 IM_COL32(255, 140, 0, 255), IM_COL32(255, 160, 36, 255),
-                                 IM_COL32(255, 140, 0, 255), IM_COL32(0, 0, 0, 255),
-                                 LauncherFonts::Small,
-                                 "P2P holocard trade negotiation bypassed.\nEmulate loopback trade transaction to unlock trophy #46 ('Trade Up').")) {
-                UnlockSneakyTradeTrophy();
-            }
-            ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + card_h));
         }
 
         ImGui::PopID();
