@@ -24,9 +24,11 @@ By bridging Sony Orbis OS system calls and the Liverpool GNM graphics pipeline d
 | Platform / Specifications | Target Resolution & FPS | Observed Performance |
 |---|---|---|
 | **Desktop:** AMD Ryzen 5 5600, 32 GB DDR4-3600 MHz, NVIDIA GeForce RTX 3070 | 1080p @ 60 FPS | Steady 60 FPS across combat and level transitions |
-| **Desktop:** AMD Ryzen 5 5600, 32 GB DDR4-3600 MHz, NVIDIA GeForce RTX 3070 | 1440p -> 1080p @ 50–60 FPS | Playable in PS4 Pro (Neo) mode with presenter scaling |
+| **Desktop:** AMD Ryzen 5 5600, 32 GB DDR4-3600 MHz, NVIDIA GeForce RTX 3070 | 1440p -> 1080p @ 50–60 FPS\* | Playable in PS4 Pro (Neo) mode with presenter scaling |
 | **Handheld:** Steam Deck OLED (AMD Van Gogh APU, 15W TDP) | 720p @ 30 FPS | Rock-solid 30 FPS, smooth frame pacing throughout |
 | **Mobile / iGPU:** Intel Core i5-1145G7, 16 GB LPDDR4X-4266 MHz, Intel Iris Xe G7 (96 EU) | 480p @ 26–30 FPS | Low-power / iGPU testing baseline |
+
+*\* Evil smoke and fog can drop this down to 40 FPS.*
 
 ## How to Run
 
