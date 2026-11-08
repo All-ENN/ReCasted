@@ -412,6 +412,18 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
     if (flags & MAP_FIXED_FLAG) {
         if (!address || address%PAGE) return INVALID;
         if ((flags & MAP_NO_OVERWRITE) && overlaps(address,address+size,1)) return NO_MEMORY;
+        /* When replacing an existing mapping via MAP_FIXED, notify the GPU to unmap
+         * all overlapping non-reserved VMAs first so zombie textures and GPU-modified
+         * buffers are discarded before host memory is altered. */
+        if (hook_unmap) {
+            for (size_t i=vma_index(address); i<vma_count && vmas[i].start<address+size; ++i) {
+                if (vmas[i].kind!=KIND_RESERVED) {
+                    uintptr_t a=vmas[i].start>address ? vmas[i].start : address;
+                    uintptr_t b=vmas[i].end<address+size ? vmas[i].end : address+size;
+                    hook_unmap(a, b-a);
+                }
+            }
+        }
     } else {
         if (kind==KIND_FLEXIBLE && (!address || address<FLEX_BASE)) address=FLEX_BASE;
         address=find_free(address,size,alignment);
@@ -579,6 +591,10 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
     return result;
 }
 static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
+    if (flags & MAP_FIXED_FLAG) {
+        rcgpu_wait_idle();
+        rcgpu_drain_stream_copies();
+    }
     void *requested = inout ? *inout : NULL;
     write_lock();
     int32_t result=map_flexible_locked(inout,size,prot,flags);

@@ -466,8 +466,9 @@ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
     SmallVector<ImageId, 16> deleted_images;
     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
-        // TODO: Download image data back to host.
-        FreeImage(id);
+        if (True(slot_images[id].flags & ImageFlagBits::Registered)) {
+            FreeImage(id);
+        }
     }
 }
 
@@ -574,13 +575,34 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         // Compressed view of uncompressed image with same block size.
         if (image_info.props.is_block && !cache_image.info.props.is_block) {
+            if (binding == BindingType::Texture) {
+                if (safe_to_delete) {
+                    FreeImage(cache_image_id);
+                }
+                return {merged_image_id, -1, -1};
+            }
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
         if (image_info.guest_size == cache_image.info.guest_size &&
             (image_info.type == AmdGpu::ImageType::Color3D ||
              cache_image.info.type == AmdGpu::ImageType::Color3D)) {
+            if (binding == BindingType::Texture) {
+                if (safe_to_delete) {
+                    FreeImage(cache_image_id);
+                }
+                return {merged_image_id, -1, -1};
+            }
             return {ExpandImage(image_info, cache_image_id), -1, -1};
+        }
+
+        // Different pixel dimensions at the exact same base address cannot be a subresource view:
+        // mip 0 always starts at base address offset 0. This is a pool/scratch heap reallocation.
+        if (image_info.size != cache_image.info.size) {
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
         }
 
         const bool pow2_padding_only =
@@ -592,13 +614,20 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             cache_image.info.resources.layers == 1;
 
         // Size and resources are less than or equal, use image view.
-        if (image_info.pixel_format != cache_image.info.pixel_format ||
-            image_info.guest_size <= cache_image.info.guest_size || pow2_padding_only) {
+        if (image_info.resources <= cache_image.info.resources &&
+            (image_info.pixel_format != cache_image.info.pixel_format ||
+             image_info.guest_size <= cache_image.info.guest_size || pow2_padding_only)) {
             auto result_id = merged_image_id ? merged_image_id : cache_image_id;
             const auto& result_image = slot_images[result_id];
             const bool is_compatible =
                 IsVulkanFormatCompatible(result_image.info.pixel_format, image_info.pixel_format);
-            return {is_compatible ? result_id : ImageId{}, -1, -1};
+            if (!is_compatible) {
+                if (safe_to_delete) {
+                    FreeImage(cache_image_id);
+                }
+                return {merged_image_id, -1, -1};
+            }
+            return {result_id, -1, -1};
         }
 
         // Same type, tile mode, pixel dimensions, and resources:
@@ -621,6 +650,12 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         if (image_info.type == cache_image.info.type &&
             (image_info.resources > cache_image.info.resources ||
              image_info.guest_size > cache_image.info.guest_size)) {
+            if (binding == BindingType::Texture) {
+                if (safe_to_delete) {
+                    FreeImage(cache_image_id);
+                }
+                return {merged_image_id, -1, -1};
+            }
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
@@ -750,14 +785,25 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         LOG_WARNING(Render_Vulkan,
                     "Encountered unresolvable image overlap with equal memory address, attempting fallback ExpandImage.");
+        if (binding == BindingType::Texture) {
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
         return {ExpandImage(image_info, cache_image_id), -1, -1};
     }
 
     // Right overlap, the image requested is a possible subresource of the image from cache.
     if (image_info.guest_address > cache_image.info.guest_address) {
-        if (auto mip = image_info.MipOf(cache_image.info); mip >= 0) {
-            if (auto slice = image_info.SliceOf(cache_image.info, mip); slice >= 0) {
-                return {cache_image_id, mip, slice};
+        // Sampled textures (BindingType::Texture) and depth targets (BindingType::DepthTarget / shadow maps)
+        // are standalone resources; they are NEVER a subresource view of an older cached image at a lower address.
+        if (binding != BindingType::Texture && binding != BindingType::DepthTarget &&
+            !image_info.props.is_depth && !cache_image.info.props.is_depth) {
+            if (auto mip = image_info.MipOf(cache_image.info); mip >= 0) {
+                if (auto slice = image_info.SliceOf(cache_image.info, mip); slice >= 0) {
+                    return {cache_image_id, mip, slice};
+                }
             }
         }
 
@@ -766,33 +812,41 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             FreeImage(cache_image_id);
         }
 
-        return {{}, -1, -1};
+        return {merged_image_id, -1, -1};
     } else {
         // Left overlap, the image from cache is a possible subresource of the image requested
-        if (auto mip = cache_image.info.MipOf(image_info); mip >= 0) {
-            if (auto slice = cache_image.info.SliceOf(image_info, mip); slice >= 0) {
-                // We have a larger image created and a separate one, representing a subres of it
-                // bound as render target. In this case we need to rebind render target.
-                if (cache_image.binding.is_target) {
-                    cache_image.binding.needs_rebind = 1u;
-                    NoteRebind();
-                    if (merged_image_id) {
-                        Image& merged = slot_images[merged_image_id];
-                        TouchImage(merged);
-                        merged.binding.is_target = 1u;
+        if (binding != BindingType::Texture && binding != BindingType::DepthTarget &&
+            !image_info.props.is_depth && !cache_image.info.props.is_depth) {
+            if (auto mip = cache_image.info.MipOf(image_info); mip >= 0) {
+                if (auto slice = cache_image.info.SliceOf(image_info, mip); slice >= 0) {
+                    // We have a larger image created and a separate one, representing a subres of it
+                    // bound as render target. In this case we need to rebind render target.
+                    if (cache_image.binding.is_target) {
+                        cache_image.binding.needs_rebind = 1u;
+                        NoteRebind();
+                        if (merged_image_id) {
+                            Image& merged = slot_images[merged_image_id];
+                            TouchImage(merged);
+                            merged.binding.is_target = 1u;
+                        }
+
+                        FreeImage(cache_image_id);
+                        return {merged_image_id, -1, -1};
                     }
 
-                    FreeImage(cache_image_id);
-                    return {merged_image_id, -1, -1};
-                }
-
-                // We need to have a larger, already allocated image to copy this one into
-                if (merged_image_id) {
-                    auto& merged_image = slot_images[merged_image_id];
-                    runtime.CopyMip(&cache_image, &merged_image, mip, slice);
-                    FreeImage(cache_image_id);
+                    // We need to have a larger, already allocated image to copy this one into
+                    if (merged_image_id) {
+                        auto& merged_image = slot_images[merged_image_id];
+                        runtime.CopyMip(&cache_image, &merged_image, mip, slice);
+                        FreeImage(cache_image_id);
+                    }
                 }
             }
+        }
+
+        // Image isn't a subresource (or is a texture reuse chance overlap).
+        if (safe_to_delete) {
+            FreeImage(cache_image_id);
         }
     }
 
@@ -806,8 +860,12 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
+    // Only carry over the old contents when they hold GPU-written data that guest memory lacks.
+    // A CPU-dirty source is stale (e.g. a streamed texture rewritten in a reused pool slot);
+    // copying it would overwrite the fresh upload with old data.
+    const bool src_has_gpu_data = src_image.HasGpuValidData();
+
     RefreshImage(new_image);
-    runtime.CopyImage(&src_image, &new_image);
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
@@ -816,7 +874,10 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
 
     TrackImage(new_image_id);
     new_image.flags &= ~ImageFlagBits::Dirty;
-    new_image.flags |= src_image.flags & ImageFlagBits::GpuModified;
+    if (src_has_gpu_data) {
+        runtime.CopyImage(&src_image, &new_image);
+        new_image.flags |= src_image.flags & ImageFlagBits::GpuModified;
+    }
     FreeImage(image_id);
 
     return new_image_id;
@@ -1631,17 +1692,12 @@ void TextureCache::RefreshImage(Image& image) {
 
     if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
         False(image.flags & ImageFlagBits::CpuDirty)) {
-        // The image size should be less than page size to be considered MaybeCpuDirty
-        // So this calculation should be very uncommon and reasonably fast
-        // For now we'll just check up to 64 first pixels
+        // The image size should be less than page size to be considered MaybeCpuDirty.
+        // Hash the full mapped/guest size (matching MarkAsMaybeDirty) to correctly detect
+        // modifications anywhere in the image, such as 1D color palettes / LUTs.
         const auto addr = std::bit_cast<u8*>(image.info.guest_address);
-        const u32 w = std::min(image.info.size.width, u32(8));
-        const u32 h = std::min(image.info.size.height, u32(8));
-
-        const u32 s_w = image.info.props.is_block ? Common::DivCeil(w, 4u) : w;
-        const u32 s_h = image.info.props.is_block ? Common::DivCeil(h, 4u) : h;
-        const u32 size = s_w * s_h * (image.info.num_bits / 8);
-        const u64 hash = XXH3_64bits(addr, size);
+        const auto hash_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+        const u64 hash = XXH3_64bits(addr, hash_size);
         if (image.cpu_hash == hash) {
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
             return;

@@ -112,7 +112,7 @@ public:
     bool IsInlineFetchShader() { return false; }
 
     // GR2fork-specific optimizations
-    u32 GetAdaptiveSkipCachesMode() { return AdaptiveSkipCachesMode::SkipCachesForced; }
+    u32 GetAdaptiveSkipCachesMode() { static const auto value = u32(Number("RC_SKIPCACHES", "BB_SKIPCACHES", AdaptiveSkipCachesMode::SkipCachesForced)); return value; }
     bool IsTextureLruLazyTouch() { return true; }
     bool IsGatherInputMemo() { return true; }
     u32 GetTrackerLockSpinRounds() { static const auto value = u32(Number("RC_TRACKER_SPIN", "BB_TRACKER_SPIN", 32)); return value; }
@@ -135,11 +135,11 @@ public:
     bool IsPipelineKeyStampReuse() { return true; }
     bool IsShaderParamsMemo() { return true; }
     u32 GetSpecFpCanonical() { return 2; }
-    bool IsTextureViewMemo() { return true; }
+    bool IsTextureViewMemo() { static const auto value = Flag("RC_TEXTURE_VIEW_MEMO", nullptr, true); return value; }
     bool IsDescDeltaInplace() { return true; }
     bool IsBindLinePrefetch() { return true; }
     bool IsGuestCopyHoldSegment() { return true; }
-    bool IsFindimgTrustGen() { return true; }
+    bool IsFindimgTrustGen() { static const auto value = Flag("RC_FINDIMG_TRUST_GEN", nullptr, true); return value; }
     bool IsFindimgRangeInvalidate() { return true; }
     bool IsSpecFpSlotInplace() { return true; }
     bool IsSpecFpFront() { return true; }
