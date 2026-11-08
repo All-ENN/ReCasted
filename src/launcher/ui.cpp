@@ -1663,11 +1663,46 @@ void LauncherUI::UnlockSneakyTradeTrophy() {
     }
 }
 
+void LauncherUI::ResetTrophyProgress() {
+    std::vector<std::filesystem::path> targets = {
+        GetTrophiesLogPath(),
+        app_dir_ / "trophies" / "trophies.log",
+        std::filesystem::path("trophies/trophies.log"),
+        app_dir_ / "user" / "trophies.log",
+        app_dir_ / "trophies.log"
+    };
+    if (!config_.user_dir.empty()) {
+        std::filesystem::path u(config_.user_dir);
+        if (u.is_relative()) u = app_dir_ / u;
+        targets.push_back(u / "trophies" / "trophies.log");
+        targets.push_back(u / "trophies.log");
+    }
+    std::filesystem::path game_p(config_.game_path);
+    if (!game_p.empty()) {
+        if (game_p.is_relative()) game_p = app_dir_ / game_p;
+        targets.push_back(game_p / "trophies" / "trophies.log");
+        targets.push_back(game_p.parent_path() / "trophies" / "trophies.log");
+    }
+
+    std::error_code ec;
+    for (const auto& p : targets) {
+        if (std::filesystem::exists(p, ec)) {
+            std::filesystem::remove(p, ec);
+        }
+    }
+
+    RefreshTrophies();
+
+    std::string t = GetCurrentTimeString();
+    process_manager_.AppendLog("[" + t + "] [Trophies] All unlocked trophy progress has been deleted.");
+}
+
 // =============================================================================
 // TAB: TROPHIES
 // =============================================================================
 void LauncherUI::RenderTrophiesTab() {
     CheckTrophiesRefresh(false);
+    static bool s_open_reset_modal = false;
 
     // Top Overview Panel
     BeginSectionPanel("TrophiesOverviewPanel", "TROPHIES & ACHIEVEMENTS", nullptr);
@@ -1692,6 +1727,34 @@ void LauncherUI::RenderTrophiesTab() {
     ImGui::PopStyleColor(2);
 
     ImGui::Dummy(ImVec2(0, 8.0f));
+
+    // Custom Button with exact mathematical text centering and clean tooltip
+    auto DrawCustomButton = [](const char* id, const char* label, ImVec2 pos, ImVec2 size,
+                               ImU32 bg_col, ImU32 bg_hover, ImU32 border_col, ImU32 text_col,
+                               ImFont* font, const char* tooltip) -> bool {
+        ImGui::SetCursorScreenPos(pos);
+        ImGui::InvisibleButton(id, size);
+        bool clicked = ImGui::IsItemClicked();
+        bool hovered = ImGui::IsItemHovered();
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), hovered ? bg_hover : bg_col);
+        dl->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), border_col);
+
+        if (font) ImGui::PushFont(font);
+        ImVec2 txt_sz = ImGui::CalcTextSize(label);
+        ImVec2 txt_pos(
+            pos.x + (size.x - txt_sz.x) * 0.5f,
+            pos.y + (size.y - txt_sz.y) * 0.5f
+        );
+        dl->AddText(txt_pos, text_col, label);
+        if (font) ImGui::PopFont();
+
+        if (hovered && tooltip && *tooltip) {
+            ImGui::SetTooltip("%s", tooltip);
+        }
+        return clicked;
+    };
 
     // Badges counters
     auto DrawBadgeCounter = [](const char* grade_name, int count, int grade_total, ImU32 col, ImU32 bg_col) {
@@ -1729,35 +1792,24 @@ void LauncherUI::RenderTrophiesTab() {
     ImGui::SameLine(0, 8.0f);
     DrawBadgeCounter("Bronze", count_b_, 30, IM_COL32(205, 127, 50, 255), IM_COL32(42, 28, 16, 255));
 
+    // Reset Progress Button (right-aligned in badge row)
+    float reset_btn_w = 116.0f;
+    float reset_btn_h = 24.0f;
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    if (avail_w > reset_btn_w + 10.0f) {
+        ImGui::SameLine(ImGui::GetCursorPosX() + avail_w - reset_btn_w);
+    } else {
+        ImGui::SameLine(0, 16.0f);
+    }
+    ImVec2 reset_pos = ImGui::GetCursorScreenPos();
+    if (DrawCustomButton("##ResetTrophiesBtn", "Reset Progress", reset_pos, ImVec2(reset_btn_w, reset_btn_h),
+                         IM_COL32(45, 22, 22, 255), IM_COL32(75, 28, 28, 255),
+                         IM_COL32(140, 50, 50, 255), IM_COL32(255, 120, 120, 255),
+                         LauncherFonts::Small, "Erase all unlocked trophy progress and reset to zero")) {
+        s_open_reset_modal = true;
+    }
+
     ImGui::Dummy(ImVec2(0, 10.0f));
-
-    // Custom Button with exact mathematical text centering and clean tooltip
-    auto DrawCustomButton = [](const char* id, const char* label, ImVec2 pos, ImVec2 size,
-                               ImU32 bg_col, ImU32 bg_hover, ImU32 border_col, ImU32 text_col,
-                               ImFont* font, const char* tooltip) -> bool {
-        ImGui::SetCursorScreenPos(pos);
-        ImGui::InvisibleButton(id, size);
-        bool clicked = ImGui::IsItemClicked();
-        bool hovered = ImGui::IsItemHovered();
-
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), hovered ? bg_hover : bg_col);
-        dl->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), border_col);
-
-        if (font) ImGui::PushFont(font);
-        ImVec2 txt_sz = ImGui::CalcTextSize(label);
-        ImVec2 txt_pos(
-            pos.x + (size.x - txt_sz.x) * 0.5f,
-            pos.y + (size.y - txt_sz.y) * 0.5f
-        );
-        dl->AddText(txt_pos, text_col, label);
-        if (font) ImGui::PopFont();
-
-        if (hovered && tooltip && *tooltip) {
-            ImGui::SetTooltip("%s", tooltip);
-        }
-        return clicked;
-    };
 
     // Filter Buttons
     auto DrawFilterBtn = [this](const char* label, TrophyFilter filter_val, float btn_w) {
@@ -2026,6 +2078,68 @@ void LauncherUI::RenderTrophiesTab() {
 
     ImGui::EndChild();
     ImGui::PopStyleVar();
+
+    // -------------------------------------------------------------------------
+    // POPUP MODAL: Confirmation for Reset Trophy Progress
+    // -------------------------------------------------------------------------
+    if (s_open_reset_modal) {
+        ImGui::OpenPopup("Reset Trophy Progress?");
+        s_open_reset_modal = false;
+    }
+
+    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(24, 24, 28, 255));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(180, 50, 50, 255));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+
+    if (ImGui::BeginPopupModal("Reset Trophy Progress?", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 90, 90, 255));
+        if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
+        ImGui::TextUnformatted("WARNING: Irreversible Action");
+        if (LauncherFonts::Regular) ImGui::PopFont();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0, 8.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
+        ImGui::TextWrapped("Are you sure you want to delete all unlocked trophy progress?\n\nThis will permanently erase your trophy log and reset all 47 trophies back to locked state.");
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0, 14.0f));
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0, 10.0f));
+
+        float btn_h = 32.0f;
+        float btn_w1 = 140.0f;
+        float btn_w2 = 100.0f;
+
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(170, 40, 40, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(210, 50, 50, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(140, 30, 30, 255));
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 255));
+        if (ImGui::Button("Yes, Delete All", ImVec2(btn_w1, btn_h))) {
+            ResetTrophyProgress();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(4);
+
+        ImGui::SameLine(0, 12.0f);
+
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(45, 45, 45, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(65, 65, 65, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(35, 35, 35, 255));
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(220, 220, 220, 255));
+        if (ImGui::Button("Cancel", ImVec2(btn_w2, btn_h))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(4);
+
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
 }
 
 // =============================================================================

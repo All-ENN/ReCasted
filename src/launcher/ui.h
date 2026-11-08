@@ -121,6 +121,7 @@ private:
     };
 
     void RefreshTrophies();
+    void ResetTrophyProgress();
     void CheckTrophiesRefresh(bool force = false);
     std::filesystem::path GetTrophiesLogPath() const;
     void UnlockSneakyTradeTrophy();

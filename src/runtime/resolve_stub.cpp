@@ -45,15 +45,6 @@ const Route kRoutes[] = {
     {"sceNpWebApiCreateHandle", (void*)&stub_signed_out},
     {"sceNpWebApiCreateServicePushEventFilter", (void*)&stub_signed_out},
     {"sceNpWebApiRegisterServicePushEventCallback", (void*)&stub_signed_out},
-    // NpToolkit: Parameters ctor & Interface::init to capture event callback
-    {"_ZN3sce7Toolkit2NP10ParametersC1EPFvRKNS1_5EventEERNS1_9NpTitleIdEPvmPNS1_19AllocImplementationE", (void*)&rcps4_toolkit_parameters_ctor},
-    {"_ZN3sce7Toolkit2NP10ParametersC2EPFvRKNS1_5EventEERNS1_9NpTitleIdEPvmPNS1_19AllocImplementationE", (void*)&rcps4_toolkit_parameters_ctor},
-    {"_ZN3sce7Toolkit2NP9Interface4initERNS1_10ParametersEb", (void*)&rcps4_toolkit_init},
-    // NpToolkit trophy hooks
-    {"_ZN3sce7Toolkit2NP6Trophy9Interface17trophyRegisterSetEPKNS1_21RegisterTrophyRequestEb", (void*)&rcps4_toolkit_trophy_register_set},
-    {"_ZN3sce7Toolkit2NP6Trophy9Interface12trophyUnlockEPKNS1_19UnlockTrophyRequestEb", (void*)&rcps4_toolkit_trophy_unlock},
-    {"_ZN3sce7Toolkit2NP6Trophy9Interface18trophyRetrieveListEPKNS1_25RetrieveTrophyListRequestEPNS1_9Utilities6FutureINS1_10TrophyInfoEEEb", (void*)&stub_zero},
-    {"_ZN3sce7Toolkit2NP6Trophy9Interface18trophyRetrieveGameEPKNS1_25RetrieveTrophyGameRequestEPNS1_9Utilities6FutureINS1_14TrophyGameInfoEEEb", (void*)&stub_zero},
     // dialogs: auto-finish
     {"sceErrorDialogClose", (void*)&stub_zero},    {"sceErrorDialogInitialize", (void*)&stub_zero},
     {"sceErrorDialogOpen", (void*)&stub_zero},
@@ -108,6 +99,15 @@ const char* name_of(const char* nid) {
 } // namespace
 
 void* resolve_stub(const char* nid) {
+    if (!nid) {
+        return nullptr;
+    }
+    // NpToolkit hooks by exact NID (SDK-standard, region-independent)
+    if (std::strncmp(nid, "xWDZ0jzZbgg", 11) == 0) return (void*)&rcps4_toolkit_parameters_ctor;
+    if (std::strncmp(nid, "OD56nOZAtdU", 11) == 0) return (void*)&rcps4_toolkit_init;
+    if (std::strncmp(nid, "ceQ-P-FXwXY", 11) == 0) return (void*)&rcps4_toolkit_trophy_register_set;
+    if (std::strncmp(nid, "cIYAby4aWvw", 11) == 0) return (void*)&rcps4_toolkit_trophy_unlock;
+
     const char* name = name_of(nid);
     if (!name) {
         return nullptr;

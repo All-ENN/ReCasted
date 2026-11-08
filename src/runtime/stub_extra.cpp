@@ -13,7 +13,6 @@ extern "C" {
 int32_t* runtime_errno();
 const char* runtime_file_user_dir();
 void rcgpu_trophy_unlock(int trophy_id);
-unsigned char* rcps4_get_guest_image(void);
 }
 
 namespace rcps4::runtime {
@@ -229,30 +228,24 @@ int32_t ABI rcps4_toolkit_trophy_register_set(const void* req, bool async) {
     (void)async;
     printf("Runtime: NpToolkit trophyRegisterSet called (req=%p, async=%d)\n", req, (int)async);
 
-    // 1. Direct memory poke into TrophyManager (0x48a78c0 in guest image for CUSA01073 v1.09):
+    // 1. Dynamic TrophyManager flag poke via caller's r14 register.
+    // In SysV AMD64 ABI, r14 is callee-saved and preserves the TrophyManager this-pointer
+    // across all game builds (both EU CUSA01073 and US CUSA01047), requiring zero hardcoded addresses.
     // +0x18: registered flag
-    // +0x1a: ready/unlocked flag checked by unlock_trophy() at 0x176894e
-    unsigned char* img = rcps4_get_guest_image();
-    if (img) {
-        img[0x48a78c0 + 0x18] = 1;
-        img[0x48a78c0 + 0x1a] = 1;
-        printf("Runtime: TrophyManager flags set: [0x48a78c0+0x18]=1, [0x48a78c0+0x1a]=1\n");
-    }
-
-    // 2. Also poke via caller's r14 register if valid (r14 is callee-saved and holds TrophyManager this-pointer)
+    // +0x1a: ready/unlocked flag checked by unlock_trophy()
     uintptr_t r14_val = 0;
 #if defined(__x86_64__) || defined(_M_X64)
 #if defined(__GNUC__) || defined(__clang__)
     asm volatile("mov %%r14, %0" : "=r"(r14_val));
 #endif
-    if (r14_val > 0x10000 && (!img || r14_val != (uintptr_t)img)) {
+    if (r14_val > 0x10000) {
         *(uint8_t*)(r14_val + 0x18) = 1;
         *(uint8_t*)(r14_val + 0x1a) = 1;
         printf("Runtime: TrophyManager flags poked via r14=%p\n", (void*)r14_val);
     }
 #endif
 
-    // 3. Dispatch Event 172 (SCE_TOOLKIT_NP_TROPHY_EVENT_REGISTER_SET_SUCCESS) to engine event router
+    // 2. Dispatch Event 172 (SCE_TOOLKIT_NP_TROPHY_EVENT_REGISTER_SET_SUCCESS) to engine event router
     if (s_toolkit_event_callback) {
         struct Event {
             uint32_t service_type; // 12 = Trophy

@@ -150,11 +150,11 @@ int main(int argc, char* argv[]) {
         SDL_RenderPresent(renderer);
 
         // Power Saver & Background Throttle:
-        // When game is running, throttle launcher down to 10 FPS (100ms)
+        // When game is running, throttle launcher down to 30 FPS (~33ms)
         // so it yields CPU, GPU and memory bandwidth to the game!
         // When idle in menu, maintain 60 FPS (16ms).
         Uint64 frame_elapsed = SDL_GetTicks() - frame_start;
-        Uint32 target_frame_ms = launcher.IsProcessRunning() ? 100 : 16;
+        Uint32 target_frame_ms = launcher.IsProcessRunning() ? 33 : 16;
         if (frame_elapsed < target_frame_ms) {
             SDL_Delay(target_frame_ms - frame_elapsed);
         }
