@@ -90,12 +90,11 @@ def build_linux_release(out_dir: Path) -> Path:
     archive_path = out_dir / archive_name
     prefix = "recasted-linux-x86_64"
 
-    # Ensure staged dependencies exist
+    # Ensure staged dependencies exist and are fresh
     staged_lib = ROOT / "out" / "linux-release" / "lib"
-    if not staged_lib.exists():
-        print("Staged Linux libraries not found, staging now...")
-        import subprocess
-        subprocess.check_call([sys.executable, str(ROOT / "tools" / "rc_package_linux.py")])
+    print("Staging fresh Linux release dependencies...")
+    import subprocess
+    subprocess.check_call([sys.executable, str(ROOT / "tools" / "rc_package_linux.py")])
 
     # Strict whitelist of files to include: (source_path, archive_relative_path)
     whitelist = []

@@ -11,9 +11,8 @@
 #include <optional>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
-#include <absl/container/flat_hash_map.h>
-#include <absl/container/flat_hash_set.h>
 #include <boost/container/small_vector.hpp>
 #include <queue>
 #include <tsl/robin_map.h>
@@ -796,8 +795,8 @@ private:
     Common::SlotVector<Sampler> slot_samplers;
     BlitHelper blit_helper;
     TileManager tile_manager;
-    absl::flat_hash_map<u64, SamplerId> samplers;
-    absl::flat_hash_set<ImageId> download_images;
+    std::unordered_map<u64, SamplerId> samplers;
+    std::unordered_set<ImageId> download_images;
     u64 total_used_memory = 0;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
@@ -847,7 +846,7 @@ private:
     u64 findimg_evictions_{};
     u64 findimg_touch_seq_{};
     std::mutex download_images_mutex;
-    absl::flat_hash_map<VAddr, MetaDataInfo> surface_metas;
+    std::unordered_map<VAddr, MetaDataInfo> surface_metas;
     // Exact-address filter fields, dense and indexed by ImageId: a copy of what
     // the filter otherwise read from the cold lines of the candidate's Image
     // slot. Every field is fixed while the image is registered.

@@ -19,7 +19,6 @@ find_package(Boost REQUIRED)
 find_package(magic_enum REQUIRED)
 find_package(tsl-robin-map REQUIRED)
 find_package(VulkanMemoryAllocator CONFIG REQUIRED)
-find_package(absl CONFIG REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
@@ -165,10 +164,6 @@ target_link_libraries(rcgpu PUBLIC
     miniz::miniz
     Zydis::Zydis
     sirit
-    absl::flat_hash_map
-    absl::raw_hash_set
-    absl::hash
-    absl::strings
 )
 
 if (WIN32)

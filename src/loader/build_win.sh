@@ -85,7 +85,6 @@ $CXX -pthread \
     "$ROOT/out/windows/gpu/librcgpu.a" \
     -L"$ROOT/out/windows/gpu/sirit/src" -lsirit \
     -lfmt -lminiz -lZydis -lZycore -lxxhash -lSDL3 -lvulkan-1 \
-    -labsl_raw_hash_set -labsl_cord -labsl_cordz_info -labsl_cord_internal -labsl_cordz_functions -labsl_cordz_handle -labsl_crc_cord_state -labsl_crc32c -labsl_crc_internal -labsl_base_cpu_detect -labsl_str_format_internal -labsl_hashtablez_sampler -labsl_exponential_biased -labsl_synchronization -labsl_graphcycles_internal -labsl_kernel_timeout_internal -labsl_stacktrace -labsl_symbolize -labsl_malloc_internal -labsl_debugging_internal -labsl_demangle_internal -labsl_demangle_rust -labsl_decode_rust_punycode -labsl_utf8_for_code_point -labsl_tracing_internal -labsl_time -labsl_strings -labsl_source_location -labsl_strings_internal -labsl_civil_time -labsl_time_zone -labsl_hash -labsl_city -labsl_int128 -labsl_base -labsl_spinlock_wait -labsl_throw_delegate -labsl_raw_logging_internal -labsl_log_severity \
     -lonecore -lmincore -lws2_32 -lbcrypt -lntdll -lsynchronization -lwinmm \
     -o "$OUT/rcps4-probe.exe"
 echo "Built $OUT/rcps4-probe.exe"
@@ -98,12 +97,6 @@ for dll in SDL3.dll vulkan-1.dll libwinpthread-1.dll libgcc_s_seh-1.dll libstdc+
         echo "Staged $dll"
     fi
 done
-for dll in "$SYS_ROOT"/libabsl_*.dll; do
-    if [[ -f "$dll" ]]; then
-        cp -u "$dll" "$OUT/"
-    fi
-done
-echo "Staged absl DLLs"
 
 if [[ -f "$ROOT/out/windows/gpu/sirit/src/libsirit.dll" ]]; then
     cp -u "$ROOT/out/windows/gpu/sirit/src/libsirit.dll" "$OUT/"

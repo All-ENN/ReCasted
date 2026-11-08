@@ -10,7 +10,3 @@
 	path = libs/SDL3
 	url = https://github.com/libsdl-org/SDL.git
 	shallow = true
-[submodule "libs/abseil-cpp"]
-	path = libs/abseil-cpp
-	url = https://github.com/abseil/abseil-cpp.git
-	shallow = true

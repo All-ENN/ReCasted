@@ -11,7 +11,6 @@ git submodule update --init --recursive --depth 1
 | Submodule | Upstream | Description |
 |---|---|---|
 | `libs/SDL3` | https://github.com/libsdl-org/SDL.git | Windowing, audio, and gamepad input backend |
-| `libs/abseil-cpp` | https://github.com/abseil/abseil-cpp.git | Google Abseil C++ core libraries |
 | `libs/vulkan-headers` | https://github.com/KhronosGroup/Vulkan-Headers.git | Khronos Vulkan headers with modern extensions |
 | `libs/zydis` | https://github.com/zyantific/zydis.git | Fast x86/x86-64 disassembler |
 
