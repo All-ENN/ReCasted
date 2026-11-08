@@ -574,16 +574,13 @@ static void patch_red_zones(unsigned char *image, size_t size,
                             const Segment *segments, uint64_t ns,
                             unsigned char *tramp_buf, size_t tramp_cap) {
     int enabled = 0;
-#ifdef _WIN32
-    enabled = 1;
-#endif
     const char *env = getenv("RC_RED_ZONE");
     if (env) {
         if (!strcmp(env, "0")) enabled = 0;
         else if (!strcmp(env, "1")) enabled = 1;
     }
     if (!enabled) {
-        printf("Red zone protection: disabled (RC_RED_ZONE=0 or non-Windows).\n");
+        printf("Red zone protection: disabled (default, set RC_RED_ZONE=1 for Intel 11th+ Gen stability).\n");
         return;
     }
 

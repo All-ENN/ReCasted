@@ -932,6 +932,9 @@ bool LauncherUI::LaunchGame() {
     if (config_.experimental.occlude_all) {
         process_manager_.AppendLog("[" + t + "] [Environment] RC_OCCLUDE_ALL=1 (Freeze occlusion counter / no flare wall-bleed)");
     }
+    if (config_.experimental.red_zone) {
+        process_manager_.AppendLog("[" + t + "] [Environment] RC_RED_ZONE=1 (AOT Red Zone trampolines enabled for Intel 11th+ Gen)");
+    }
 
     // Execute game binary
     if (!process_manager_.Launch(config_, app_dir_, &err)) {
@@ -1347,6 +1350,10 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::TableSetColumnIndex(0);
         RenderSettingRowCheckbox("Occlude All Lights", "Sets RC_OCCLUDE_ALL=1 (freezes ZpassDone counter to stop wall-bleed glow)",
                                  "##OccludeAll", &config_.experimental.occlude_all, nullptr, &changed);
+
+        ImGui::TableSetColumnIndex(1);
+        RenderSettingRowCheckbox("Red Zone AOT Protection", "Sets RC_RED_ZONE=1 (trampolines for Intel 11th+ Gen XSTATE; heavy CPU cost)",
+                                 "##RedZoneAot", &config_.experimental.red_zone, nullptr, &changed);
         ImGui::EndTable();
     }
     EndSectionPanel();
@@ -2179,6 +2186,12 @@ void LauncherUI::RenderManualEditTab() {
             config_.experimental.occlude_all ? "Active (Freeze ZpassDone)" : "Disabled (Default)",
             "Environment Variable", false,
             config_.experimental.occlude_all ? "RC_OCCLUDE_ALL=1" : "(Default disabled: 0)");
+
+        // 13. Experimental Red Zone AOT
+        Row("Red Zone Protection",
+            config_.experimental.red_zone ? "Active (Intel 11th+ Gen)" : "Disabled (Default, Fast)",
+            "Environment Variable", false,
+            config_.experimental.red_zone ? "RC_RED_ZONE=1" : "(Default disabled: 0)");
 
         ImGui::EndTable();
     }

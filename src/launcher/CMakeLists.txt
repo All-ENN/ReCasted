@@ -42,6 +42,7 @@ if (WIN32)
     )
     target_link_libraries(recasted-launcher PRIVATE
         SDL3
+        pthread
         ws2_32
         shlwapi
     )

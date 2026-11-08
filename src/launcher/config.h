@@ -29,6 +29,7 @@ struct ControlsConfig {
 
 struct ExperimentalConfig {
     bool occlude_all = false;                  // RC_OCCLUDE_ALL (freezes ZpassDone occlusion counter)
+    bool red_zone = false;                     // RC_RED_ZONE (AOT Red Zone trampolines for Intel 11th+ Gen XSTATE)
 };
 
 struct ManualOverrideConfig {

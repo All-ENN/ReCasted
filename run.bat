@@ -10,6 +10,9 @@ echo.
 :: Language: 1=English (US), 8=Russian, 2=French, 3=Spanish, 4=German, 5=Italian, 7=Portuguese, 16=Polish, 19=Turkish, etc.
 if not defined RC_LANGUAGE set "RC_LANGUAGE=1"
 
+:: Red Zone AOT Protection: 0=disabled (default, high FPS), 1=enabled (for Intel 11th+ Gen CPU stability)
+if not defined RC_RED_ZONE set "RC_RED_ZONE=0"
+
 set "GAME_DIR=%~1"
 
 if "%GAME_DIR%"=="" (

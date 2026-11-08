@@ -60,6 +60,7 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     }
 
     envs["RC_OCCLUDE_ALL"] = config.experimental.occlude_all ? "1" : "0";
+    envs["RC_RED_ZONE"] = config.experimental.red_zone ? "1" : "0";
 
     envs["RC_MOUSE_LOOK"] = config.controls.mouse_look ? "1" : "0";
 
@@ -99,6 +100,9 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     if (config.experimental.occlude_all) {
         overrides.push_back({"RC_OCCLUDE_ALL", "1"});
+    }
+    if (config.experimental.red_zone) {
+        overrides.push_back({"RC_RED_ZONE", "1"});
     }
     if (!config.controls.mouse_look) {
         overrides.push_back({"RC_MOUSE_LOOK", "0"});
