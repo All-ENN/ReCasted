@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "sdl_window.h"
+#include "imgui_core.h"
 #include "video_core/renderdoc.h"
 
 namespace Frontend {
@@ -169,6 +170,7 @@ bool WindowSDL::PollEvents() {
     }
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+        ImGui::Core::ProcessEvent(&event);
         if (event.type == SDL_EVENT_MOUSE_MOTION) {
             last_mouse_motion_ms = SDL_GetTicks();
             if (mouse_captured.load(std::memory_order_relaxed)) {

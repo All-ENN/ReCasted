@@ -9,6 +9,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <filesystem>
+#include <fstream>
 #include <boost/asio/io_context.hpp>
 #include <SDL3/SDL.h>
 
@@ -25,6 +27,8 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderdoc.h"
+#include "imgui/trophy_ui.h"
+#include "common/trophy_db.h"
 
 extern "C" {
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
@@ -376,6 +380,65 @@ void rcgpu_patch_image(unsigned char*, uint64_t) {}
 
 unsigned rcgpu_symbol_count(void) {
     return unsigned(g_symbols.size());
+}
+
+static std::filesystem::path FindTrophyIconPath(int trophy_id) {
+    char icon_name[32];
+    std::snprintf(icon_name, sizeof(icon_name), "TROP%03d.PNG", trophy_id);
+
+    // Candidate directories where icons are prepared
+    std::vector<std::filesystem::path> candidate_dirs = {
+        "trophies/icons",
+        "user/trophies/icons",
+        "icons",
+        "external/rc-trophy/Icons",
+    };
+
+    const char* user_env = std::getenv("RC_GPU_USER_DIR");
+    if (!user_env) user_env = std::getenv("RC_USER_DIR");
+    if (user_env && *user_env) {
+        candidate_dirs.push_back(std::filesystem::path(user_env) / "trophies" / "icons");
+        candidate_dirs.push_back(std::filesystem::path(user_env) / "icons");
+    }
+
+    const char* game_env = std::getenv("RC_GAME_DIR");
+    if (!game_env) game_env = std::getenv("RC_APP0");
+    if (game_env && *game_env) {
+        candidate_dirs.push_back(std::filesystem::path(game_env) / "trophies" / "icons");
+        candidate_dirs.push_back(std::filesystem::path(game_env) / "sce_sys" / "trophy" / "icons");
+    }
+
+    candidate_dirs.push_back("game/CUSA01073/trophies/icons");
+    candidate_dirs.push_back("game/CUSA01047/trophies/icons");
+    candidate_dirs.push_back("game/trophies/icons");
+
+    for (const auto& dir : candidate_dirs) {
+        std::error_code ec;
+        auto p = dir / icon_name;
+        if (std::filesystem::exists(p, ec) && !std::filesystem::is_directory(p, ec)) {
+            return p;
+        }
+    }
+
+    return {};
+}
+
+void rcgpu_trophy_unlock(int trophy_id) {
+    if (trophy_id < 0 || trophy_id >= rc::trophy::TOTAL_TROPHIES) {
+        return;
+    }
+    int lang_id = 1;
+    const char* env_lang = std::getenv("RC_LANGUAGE");
+    if (!env_lang) env_lang = std::getenv("BB_LANGUAGE");
+    if (env_lang) {
+        lang_id = std::atoi(env_lang);
+    }
+    const auto* info = rc::trophy::GetTrophy(lang_id, trophy_id);
+    if (!info) return;
+
+    std::filesystem::path icon_path = FindTrophyIconPath(trophy_id);
+    std::string grade_str(1, info->grade);
+    Libraries::Np::NpTrophy::AddTrophyToQueue(icon_path, info->name, grade_str);
 }
 
 /* Backward compatibility bbgpu_* aliases */

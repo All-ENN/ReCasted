@@ -32,4 +32,10 @@ int ABI stub_zero_pton();         // inet_pton failure
 int32_t ABI errdlg_update();
 int32_t ABI savedlg_getresult(void* result);
 
+// NpToolkit hooks: parameter ctor, interface init, trophy register set, trophy unlock
+void ABI rcps4_toolkit_parameters_ctor(void* self, void* callback, void* title_id, void* p1, uint64_t p2, void* alloc_impl);
+int32_t ABI rcps4_toolkit_init(const void* params, bool async);
+int32_t ABI rcps4_toolkit_trophy_register_set(const void* req, bool async);
+int32_t ABI rcps4_toolkit_trophy_unlock(const void* req, bool async);
+
 } // namespace rcps4::runtime

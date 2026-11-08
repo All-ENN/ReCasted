@@ -2,12 +2,15 @@
 
 #include <string>
 #include <vector>
+#include <array>
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include "config.h"
 #include "launcher_process.h"
 #include "file_patcher.h"
+#include "common/trophy_db.h"
 
 struct SDL_Window;
 
@@ -17,6 +20,7 @@ enum class LauncherTab {
     Play,
     Settings,
     Controls,
+    Trophies,
     ManualEdit,
     GameSetup
 };
@@ -33,6 +37,8 @@ struct GameIntegrityInfo {
     bool has_asset_archive{false};
     bool has_pkg_settings{false};
     bool has_commandline{false};
+    bool has_trophies{false};
+    int trophy_icons_count{0};
 };
 
 class LauncherUI {
@@ -43,7 +49,12 @@ public:
     void SetWindow(SDL_Window* window) { window_ = window; }
     void Render();
     void SaveConfig();
-    void SetTab(LauncherTab tab) { current_tab_ = tab; }
+    void SetTab(LauncherTab tab) {
+        current_tab_ = tab;
+        if (tab == LauncherTab::Trophies) {
+            RefreshTrophies();
+        }
+    }
 
     void HandleFileDrop(const char* dropped_path);
     void QueueNewGamePath(const std::string& path);
@@ -93,12 +104,42 @@ private:
     void RenderPlayTab();
     void RenderSettingsTab();
     void RenderControlsTab();
+    void RenderTrophiesTab();
     void RenderManualEditTab();
     void RenderGameSetupTab();
+
+    // Trophies helpers
+    enum class TrophyFilter {
+        All,
+        Unlocked,
+        Locked
+    };
+
+    struct TrophyState {
+        bool unlocked{false};
+        int64_t timestamp{0};
+    };
+
+    void RefreshTrophies();
+    void CheckTrophiesRefresh(bool force = false);
+    std::filesystem::path GetTrophiesLogPath() const;
+    void UnlockSneakyTradeTrophy();
 
     // Helper utilities
     void UpdateManualCommandFromConfig();
     bool ValidateGameDirectory(const std::filesystem::path& dir, bool& has_eboot, bool& has_core, bool& has_content);
+
+    // Trophies UI state
+    std::array<TrophyState, rc::trophy::TOTAL_TROPHIES> trophy_states_{};
+    int unlocked_count_{0};
+    int count_p_{0};
+    int count_g_{0};
+    int count_s_{0};
+    int count_b_{0};
+    TrophyFilter trophy_filter_{TrophyFilter::All};
+    bool show_hidden_trophies_{false};
+    char trophy_search_buf_[128]{0};
+    std::chrono::steady_clock::time_point last_trophy_refresh_{};
 };
 
 } // namespace rc

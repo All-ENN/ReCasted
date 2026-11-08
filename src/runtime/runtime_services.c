@@ -12,10 +12,12 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <SDL3/SDL.h>
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <direct.h>
 #else
 #include <arpa/inet.h>
 #endif
@@ -352,9 +354,17 @@ static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *
      * also when the game was started without it (shortcut, Steam). */
     if (id>=0 && id<128) {
         char path[600];
-        snprintf(path,sizeof(path),"%s/trophies.log",runtime_file_user_dir());
+#ifdef _WIN32
+        _mkdir("trophies");
+#else
+        mkdir("trophies", 0755);
+#endif
         pthread_mutex_lock(&lock);
-        FILE *log=fopen(path,"a");
+        FILE *log = fopen("trophies/trophies.log", "a");
+        if (!log) {
+            snprintf(path,sizeof(path),"%s/trophies.log",runtime_file_user_dir());
+            log = fopen(path, "a");
+        }
         if (log) { fprintf(log,"%d %lld\n",id,(long long)time(NULL)); fclose(log); }
         pthread_mutex_unlock(&lock);
     }

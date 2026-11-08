@@ -12,6 +12,7 @@ extern "C" {
 #endif
 
 uintptr_t rcps4_loader_resolve(const char* name, int is_data);
+unsigned char* rcps4_get_guest_image(void);
 
 #ifdef __cplusplus
 }

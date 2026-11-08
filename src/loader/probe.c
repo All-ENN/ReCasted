@@ -50,6 +50,7 @@ typedef struct { uint64_t target, kind, value, addend; } Reloc;
 static char (*names)[128];
 static uint64_t import_count;
 static unsigned char *image;
+unsigned char *rcps4_get_guest_image(void) { return image; }
 static size_t page_size;
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module; } LinkedModule;
 static LinkedModule modules[16];
@@ -1036,6 +1037,15 @@ int main(int argc, char **argv) {
     }
     if (app0) {
         runtime_file_configure(app0, user_dir ? user_dir : "user");
+#ifdef _WIN32
+        _putenv_s("RC_GAME_DIR", app0);
+        _putenv_s("RC_APP0", app0);
+        if (user_dir) _putenv_s("RC_USER_DIR", user_dir);
+#else
+        setenv("RC_GAME_DIR", app0, 1);
+        setenv("RC_APP0", app0, 1);
+        if (user_dir) setenv("RC_USER_DIR", user_dir, 1);
+#endif
         char sfo[4096], id[16]="";
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))

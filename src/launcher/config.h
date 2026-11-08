@@ -44,6 +44,7 @@ struct LauncherConfig {
     ControlsConfig controls;
     ExperimentalConfig experimental;
     int language = 1;                            // RC_LANGUAGE (1=English US, 8=Russian, 7=Portuguese, 19=Turkish, etc.)
+    std::string user_dir;                        // Custom user dir for saves/trophies (empty = auto)
     ManualOverrideConfig manual_override;
 
     static LauncherConfig LoadFromFile(const std::filesystem::path& path);

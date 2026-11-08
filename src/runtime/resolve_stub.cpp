@@ -45,9 +45,15 @@ const Route kRoutes[] = {
     {"sceNpWebApiCreateHandle", (void*)&stub_signed_out},
     {"sceNpWebApiCreateServicePushEventFilter", (void*)&stub_signed_out},
     {"sceNpWebApiRegisterServicePushEventCallback", (void*)&stub_signed_out},
-    // NpToolkit lobby Interface::init: local setup succeeds offline (only the
-    // network Futures hang, by design). -1 makes boot bail to exit(0) instead.
-    {"_ZN3sce7Toolkit2NP9Interface4initERNS1_10ParametersEb", (void*)&stub_zero},
+    // NpToolkit: Parameters ctor & Interface::init to capture event callback
+    {"_ZN3sce7Toolkit2NP10ParametersC1EPFvRKNS1_5EventEERNS1_9NpTitleIdEPvmPNS1_19AllocImplementationE", (void*)&rcps4_toolkit_parameters_ctor},
+    {"_ZN3sce7Toolkit2NP10ParametersC2EPFvRKNS1_5EventEERNS1_9NpTitleIdEPvmPNS1_19AllocImplementationE", (void*)&rcps4_toolkit_parameters_ctor},
+    {"_ZN3sce7Toolkit2NP9Interface4initERNS1_10ParametersEb", (void*)&rcps4_toolkit_init},
+    // NpToolkit trophy hooks
+    {"_ZN3sce7Toolkit2NP6Trophy9Interface17trophyRegisterSetEPKNS1_21RegisterTrophyRequestEb", (void*)&rcps4_toolkit_trophy_register_set},
+    {"_ZN3sce7Toolkit2NP6Trophy9Interface12trophyUnlockEPKNS1_19UnlockTrophyRequestEb", (void*)&rcps4_toolkit_trophy_unlock},
+    {"_ZN3sce7Toolkit2NP6Trophy9Interface18trophyRetrieveListEPKNS1_25RetrieveTrophyListRequestEPNS1_9Utilities6FutureINS1_10TrophyInfoEEEb", (void*)&stub_zero},
+    {"_ZN3sce7Toolkit2NP6Trophy9Interface18trophyRetrieveGameEPKNS1_25RetrieveTrophyGameRequestEPNS1_9Utilities6FutureINS1_14TrophyGameInfoEEEb", (void*)&stub_zero},
     // dialogs: auto-finish
     {"sceErrorDialogClose", (void*)&stub_zero},    {"sceErrorDialogInitialize", (void*)&stub_zero},
     {"sceErrorDialogOpen", (void*)&stub_zero},
@@ -86,8 +92,7 @@ void* classify_cpp(const char* mangled) {
     if (has(mangled, "4initE") || has(mangled, "11sendMessageE") ||
         has(mangled, "11getGameData") || has(mangled, "11getItemList") ||
         has(mangled, "17setMessageUseFlag") || has(mangled, "12getVariables") ||
-        has(mangled, "12setVariables") || has(mangled, "12trophyUnlock") ||
-        has(mangled, "17trophyRegisterSet") || has(mangled, "18trophyRetrieve") ||
+        has(mangled, "12setVariables") ||
         has(mangled, "14getFriendslist") || has(mangled, "10getNetInfo") ||
         has(mangled, "15terminateService")) {
         return (void*)&stub_minus_one;

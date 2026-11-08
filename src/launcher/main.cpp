@@ -38,8 +38,9 @@ int main(int argc, char* argv[]) {
             std::string t = argv[++i];
             if (t == "settings" || t == "1") initial_tab = rc::LauncherTab::Settings;
             else if (t == "controls" || t == "2") initial_tab = rc::LauncherTab::Controls;
-            else if (t == "manual" || t == "3") initial_tab = rc::LauncherTab::ManualEdit;
-            else if (t == "setup" || t == "4") initial_tab = rc::LauncherTab::GameSetup;
+            else if (t == "trophies" || t == "trophy" || t == "3") initial_tab = rc::LauncherTab::Trophies;
+            else if (t == "manual" || t == "4") initial_tab = rc::LauncherTab::ManualEdit;
+            else if (t == "setup" || t == "5") initial_tab = rc::LauncherTab::GameSetup;
         } else if (std::string(argv[i]) == "--width" && i + 1 < argc) {
             window_width = std::stoi(argv[++i]);
         } else if (std::string(argv[i]) == "--height" && i + 1 < argc) {

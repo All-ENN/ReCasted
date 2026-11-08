@@ -106,6 +106,10 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
         if (cfg.language == 11) cfg.language = 19; // Turkish
         if (cfg.language == 17) cfg.language = 7;  // Brazilian Portuguese fallback to PT
 
+        if (j.contains("user_dir")) {
+            cfg.user_dir = j["user_dir"].get<std::string>();
+        }
+
         if (j.contains("manual_override")) {
             const auto& m = j["manual_override"];
             if (m.contains("enabled")) cfg.manual_override.enabled = m["enabled"].get<bool>();
@@ -151,6 +155,10 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
         };
 
         j["language"] = language;
+
+        if (!user_dir.empty()) {
+            j["user_dir"] = user_dir;
+        }
 
         j["manual_override"] = {
             {"enabled", manual_override.enabled},

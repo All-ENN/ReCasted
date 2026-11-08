@@ -44,6 +44,10 @@ unsigned rcgpu_symbol_count(void);
 
 /* Waits for all queued GPU commands and submits to complete and drains Vulkan execution. */
 void rcgpu_wait_idle(void);
+
+/* Triggers in-game trophy toast overlay notification. */
+void rcgpu_trophy_unlock(int trophy_id);
+
 /* Backward compatibility aliases */
 void bbgpu_wait_idle(void);
 void bbgpu_register_kernel(void);

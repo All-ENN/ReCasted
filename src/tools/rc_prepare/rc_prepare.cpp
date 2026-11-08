@@ -1526,6 +1526,82 @@ void write_content_bin(const std::filesystem::path& out_dir,
     f.write(reinterpret_cast<const char*>(buf), 28);
 }
 
+// ============================================================================
+// Trophy icon extraction (unencrypted PNG entries in trophy00.trp)
+// ============================================================================
+
+inline uint32_t bswap32_custom(uint32_t x) {
+    return ((x >> 24) & 0xff) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | ((x << 24) & 0xff000000);
+}
+
+inline uint64_t bswap64_custom(uint64_t x) {
+    return ((x >> 56) & 0xffULL) | ((x >> 40) & 0xff00ULL) | ((x >> 24) & 0xff0000ULL) | ((x >> 8) & 0xff000000ULL) |
+           ((x << 8) & 0xff00000000ULL) | ((x << 24) & 0xff0000000000ULL) | ((x << 40) & 0xff000000000000ULL) | ((x << 56) & 0xff00000000000000ULL);
+}
+
+void extract_trophy_icons(const std::filesystem::path& game_dir, const std::filesystem::path& out_dir,
+                          const std::function<void(const std::string&)>& log) {
+    std::filesystem::path trp_path = game_dir / "sce_sys" / "trophy" / "trophy00.trp";
+    if (!std::filesystem::exists(trp_path)) {
+        return;
+    }
+    std::ifstream file(trp_path, std::ios::binary);
+    if (!file) return;
+
+    uint32_t magic = 0, version = 0, entry_num = 0, entry_size = 0;
+    uint64_t file_size = 0;
+    file.read(reinterpret_cast<char*>(&magic), 4);
+    file.read(reinterpret_cast<char*>(&version), 4);
+    file.read(reinterpret_cast<char*>(&file_size), 8);
+    file.read(reinterpret_cast<char*>(&entry_num), 4);
+    file.read(reinterpret_cast<char*>(&entry_size), 4);
+
+    magic = bswap32_custom(magic);
+    entry_num = bswap32_custom(entry_num);
+    entry_size = bswap32_custom(entry_size);
+
+    if (magic != 0xdca24d00 || entry_size < 48) {
+        return;
+    }
+
+    std::filesystem::path icons_dir = out_dir / "trophies" / "icons";
+    std::error_code ec;
+    std::filesystem::create_directories(icons_dir, ec);
+
+    int extracted = 0;
+    for (uint32_t i = 0; i < entry_num; ++i) {
+        file.seekg(96 + i * entry_size, std::ios::beg);
+        char entry_name[32] = {};
+        uint64_t pos = 0, len = 0;
+        uint32_t flag = 0;
+
+        file.read(entry_name, 32);
+        file.read(reinterpret_cast<char*>(&pos), 8);
+        file.read(reinterpret_cast<char*>(&len), 8);
+        file.read(reinterpret_cast<char*>(&flag), 4);
+
+        pos = bswap64_custom(pos);
+        len = bswap64_custom(len);
+        flag = bswap32_custom(flag);
+
+        std::string name(entry_name);
+        if (flag == 0 && name.ends_with(".PNG") && len > 0) {
+            file.seekg(pos, std::ios::beg);
+            std::vector<char> buf(len);
+            file.read(buf.data(), len);
+
+            std::ofstream out_file(icons_dir / name, std::ios::binary);
+            if (out_file) {
+                out_file.write(buf.data(), len);
+                extracted++;
+            }
+        }
+    }
+    if (extracted > 0 && log) {
+        log("  Extracted " + std::to_string(extracted) + " trophy icons to " + icons_dir.string());
+    }
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -1641,6 +1717,9 @@ bool PrepareGame(const std::filesystem::path& game_dir,
 
         // 4. content.bin AppContent profile
         write_content_bin(out_dir, info);
+
+        // 5. Extract unencrypted trophy PNG icons from trophy00.trp (if present)
+        extract_trophy_icons(game_dir, out_dir, log);
 
         log("\n[SUCCESS] Successfully generated boot assets in " + out_dir.string() + ":");
         log("  - " + (out_dir / "gamecore.so").string());

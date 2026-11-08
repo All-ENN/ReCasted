@@ -84,6 +84,7 @@ set(COMMON
     common/thread.cpp
     common/signal_context.cpp
     common/slot_vector.cpp
+    common/stb.cpp
 )
 
 set(AVPLAYER "")
@@ -95,9 +96,19 @@ set(SHIM_SOURCES
     shim/common/logging/log.cpp
     shim/video_core/renderer_vulkan/vk_presenter.cpp
     shim/assert.cpp
-    shim/imgui_stub.cpp
     shim/kernel_stubs.cpp
     shim/equeue.cpp
+    imgui/renderer/imgui_core.cpp
+    imgui/renderer/imgui_impl_vulkan.cpp
+    imgui/renderer/imgui_impl_sdl3.cpp
+    imgui/renderer/texture_manager.cpp
+    imgui/trophy_ui.cpp
+    imgui/trophy_resources.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/trophy_db.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/imgui/imgui.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/imgui/imgui_draw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/imgui/imgui_tables.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/imgui/imgui_widgets.cpp
 )
 
 if (WIN32)
@@ -123,12 +134,18 @@ add_dependencies(rcgpu host_shaders)
 target_include_directories(rcgpu PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/shim
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/imgui
+    ${CMAKE_CURRENT_SOURCE_DIR}/imgui/renderer
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/imgui
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/stb
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${SHADER_INCLUDE}
     ${CMAKE_CURRENT_SOURCE_DIR}/externals/gcn/include
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/half/include
 )
 
-target_compile_definitions(rcgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
+target_compile_definitions(rcgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG IMGUI_USER_CONFIG="imgui/imgui_config.h")
 if (NOT WIN32)
     target_compile_options(rcgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers -ftls-model=initial-exec)
     target_link_options(rcgpu PRIVATE -Wl,--allow-shlib-undefined -Wl,-rpath,'$ORIGIN' -Wl,-rpath,'$ORIGIN/lib')

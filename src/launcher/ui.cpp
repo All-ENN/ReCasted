@@ -12,8 +12,57 @@
 #include <iostream>
 #include <iomanip>
 #include <chrono>
+#include <algorithm>
+#include <cctype>
 
 namespace rc {
+
+static std::string FormatTrophyTimestamp(int64_t ts) {
+    if (ts <= 0) return "";
+    std::time_t t = static_cast<std::time_t>(ts);
+    std::tm tm_buf{};
+#if defined(_WIN32)
+    localtime_s(&tm_buf, &t);
+#else
+    localtime_r(&t, &tm_buf);
+#endif
+    char buf[64];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm_buf);
+    return std::string(buf);
+}
+
+static bool CaseInsensitiveFind(std::string_view haystack, std::string_view needle) {
+    if (needle.empty()) return true;
+    auto it = std::search(
+        haystack.begin(), haystack.end(),
+        needle.begin(), needle.end(),
+        [](char ch1, char ch2) {
+            return std::tolower(static_cast<unsigned char>(ch1)) ==
+                   std::tolower(static_cast<unsigned char>(ch2));
+        }
+    );
+    return it != haystack.end();
+}
+
+static ImU32 GetTrophyGradeColor(char grade) {
+    switch (grade) {
+        case 'P': return IM_COL32(108, 226, 255, 255); // Platinum #6ce2ff
+        case 'G': return IM_COL32(255, 215, 0, 255);   // Gold #ffd700
+        case 'S': return IM_COL32(192, 192, 192, 255); // Silver #c0c0c0
+        case 'B': return IM_COL32(205, 127, 50, 255);  // Bronze #cd7f32
+        default:  return IM_COL32(180, 180, 180, 255);
+    }
+}
+
+static const char* GetTrophyGradeName(char grade) {
+    switch (grade) {
+        case 'P': return "PLATINUM";
+        case 'G': return "GOLD";
+        case 'S': return "SILVER";
+        case 'B': return "BRONZE";
+        default:  return "TROPHY";
+    }
+}
 
 static std::string GetCurrentTimeString() {
     auto now = std::chrono::system_clock::now();
@@ -107,6 +156,7 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     manual_command_buf_[sizeof(manual_command_buf_) - 1] = '\0';
 
     status_message_ = "Ready";
+    RefreshTrophies();
 
     // Initial diagnostic boot logs matching web prototype app.js
     std::string t = GetCurrentTimeString();
@@ -225,6 +275,47 @@ GameIntegrityInfo LauncherUI::CheckGameIntegrity(const std::filesystem::path& pa
         info.has_pkg_settings = std::filesystem::exists(info.resolved_path / "pkg_settings.set", ec);
         info.has_commandline = std::filesystem::exists(info.resolved_path / "commandline.txt", ec);
     }
+
+    // Trophy icons check (cached for 1 second to avoid stat storms every frame)
+    static std::string s_cached_path;
+    static auto s_last_trophy_scan = std::chrono::steady_clock::time_point::min();
+    static int s_cached_trophy_count = 0;
+
+    auto now = std::chrono::steady_clock::now();
+    if (s_cached_path != info.resolved_path.string() ||
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - s_last_trophy_scan).count() > 1000) {
+        s_cached_path = info.resolved_path.string();
+        s_last_trophy_scan = now;
+
+        std::vector<std::filesystem::path> icon_dirs = {
+            app_dir_ / "trophies" / "icons",
+            info.resolved_path / "trophies" / "icons",
+            std::filesystem::path("trophies") / "icons",
+        };
+        int max_icons = 0;
+        for (const auto& dir : icon_dirs) {
+            if (std::filesystem::exists(dir, ec) && std::filesystem::is_directory(dir, ec)) {
+                int count = 0;
+                for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                    if (ec) break;
+                    if (!entry.is_regular_file(ec)) continue;
+                    std::string fname = entry.path().filename().string();
+                    if (fname.size() >= 4 &&
+                        (fname.ends_with(".PNG") || fname.ends_with(".png"))) {
+                        count++;
+                    }
+                }
+                if (count > max_icons) {
+                    max_icons = count;
+                }
+            }
+        }
+        s_cached_trophy_count = max_icons;
+    }
+
+    info.trophy_icons_count = s_cached_trophy_count;
+    info.has_trophies = (s_cached_trophy_count >= rc::trophy::TOTAL_TROPHIES);
+
     return info;
 }
 
@@ -261,6 +352,7 @@ void LauncherUI::SetGamePath(const std::string& path) {
     game_path_buf_[sizeof(game_path_buf_) - 1] = '\0';
     UpdateManualCommandFromConfig();
     SaveConfig();
+    RefreshTrophies();
 
     std::string t = GetCurrentTimeString();
     process_manager_.AppendLog("[" + t + "] [Launcher] Selected game folder: " + path);
@@ -618,6 +710,9 @@ void LauncherUI::RenderSidebar(float width, float height) {
         bool hovered = ImGui::IsItemHovered();
         if (ImGui::IsItemClicked()) {
             current_tab_ = tab;
+            if (tab == LauncherTab::Trophies) {
+                RefreshTrophies();
+            }
         }
 
         ImDrawList* draw_list = ImGui::GetWindowDrawList();
@@ -642,6 +737,7 @@ void LauncherUI::RenderSidebar(float width, float height) {
     DrawNavTab("Play", LauncherTab::Play);
     DrawNavTab("Settings", LauncherTab::Settings);
     DrawNavTab("Controls", LauncherTab::Controls);
+    DrawNavTab("Trophies", LauncherTab::Trophies);
     DrawNavTab("Manual Edit", LauncherTab::ManualEdit);
     DrawNavTab("Game Setup", LauncherTab::GameSetup);
 
@@ -775,6 +871,7 @@ void LauncherUI::RenderContentArea(float width, float height) {
         case LauncherTab::Play:       RenderPlayTab(); break;
         case LauncherTab::Settings:   RenderSettingsTab(); break;
         case LauncherTab::Controls:   RenderControlsTab(); break;
+        case LauncherTab::Trophies:   RenderTrophiesTab(); break;
         case LauncherTab::ManualEdit: RenderManualEditTab(); break;
         case LauncherTab::GameSetup:  RenderGameSetupTab(); break;
     }
@@ -1341,6 +1438,596 @@ void LauncherUI::RenderControlsTab() {
     EndSectionPanel();
 }
 
+std::filesystem::path LauncherUI::GetTrophiesLogPath() const {
+    // 1. Direct trophies folder in app directory (where trophies/icons lives)
+    std::filesystem::path p_app_trophies = app_dir_ / "trophies" / "trophies.log";
+    if (std::filesystem::exists(p_app_trophies)) {
+        return p_app_trophies;
+    }
+
+    // 2. Relative trophies folder in working directory
+    std::filesystem::path p_cwd_trophies = "trophies/trophies.log";
+    if (std::filesystem::exists(p_cwd_trophies)) {
+        return p_cwd_trophies;
+    }
+
+    // 3. Custom user_dir trophies folder
+    if (!config_.user_dir.empty()) {
+        std::filesystem::path p(config_.user_dir);
+        if (p.is_relative()) p = app_dir_ / p;
+        if (std::filesystem::exists(p / "trophies" / "trophies.log")) {
+            return p / "trophies" / "trophies.log";
+        }
+        if (std::filesystem::exists(p / "trophies.log")) {
+            return p / "trophies.log";
+        }
+    }
+
+    // 4. Game directory trophies folder
+    std::filesystem::path game_p(config_.game_path);
+    if (!game_p.empty()) {
+        if (game_p.is_relative()) game_p = app_dir_ / game_p;
+        std::filesystem::path p_game_trophies = game_p / "trophies" / "trophies.log";
+        if (std::filesystem::exists(p_game_trophies)) {
+            return p_game_trophies;
+        }
+        std::filesystem::path p_sibling = game_p.parent_path() / "trophies" / "trophies.log";
+        if (std::filesystem::exists(p_sibling)) {
+            return p_sibling;
+        }
+    }
+
+    // 5. Legacy fallbacks in user/
+    std::filesystem::path p_app_user = app_dir_ / "user" / "trophies.log";
+    if (std::filesystem::exists(p_app_user)) {
+        return p_app_user;
+    }
+
+    // Default: write and read from trophies/trophies.log
+    return p_app_trophies;
+}
+
+void LauncherUI::RefreshTrophies() {
+    for (auto& st : trophy_states_) {
+        st.unlocked = false;
+        st.timestamp = 0;
+    }
+
+    auto parse_log_file = [this](const std::filesystem::path& p) {
+        if (!std::filesystem::exists(p)) return;
+        std::ifstream file(p);
+        if (!file.is_open()) return;
+        std::string line;
+        while (std::getline(file, line)) {
+            if (line.empty()) continue;
+            std::istringstream iss(line);
+            int id = -1;
+            int64_t ts = 0;
+            if (iss >> id) {
+                iss >> ts;
+                if (id >= 0 && id < rc::trophy::TOTAL_TROPHIES) {
+                    trophy_states_[id].unlocked = true;
+                    if (trophy_states_[id].timestamp == 0 || (ts > 0 && ts < trophy_states_[id].timestamp)) {
+                        trophy_states_[id].timestamp = ts;
+                    }
+                }
+            }
+        }
+    };
+
+    std::filesystem::path primary_log = GetTrophiesLogPath();
+    parse_log_file(primary_log);
+
+    // Also check and merge legacy locations
+    std::vector<std::filesystem::path> extra_candidates = {
+        app_dir_ / "user" / "trophies.log",
+        app_dir_ / "trophies.log",
+        std::filesystem::path("trophies/trophies.log"),
+        app_dir_ / "trophies" / "trophies.log"
+    };
+    if (!config_.user_dir.empty()) {
+        std::filesystem::path u(config_.user_dir);
+        if (u.is_relative()) u = app_dir_ / u;
+        extra_candidates.push_back(u / "trophies.log");
+        extra_candidates.push_back(u / "trophies" / "trophies.log");
+    }
+    for (const auto& cp : extra_candidates) {
+        if (cp != primary_log) {
+            parse_log_file(cp);
+        }
+    }
+
+    bool unlocked_arr[rc::trophy::TOTAL_TROPHIES];
+    for (int i = 0; i < rc::trophy::TOTAL_TROPHIES; ++i) {
+        unlocked_arr[i] = trophy_states_[i].unlocked;
+    }
+
+    if (rc::trophy::IsPlatinumDue(unlocked_arr)) {
+        trophy_states_[rc::trophy::PLATINUM_ID].unlocked = true;
+        if (trophy_states_[rc::trophy::PLATINUM_ID].timestamp == 0) {
+            int64_t max_ts = 0;
+            for (int i = 1; i < rc::trophy::TOTAL_TROPHIES; ++i) {
+                if (trophy_states_[i].timestamp > max_ts) {
+                    max_ts = trophy_states_[i].timestamp;
+                }
+            }
+            trophy_states_[rc::trophy::PLATINUM_ID].timestamp = max_ts;
+        }
+    }
+
+    unlocked_count_ = 0;
+    count_p_ = 0;
+    count_g_ = 0;
+    count_s_ = 0;
+    count_b_ = 0;
+
+    for (int i = 0; i < rc::trophy::TOTAL_TROPHIES; ++i) {
+        if (trophy_states_[i].unlocked) {
+            unlocked_count_++;
+            const auto* def = rc::trophy::GetTrophy(config_.language, i);
+            char g = def ? def->grade : 'B';
+            if (g == 'P') count_p_++;
+            else if (g == 'G') count_g_++;
+            else if (g == 'S') count_s_++;
+            else if (g == 'B') count_b_++;
+        }
+    }
+}
+
+void LauncherUI::CheckTrophiesRefresh(bool force) {
+    auto now = std::chrono::steady_clock::now();
+    if (!force) {
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_trophy_refresh_).count() < 1000) {
+            return;
+        }
+    }
+    last_trophy_refresh_ = now;
+    RefreshTrophies();
+}
+
+void LauncherUI::UnlockSneakyTradeTrophy() {
+    constexpr int TRADE_TROPHY_ID = 46;
+    if (trophy_states_[TRADE_TROPHY_ID].unlocked) {
+        return;
+    }
+
+    auto now_ts = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    auto append_trophy = [](const std::filesystem::path& p, int id, int64_t ts) {
+        std::error_code ec;
+        std::filesystem::create_directories(p.parent_path(), ec);
+
+        bool already_has_id = false;
+        if (std::filesystem::exists(p, ec)) {
+            std::ifstream in(p);
+            std::string line;
+            while (std::getline(in, line)) {
+                std::istringstream iss(line);
+                int cur_id = -1;
+                if (iss >> cur_id && cur_id == id) {
+                    already_has_id = true;
+                    break;
+                }
+            }
+        }
+        if (!already_has_id) {
+            std::ofstream out(p, std::ios::app);
+            if (out.is_open()) {
+                out << id << " " << ts << "\n";
+            }
+        }
+    };
+
+    std::vector<std::filesystem::path> log_targets = {
+        GetTrophiesLogPath(),
+        app_dir_ / "trophies" / "trophies.log",
+        std::filesystem::path("trophies/trophies.log"),
+    };
+    if (!config_.user_dir.empty()) {
+        std::filesystem::path u(config_.user_dir);
+        if (u.is_relative()) u = app_dir_ / u;
+        log_targets.push_back(u / "trophies" / "trophies.log");
+        log_targets.push_back(u / "trophies.log");
+    }
+
+    for (const auto& target : log_targets) {
+        append_trophy(target, TRADE_TROPHY_ID, now_ts);
+    }
+
+    trophy_states_[TRADE_TROPHY_ID].unlocked = true;
+    trophy_states_[TRADE_TROPHY_ID].timestamp = now_ts;
+
+    // Check if Platinum is unlocked by completing this trophy
+    bool unlocked_arr[rc::trophy::TOTAL_TROPHIES];
+    for (int i = 0; i < rc::trophy::TOTAL_TROPHIES; ++i) {
+        unlocked_arr[i] = trophy_states_[i].unlocked;
+    }
+    bool plat_awarded = false;
+    if (rc::trophy::IsPlatinumDue(unlocked_arr) && !trophy_states_[rc::trophy::PLATINUM_ID].unlocked) {
+        trophy_states_[rc::trophy::PLATINUM_ID].unlocked = true;
+        trophy_states_[rc::trophy::PLATINUM_ID].timestamp = now_ts;
+        for (const auto& target : log_targets) {
+            append_trophy(target, rc::trophy::PLATINUM_ID, now_ts);
+        }
+        plat_awarded = true;
+    }
+
+    RefreshTrophies();
+
+    std::string t = GetCurrentTimeString();
+    process_manager_.AppendLog("[" + t + "] [Trophies] Sneaky Button activated: P2P holocard trade loopback transaction simulated.");
+    process_manager_.AppendLog("[" + t + "] [Trophies] Trophy #46 (Trade Up) unlocked.");
+    if (plat_awarded) {
+        process_manager_.AppendLog("[" + t + "] [Trophies] All base trophies satisfied. Platinum Trophy #0 (The Hero of Heroes) unlocked.");
+    }
+}
+
+// =============================================================================
+// TAB: TROPHIES
+// =============================================================================
+void LauncherUI::RenderTrophiesTab() {
+    CheckTrophiesRefresh(false);
+
+    // Top Overview Panel
+    BeginSectionPanel("TrophiesOverviewPanel", "TROPHIES & ACHIEVEMENTS", nullptr);
+
+    int unlocked = unlocked_count_;
+    int total = rc::trophy::TOTAL_TROPHIES;
+    float pct = (total > 0) ? static_cast<float>(unlocked) / static_cast<float>(total) : 0.0f;
+    int pct_int = static_cast<int>(pct * 100.0f + 0.5f);
+
+    // Progress text & bar
+    if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
+    ImGui::Text("Unlocked: %d / %d (%d%%)", unlocked, total, pct_int);
+    ImGui::PopStyleColor();
+    if (LauncherFonts::Regular) ImGui::PopFont();
+
+    ImGui::Dummy(ImVec2(0, 4.0f));
+
+    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, UITheme::ColorCyan());
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, UITheme::BgInput());
+    ImGui::ProgressBar(pct, ImVec2(-1.0f, 10.0f), "");
+    ImGui::PopStyleColor(2);
+
+    ImGui::Dummy(ImVec2(0, 8.0f));
+
+    // Badges counters
+    auto DrawBadgeCounter = [](const char* grade_name, int count, int grade_total, ImU32 col, ImU32 bg_col) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        char txt[64];
+        snprintf(txt, sizeof(txt), "%s %d/%d", grade_name, count, grade_total);
+
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImVec2 txt_sz;
+        if (LauncherFonts::Small) {
+            ImGui::PushFont(LauncherFonts::Small);
+            txt_sz = ImGui::CalcTextSize(txt);
+            ImGui::PopFont();
+        } else {
+            txt_sz = ImGui::CalcTextSize(txt);
+        }
+
+        float box_w = txt_sz.x + 16.0f;
+        float box_h = 24.0f;
+
+        dl->AddRectFilled(p, ImVec2(p.x + box_w, p.y + box_h), bg_col);
+        dl->AddRect(p, ImVec2(p.x + box_w, p.y + box_h), col);
+        if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+        dl->AddText(ImVec2(p.x + 8.0f, p.y + (box_h - txt_sz.y) * 0.5f), col, txt);
+        if (LauncherFonts::Small) ImGui::PopFont();
+
+        ImGui::Dummy(ImVec2(box_w, box_h));
+    };
+
+    DrawBadgeCounter("Platinum", count_p_, 1, IM_COL32(108, 226, 255, 255), IM_COL32(18, 38, 48, 255));
+    ImGui::SameLine(0, 8.0f);
+    DrawBadgeCounter("Gold", count_g_, 2, IM_COL32(255, 215, 0, 255), IM_COL32(48, 40, 12, 255));
+    ImGui::SameLine(0, 8.0f);
+    DrawBadgeCounter("Silver", count_s_, 14, IM_COL32(192, 192, 192, 255), IM_COL32(36, 36, 36, 255));
+    ImGui::SameLine(0, 8.0f);
+    DrawBadgeCounter("Bronze", count_b_, 30, IM_COL32(205, 127, 50, 255), IM_COL32(42, 28, 16, 255));
+
+    ImGui::Dummy(ImVec2(0, 10.0f));
+
+    // Custom Button with exact mathematical text centering and clean tooltip
+    auto DrawCustomButton = [](const char* id, const char* label, ImVec2 pos, ImVec2 size,
+                               ImU32 bg_col, ImU32 bg_hover, ImU32 border_col, ImU32 text_col,
+                               ImFont* font, const char* tooltip) -> bool {
+        ImGui::SetCursorScreenPos(pos);
+        ImGui::InvisibleButton(id, size);
+        bool clicked = ImGui::IsItemClicked();
+        bool hovered = ImGui::IsItemHovered();
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), hovered ? bg_hover : bg_col);
+        dl->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), border_col);
+
+        if (font) ImGui::PushFont(font);
+        ImVec2 txt_sz = ImGui::CalcTextSize(label);
+        ImVec2 txt_pos(
+            pos.x + (size.x - txt_sz.x) * 0.5f,
+            pos.y + (size.y - txt_sz.y) * 0.5f
+        );
+        dl->AddText(txt_pos, text_col, label);
+        if (font) ImGui::PopFont();
+
+        if (hovered && tooltip && *tooltip) {
+            ImGui::SetTooltip("%s", tooltip);
+        }
+        return clicked;
+    };
+
+    // Filter Buttons
+    auto DrawFilterBtn = [this](const char* label, TrophyFilter filter_val, float btn_w) {
+        bool is_sel = (trophy_filter_ == filter_val);
+        float btn_h = 28.0f;
+        ImVec2 p = ImGui::GetCursorScreenPos();
+
+        ImGui::InvisibleButton(label, ImVec2(btn_w, btn_h));
+        bool hovered = ImGui::IsItemHovered();
+        if (ImGui::IsItemClicked()) {
+            trophy_filter_ = filter_val;
+        }
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImU32 bg_col = is_sel ? IM_COL32(0, 210, 255, 255) : (hovered ? IM_COL32(51, 51, 51, 255) : IM_COL32(33, 33, 33, 255));
+        ImU32 border_col = is_sel ? IM_COL32(0, 210, 255, 255) : (hovered ? IM_COL32(78, 78, 78, 255) : IM_COL32(56, 56, 56, 255));
+        ImU32 text_col = is_sel ? IM_COL32(0, 0, 0, 255) : (hovered ? IM_COL32(255, 255, 255, 255) : IM_COL32(208, 208, 208, 255));
+
+        dl->AddRectFilled(p, ImVec2(p.x + btn_w, p.y + btn_h), bg_col);
+        dl->AddRect(p, ImVec2(p.x + btn_w, p.y + btn_h), border_col);
+
+        if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
+        ImVec2 txt_sz = ImGui::CalcTextSize(label);
+        ImVec2 txt_pos(
+            p.x + (btn_w - txt_sz.x) * 0.5f,
+            p.y + (btn_h - txt_sz.y) * 0.5f
+        );
+        dl->AddText(txt_pos, text_col, label);
+        if (LauncherFonts::Regular) ImGui::PopFont();
+    };
+
+    float row_y = ImGui::GetCursorPosY();
+
+    DrawFilterBtn("All", TrophyFilter::All, 72.0f);
+    ImGui::SameLine(0, 6.0f);
+    DrawFilterBtn("Unlocked", TrophyFilter::Unlocked, 100.0f);
+    ImGui::SameLine(0, 6.0f);
+    DrawFilterBtn("Locked", TrophyFilter::Locked, 86.0f);
+
+    // Search filter input
+    ImGui::SameLine(0, 18.0f);
+    ImGui::SetCursorPosY(row_y + 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, UITheme::BgInput());
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, UITheme::BgInputHover());
+    ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 4.0f));
+    ImGui::SetNextItemWidth(220.0f);
+    ImGui::InputTextWithHint("##TrophySearch", "Search trophy name...", trophy_search_buf_, sizeof(trophy_search_buf_));
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(3);
+
+    // Show Hidden Checkbox
+    ImGui::SameLine(0, 18.0f);
+    ImGui::SetCursorPosY(row_y + 4.0f);
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, UITheme::ColorCyan());
+    ImGui::Checkbox("Show Hidden Trophies", &show_hidden_trophies_);
+    ImGui::PopStyleColor();
+
+    // Sneaky Button for Holocard Trading (Trophy #46: Trade Up)
+    if (!trophy_states_[46].unlocked) {
+        ImGui::SameLine(0, 20.0f);
+        ImGui::SetCursorPosY(row_y);
+        ImVec2 p_btn = ImGui::GetCursorScreenPos();
+        if (DrawCustomButton("SneakyBtnTop", "Sneaky Button", p_btn, ImVec2(130.0f, 28.0f),
+                             IM_COL32(255, 140, 0, 255), IM_COL32(255, 160, 36, 255),
+                             IM_COL32(255, 140, 0, 255), IM_COL32(0, 0, 0, 255),
+                             LauncherFonts::Regular,
+                             "P2P holocard trade negotiation bypassed.\nEmulate loopback trade transaction to unlock trophy #46 ('Trade Up').")) {
+            UnlockSneakyTradeTrophy();
+        }
+    }
+
+    EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 4.0f));
+
+    // Scrollable Trophy List (clean 8px card spacing)
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 8.0f));
+    ImGui::BeginChild("TrophyListScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_None);
+
+    int visible_count = 0;
+
+    for (int i = 0; i < rc::trophy::TOTAL_TROPHIES; ++i) {
+        const rc::trophy::TrophyDef* def = rc::trophy::GetTrophy(config_.language, i);
+        if (!def) continue;
+
+        bool is_unlocked = trophy_states_[i].unlocked;
+        int64_t unlock_ts = trophy_states_[i].timestamp;
+
+        // Filter: All / Unlocked / Locked
+        if (trophy_filter_ == TrophyFilter::Unlocked && !is_unlocked) continue;
+        if (trophy_filter_ == TrophyFilter::Locked && is_unlocked) continue;
+
+        // Title & Description resolution
+        std::string title;
+        std::string desc;
+        if (is_unlocked) {
+            title = def->name;
+            desc = def->desc;
+        } else {
+            if (def->hidden && !show_hidden_trophies_) {
+                title = "Hidden Trophy";
+                desc = "This is a secret trophy. Keep playing to uncover it.";
+            } else {
+                title = def->name;
+                desc = def->desc;
+            }
+        }
+
+        // Search text filter
+        if (trophy_search_buf_[0] != '\0') {
+            if (!CaseInsensitiveFind(title, trophy_search_buf_)) {
+                continue;
+            }
+        }
+
+        visible_count++;
+
+        ImGui::PushID(i);
+
+        float card_w = ImGui::GetContentRegionAvail().x;
+        ImVec2 p = ImGui::GetCursorScreenPos();
+
+        float pad_x = 14.0f;
+        float badge_w = 78.0f;
+        float badge_h = 22.0f;
+        float text_offset_x = pad_x + badge_w + 14.0f;
+        float right_pad = 16.0f;
+
+        bool is_sneaky_target = (i == 46 && !is_unlocked);
+        float sneaky_btn_w = 140.0f;
+        float sneaky_btn_h = 26.0f;
+
+        std::string status_str;
+        std::string time_str;
+        if (is_unlocked) {
+            status_str = "[UNLOCKED]";
+            time_str = FormatTrophyTimestamp(unlock_ts);
+        } else {
+            status_str = "[LOCKED]";
+        }
+
+        float wrap_w = card_w - text_offset_x - right_pad;
+        if (is_sneaky_target) {
+            wrap_w -= (sneaky_btn_w + 14.0f);
+        }
+        if (wrap_w < 100.0f) wrap_w = 100.0f;
+
+        float card_h = 76.0f;
+        if (LauncherFonts::Small) {
+            ImVec2 desc_sz = LauncherFonts::Small->CalcTextSizeA(14.5f, FLT_MAX, wrap_w, desc.c_str());
+            float needed_h = 40.0f + desc_sz.y + 12.0f;
+            if (needed_h > card_h) card_h = needed_h;
+        }
+
+        float inv_w = is_sneaky_target ? (card_w - sneaky_btn_w - right_pad - 10.0f) : card_w;
+        ImGui::InvisibleButton("CardBtn", ImVec2(inv_w, card_h));
+        bool is_hovered = ImGui::IsItemHovered();
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+
+        ImU32 bg_col;
+        ImU32 border_col;
+        if (is_unlocked) {
+            bg_col = is_hovered ? IM_COL32(36, 42, 40, 255) : IM_COL32(30, 35, 33, 255);
+            border_col = is_hovered ? IM_COL32(75, 130, 95, 255) : IM_COL32(48, 68, 56, 255);
+            if (def->grade == 'P') {
+                border_col = is_hovered ? IM_COL32(108, 226, 255, 255) : IM_COL32(50, 110, 135, 255);
+            }
+        } else {
+            bg_col = is_hovered ? IM_COL32(35, 35, 35, 255) : IM_COL32(28, 28, 28, 255);
+            border_col = is_hovered ? IM_COL32(68, 68, 68, 255) : IM_COL32(46, 46, 46, 255);
+        }
+
+        dl->AddRectFilled(p, ImVec2(p.x + card_w, p.y + card_h), bg_col);
+        dl->AddRect(p, ImVec2(p.x + card_w, p.y + card_h), border_col);
+
+        // Grade Badge
+        const char* grade_name = GetTrophyGradeName(def->grade);
+        ImU32 grade_col = GetTrophyGradeColor(def->grade);
+        ImU32 badge_bg = IM_COL32(24, 24, 24, 255);
+        if (def->grade == 'P') badge_bg = IM_COL32(18, 38, 48, 255);
+        else if (def->grade == 'G') badge_bg = IM_COL32(48, 40, 12, 255);
+        else if (def->grade == 'S') badge_bg = IM_COL32(36, 36, 36, 255);
+        else if (def->grade == 'B') badge_bg = IM_COL32(42, 28, 16, 255);
+
+        ImVec2 badge_p(p.x + pad_x, p.y + 11.0f);
+        dl->AddRectFilled(badge_p, ImVec2(badge_p.x + badge_w, badge_p.y + badge_h), badge_bg);
+        dl->AddRect(badge_p, ImVec2(badge_p.x + badge_w, badge_p.y + badge_h), grade_col);
+
+        if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+        ImVec2 badge_txt_sz = ImGui::CalcTextSize(grade_name);
+        dl->AddText(ImVec2(badge_p.x + (badge_w - badge_txt_sz.x) * 0.5f, badge_p.y + (badge_h - badge_txt_sz.y) * 0.5f), grade_col, grade_name);
+        if (LauncherFonts::Small) ImGui::PopFont();
+
+        // Right status block (calculate position first so title does not collide)
+        if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+        ImVec2 status_sz = ImGui::CalcTextSize(status_str.c_str());
+        ImVec2 time_sz = time_str.empty() ? ImVec2(0, 0) : ImGui::CalcTextSize(time_str.c_str());
+        float total_st_w = status_sz.x + (time_str.empty() ? 0.0f : (time_sz.x + 8.0f));
+
+        float st_x = p.x + card_w - right_pad - total_st_w;
+        if (is_sneaky_target) {
+            st_x -= (sneaky_btn_w + 12.0f);
+        }
+        float st_y = p.y + 13.0f;
+
+        if (is_unlocked) {
+            dl->AddText(ImVec2(st_x, st_y), IM_COL32(63, 185, 80, 255), status_str.c_str());
+            if (!time_str.empty()) {
+                dl->AddText(ImVec2(st_x + status_sz.x + 8.0f, st_y), IM_COL32(140, 140, 140, 255), time_str.c_str());
+            }
+        } else {
+            dl->AddText(ImVec2(st_x, st_y), IM_COL32(140, 140, 140, 255), status_str.c_str());
+        }
+        if (LauncherFonts::Small) ImGui::PopFont();
+
+        // Trophy Title
+        ImU32 title_col;
+        if (is_unlocked) {
+            title_col = IM_COL32(255, 255, 255, 255);
+        } else {
+            title_col = (def->hidden && !show_hidden_trophies_) ? IM_COL32(140, 140, 140, 255) : IM_COL32(208, 208, 208, 255);
+        }
+
+        float max_title_w = st_x - (p.x + text_offset_x) - 10.0f;
+        if (max_title_w < 50.0f) max_title_w = 50.0f;
+
+        if (LauncherFonts::Regular) {
+            dl->AddText(LauncherFonts::Regular, 18.0f, ImVec2(p.x + text_offset_x, p.y + 12.0f), title_col, title.c_str(), nullptr, max_title_w);
+        } else {
+            dl->AddText(ImVec2(p.x + text_offset_x, p.y + 12.0f), title_col, title.c_str());
+        }
+
+        // Description
+        ImU32 desc_col = is_unlocked ? IM_COL32(200, 200, 200, 255) : IM_COL32(140, 140, 140, 255);
+        if (LauncherFonts::Small) {
+            dl->AddText(LauncherFonts::Small, 14.5f, ImVec2(p.x + text_offset_x, p.y + 38.0f), desc_col, desc.c_str(), nullptr, wrap_w);
+        } else {
+            dl->AddText(ImVec2(p.x + text_offset_x, p.y + 38.0f), desc_col, desc.c_str());
+        }
+
+        if (is_sneaky_target) {
+            float btn_x = p.x + card_w - right_pad - sneaky_btn_w;
+            float btn_y = p.y + (card_h - sneaky_btn_h) * 0.5f;
+            if (DrawCustomButton("SneakyBtnCard", "Sneaky Button", ImVec2(btn_x, btn_y),
+                                 ImVec2(sneaky_btn_w, sneaky_btn_h),
+                                 IM_COL32(255, 140, 0, 255), IM_COL32(255, 160, 36, 255),
+                                 IM_COL32(255, 140, 0, 255), IM_COL32(0, 0, 0, 255),
+                                 LauncherFonts::Small,
+                                 "P2P holocard trade negotiation bypassed.\nEmulate loopback trade transaction to unlock trophy #46 ('Trade Up').")) {
+                UnlockSneakyTradeTrophy();
+            }
+            ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + card_h));
+        }
+
+        ImGui::PopID();
+    }
+
+    if (visible_count == 0) {
+        ImGui::Dummy(ImVec2(0, 20.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
+        ImGui::TextUnformatted("No trophies match the current filter or search criteria.");
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+}
+
 // =============================================================================
 // TAB 4: MANUAL EDIT (File Overrides & Custom Launch Command Line)
 // =============================================================================
@@ -1812,6 +2499,12 @@ void LauncherUI::RenderGameSetupTab() {
         RowStatus("Game Assets & Config", info.has_asset_archive ? "Valid" : "Incomplete",
                   info.has_asset_archive ? UITheme::ColorGreen() : UITheme::ColorOrange(),
                   (assets_str + " | " + cfg_str).c_str());
+
+        std::string trophy_status = info.has_trophies ? "Ready" : (info.trophy_icons_count > 0 ? "Partial" : "Not Prepared");
+        std::string trophy_detail = std::to_string(info.trophy_icons_count) + " / " + std::to_string(rc::trophy::TOTAL_TROPHIES) + " icons in trophies/icons/";
+        RowStatus("Trophy Icons", trophy_status.c_str(),
+                  info.has_trophies ? UITheme::ColorGreen() : (info.trophy_icons_count > 0 ? UITheme::ColorOrange() : UITheme::ColorWarn()),
+                  trophy_detail.c_str());
 
         ImGui::EndTable();
     }

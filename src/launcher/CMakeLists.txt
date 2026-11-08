@@ -13,6 +13,7 @@ set(LAUNCHER_SOURCES
     config.cpp
     file_patcher.cpp
     launcher_process.cpp
+    ${ROOT_DIR}/src/common/trophy_db.cpp
     ${ROOT_DIR}/src/tools/rc_prepare/rc_prepare.cpp
     ${ROOT_DIR}/libs/imgui/imgui.cpp
     ${ROOT_DIR}/libs/imgui/imgui_draw.cpp
@@ -26,6 +27,7 @@ add_executable(recasted-launcher ${LAUNCHER_SOURCES})
 
 target_include_directories(recasted-launcher PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${ROOT_DIR}/src
     ${ROOT_DIR}/libs
     ${ROOT_DIR}/libs/imgui
     ${ROOT_DIR}/libs/imgui/backends
