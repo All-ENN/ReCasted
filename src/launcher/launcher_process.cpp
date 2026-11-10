@@ -71,6 +71,7 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
 
     envs["RC_LANGUAGE"] = std::to_string(config.language);
     envs["RC_AUDIO_LANG"] = std::to_string(config.language);
+    envs["RC_AUDIO_VOLUME"] = std::to_string(config.audio.volume);
     envs["DIRECT_MEM_GB"] = std::to_string(config.graphics.direct_memory_gb);
 
     return envs;
@@ -117,6 +118,9 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     if (config.language != 1) {
         overrides.push_back({"RC_LANGUAGE", std::to_string(config.language)});
+    }
+    if (config.audio.volume != 100) {
+        overrides.push_back({"RC_AUDIO_VOLUME", std::to_string(config.audio.volume)});
     }
     int default_mem = (config.graphics.resolution_mode == "1440p_neo") ? 6 : 5;
     if (config.graphics.direct_memory_gb != default_mem) {

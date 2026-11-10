@@ -47,6 +47,9 @@ public:
     ~LauncherUI();
 
     void SetWindow(SDL_Window* window) { window_ = window; }
+    void SetScale(float scale) { scale_ = scale > 0.0f ? scale : 1.0f; }
+    float GetScale() const { return scale_; }
+    void SetInitialScroll(float y) { initial_scroll_y_ = y; }
     void Render();
     void SaveConfig();
     void SetTab(LauncherTab tab) {
@@ -73,6 +76,8 @@ private:
     ProcessManager process_manager_;
     LauncherTab current_tab_{LauncherTab::Play};
     SDL_Window* window_{nullptr};
+    float scale_{1.0f};
+    float initial_scroll_y_{0.0f};
 
     // UI state
     char manual_command_buf_[4096]{0};

@@ -95,10 +95,16 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (ex.contains("red_zone")) cfg.experimental.red_zone = ex["red_zone"].get<bool>();
         }
 
+        if (j.contains("audio")) {
+            const auto& a = j["audio"];
+            if (a.contains("volume")) cfg.audio.volume = a["volume"].get<int>();
+            if (a.contains("language") && !j.contains("language")) {
+                cfg.language = a["language"].get<int>();
+            }
+        }
+
         if (j.contains("language")) {
             cfg.language = j["language"].get<int>();
-        } else if (j.contains("audio") && j["audio"].contains("language")) {
-            cfg.language = j["audio"]["language"].get<int>();
         }
 
         // Migrate legacy language IDs
@@ -149,6 +155,10 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"mouse_look", controls.mouse_look},
             {"mouse_sensitivity", controls.mouse_sensitivity},
             {"mouse_invert_y", controls.mouse_invert_y}
+        };
+
+        j["audio"] = {
+            {"volume", audio.volume}
         };
 
         j["experimental"] = {

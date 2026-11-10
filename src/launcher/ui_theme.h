@@ -13,8 +13,8 @@ struct LauncherFonts {
 
 class UITheme {
 public:
-    static void ApplyStyle();
-    static void LoadFonts(ImGuiIO& io);
+    static void ApplyStyle(float scale = 1.0f);
+    static void LoadFonts(ImGuiIO& io, float scale = 1.0f);
 
     // Exact palette matching external/launcher/style.css
     static ImVec4 BgWindow()         { return ImVec4(0.094f, 0.094f, 0.094f, 1.00f); } // #181818

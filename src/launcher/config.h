@@ -27,6 +27,10 @@ struct ControlsConfig {
     bool mouse_invert_y = false;               // RC_MOUSE_INVERT_Y
 };
 
+struct AudioConfig {
+    int volume = 100;                          // RC_AUDIO_VOLUME (0% to 200%, default 100 = 0 dB)
+};
+
 struct ExperimentalConfig {
     bool occlude_all = false;                  // RC_OCCLUDE_ALL (freezes ZpassDone occlusion counter)
     bool red_zone = false;                     // RC_RED_ZONE (AOT Red Zone trampolines for Intel 11th+ Gen XSTATE)
@@ -43,6 +47,7 @@ struct LauncherConfig {
     std::string preset = "1080p_30";             // Default: "1080p_30" (Original 1080p PS4 Base)
     GraphicsConfig graphics;
     ControlsConfig controls;
+    AudioConfig audio;
     ExperimentalConfig experimental;
     int language = 1;                            // RC_LANGUAGE (1=English US, 8=Russian, 7=Portuguese, 19=Turkish, etc.)
     std::string user_dir;                        // Custom user dir for saves/trophies (empty = auto)

@@ -27,6 +27,9 @@ int main(int argc, char* argv[]) {
     rc::LauncherTab initial_tab = rc::LauncherTab::Play;
     int window_width = 1280;
     int window_height = 800;
+    bool explicit_size = false;
+    float forced_scale = 0.0f;
+    float initial_scroll = 0.0f;
     bool play_now = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -34,6 +37,8 @@ int main(int argc, char* argv[]) {
             dump_screenshot_path = argv[++i];
         } else if (std::string(argv[i]) == "--playnow") {
             play_now = true;
+        } else if (std::string(argv[i]) == "--scroll" && i + 1 < argc) {
+            initial_scroll = std::stof(argv[++i]);
         } else if (std::string(argv[i]) == "--tab" && i + 1 < argc) {
             std::string t = argv[++i];
             if (t == "settings" || t == "1") initial_tab = rc::LauncherTab::Settings;
@@ -41,10 +46,14 @@ int main(int argc, char* argv[]) {
             else if (t == "trophies" || t == "trophy" || t == "3") initial_tab = rc::LauncherTab::Trophies;
             else if (t == "manual" || t == "4") initial_tab = rc::LauncherTab::ManualEdit;
             else if (t == "setup" || t == "5") initial_tab = rc::LauncherTab::GameSetup;
+        } else if (std::string(argv[i]) == "--scale" && i + 1 < argc) {
+            forced_scale = std::stof(argv[++i]);
         } else if (std::string(argv[i]) == "--width" && i + 1 < argc) {
             window_width = std::stoi(argv[++i]);
+            explicit_size = true;
         } else if (std::string(argv[i]) == "--height" && i + 1 < argc) {
             window_height = std::stoi(argv[++i]);
+            explicit_size = true;
         }
     }
 
@@ -55,7 +64,7 @@ int main(int argc, char* argv[]) {
     }
 
     // 1280x800 window (Steam Deck 16:10 native / Desktop friendly)
-    SDL_WindowFlags window_flags = SDL_WINDOW_RESIZABLE;
+    SDL_WindowFlags window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 
     SDL_Window* window = SDL_CreateWindow("ReCasted Launcher", window_width, window_height, window_flags);
     if (!window) {
@@ -63,7 +72,28 @@ int main(int argc, char* argv[]) {
         SDL_Quit();
         return 1;
     }
-    SDL_SetWindowMinimumSize(window, 1024, 600);
+
+    float display_scale = (forced_scale > 0.0f) ? forced_scale : SDL_GetWindowDisplayScale(window);
+    if (display_scale <= 0.0f) display_scale = 1.0f;
+
+    if (!explicit_size) {
+        int scaled_w = (int)(1280.0f * display_scale);
+        int scaled_h = (int)(800.0f * display_scale);
+
+        SDL_DisplayID display_id = SDL_GetDisplayForWindow(window);
+        SDL_Rect usable_bounds;
+        if (SDL_GetDisplayUsableBounds(display_id, &usable_bounds)) {
+            if (scaled_w > (int)(usable_bounds.w * 0.95f)) scaled_w = (int)(usable_bounds.w * 0.95f);
+            if (scaled_h > (int)(usable_bounds.h * 0.95f)) scaled_h = (int)(usable_bounds.h * 0.95f);
+        }
+        SDL_SetWindowSize(window, scaled_w, scaled_h);
+        SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    } else if (forced_scale <= 0.0f && window_width >= 2560) {
+        display_scale = (float)window_width / 1440.0f;
+        if (display_scale > 2.5f) display_scale = 2.0f;
+    }
+
+    SDL_SetWindowMinimumSize(window, (int)(1024 * display_scale), (int)(600 * display_scale));
 
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
@@ -83,8 +113,8 @@ int main(int argc, char* argv[]) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
     // Load custom Roboto font and apply sharp dark theme
-    rc::UITheme::LoadFonts(io);
-    rc::UITheme::ApplyStyle();
+    rc::UITheme::LoadFonts(io, display_scale);
+    rc::UITheme::ApplyStyle(display_scale);
 
     // Setup Platform/Renderer backends
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
@@ -93,6 +123,8 @@ int main(int argc, char* argv[]) {
     // Instantiate UI manager
     rc::LauncherUI launcher(app_dir);
     launcher.SetWindow(window);
+    launcher.SetScale(display_scale);
+    launcher.SetInitialScroll(initial_scroll);
     launcher.SetTab(initial_tab);
     if (play_now) {
         launcher.SetAutoLaunch(true);
@@ -108,6 +140,18 @@ int main(int argc, char* argv[]) {
             ImGui_ImplSDL3_ProcessEvent(&event);
             if (event.type == SDL_EVENT_QUIT) {
                 running = false;
+            }
+            if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED && event.window.windowID == SDL_GetWindowID(window) && forced_scale <= 0.0f) {
+                float new_scale = SDL_GetWindowDisplayScale(window);
+                if (new_scale > 0.0f && std::abs(new_scale - display_scale) > 0.01f) {
+                    display_scale = new_scale;
+                    rc::UITheme::LoadFonts(io, display_scale);
+                    rc::UITheme::ApplyStyle(display_scale);
+                    ImGui_ImplSDLRenderer3_DestroyDeviceObjects();
+                    ImGui_ImplSDLRenderer3_CreateDeviceObjects();
+                    launcher.SetScale(display_scale);
+                    SDL_SetWindowMinimumSize(window, (int)(1024 * display_scale), (int)(600 * display_scale));
+                }
             }
             if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) {
                 running = false;
@@ -125,6 +169,17 @@ int main(int argc, char* argv[]) {
         // Frame start
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+
+        SDL_Texture* target_tex = nullptr;
+        if (!dump_screenshot_path.empty() && explicit_size) {
+            target_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, window_width, window_height);
+            if (target_tex) {
+                SDL_SetRenderTarget(renderer, target_tex);
+                io.DisplaySize = ImVec2((float)window_width, (float)window_height);
+                io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+            }
+        }
+
         ImGui::NewFrame();
 
         // Render UI
@@ -137,14 +192,24 @@ int main(int argc, char* argv[]) {
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
 
         if (!dump_screenshot_path.empty()) {
-            if (++frame_count >= 5) {
+            if (++frame_count >= 3) {
                 SDL_Surface* surface = SDL_RenderReadPixels(renderer, nullptr);
                 if (surface) {
                     SDL_SaveBMP(surface, dump_screenshot_path.c_str());
                     SDL_DestroySurface(surface);
                 }
+                if (target_tex) {
+                    SDL_SetRenderTarget(renderer, nullptr);
+                    SDL_DestroyTexture(target_tex);
+                }
                 running = false;
+                break;
             }
+        }
+
+        if (target_tex) {
+            SDL_SetRenderTarget(renderer, nullptr);
+            SDL_DestroyTexture(target_tex);
         }
 
         SDL_RenderPresent(renderer);

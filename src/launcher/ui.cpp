@@ -17,6 +17,8 @@
 
 namespace rc {
 
+static float s_ui_scale = 1.0f;
+
 static std::string FormatTrophyTimestamp(int64_t ts) {
     if (ts <= 0) return "";
     std::time_t t = static_cast<std::time_t>(ts);
@@ -387,8 +389,8 @@ void LauncherUI::ProcessPendingUpdates() {
 static void BeginSectionPanel(const char* id, const char* title, const char* desc = nullptr, float custom_height = 0.0f, ImGuiWindowFlags extra_flags = 0) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgCard());
     ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 12.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f * s_ui_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f * s_ui_scale, 12.0f * s_ui_scale));
 
     ImGuiChildFlags child_flags = ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding;
     ImGuiWindowFlags flags = extra_flags | ImGuiWindowFlags_NoScrollbar;
@@ -404,12 +406,12 @@ static void BeginSectionPanel(const char* id, const char* title, const char* des
         ImGui::PopStyleColor();
         ImGui::PopFont();
 
-        ImGui::Dummy(ImVec2(0, 2));
+        ImGui::Dummy(ImVec2(0, 2 * s_ui_scale));
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ImVec2 cur = ImGui::GetCursorScreenPos();
         float avail = ImGui::GetContentRegionAvail().x;
         dl->AddLine(cur, ImVec2(cur.x + avail, cur.y), IM_COL32(56, 56, 56, 255));
-        ImGui::Dummy(ImVec2(0, 6));
+        ImGui::Dummy(ImVec2(0, 6 * s_ui_scale));
     }
 
     if (desc) {
@@ -418,7 +420,7 @@ static void BeginSectionPanel(const char* id, const char* title, const char* des
         ImGui::TextWrapped("%s", desc);
         ImGui::PopStyleColor();
         if (LauncherFonts::Small) ImGui::PopFont();
-        ImGui::Dummy(ImVec2(0, 8));
+        ImGui::Dummy(ImVec2(0, 8 * s_ui_scale));
     }
 }
 
@@ -431,7 +433,7 @@ static void EndSectionPanel() {
 // =============================================================================
 // Helper: Setting Label Group
 // =============================================================================
-static void DrawSettingLabel(const char* label, const char* subtext) {
+static void DrawSettingLabel(const char* label, const char* subtext, float max_width = 0.0f) {
     ImGui::BeginGroup();
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
     ImGui::TextUnformatted(label);
@@ -440,7 +442,13 @@ static void DrawSettingLabel(const char* label, const char* subtext) {
     if (subtext) {
         if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
         ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
-        ImGui::TextUnformatted(subtext);
+        if (max_width > 0.0f) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + max_width);
+            ImGui::TextWrapped("%s", subtext);
+            ImGui::PopTextWrapPos();
+        } else {
+            ImGui::TextUnformatted(subtext);
+        }
         ImGui::PopStyleColor();
         if (LauncherFonts::Small) ImGui::PopFont();
     }
@@ -452,14 +460,25 @@ static void DrawSettingLabel(const char* label, const char* subtext) {
 // =============================================================================
 static void RenderSettingRowDropdown(const char* label, const char* subtext, const char* combo_id,
                                      int* current_idx, const char* const items[], int item_count, bool* out_changed) {
-    DrawSettingLabel(label, subtext);
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    bool side_by_side = (avail_w >= 440.0f * s_ui_scale);
+    float combo_w = side_by_side ? std::min(260.0f * s_ui_scale, avail_w * 0.50f) : avail_w;
+    float max_label_w = side_by_side ? (avail_w - combo_w - 12.0f * s_ui_scale) : avail_w;
 
-    float combo_w = 280.0f;
-    ImGui::SameLine();
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - combo_w);
+    DrawSettingLabel(label, subtext, max_label_w);
+
+    if (side_by_side) {
+        float target_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - combo_w;
+        ImGui::SameLine();
+        if (target_x > ImGui::GetCursorPosX()) {
+            ImGui::SetCursorPosX(target_x);
+        }
+    } else {
+        ImGui::Dummy(ImVec2(0, 3.0f * s_ui_scale));
+    }
 
     ImGui::SetNextItemWidth(combo_w);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * s_ui_scale, 6.0f * s_ui_scale));
     if (ImGui::BeginCombo(combo_id, items[*current_idx])) {
         for (int i = 0; i < item_count; ++i) {
             bool is_selected = (*current_idx == i);
@@ -479,15 +498,22 @@ static void RenderSettingRowDropdown(const char* label, const char* subtext, con
 // =============================================================================
 static void RenderSettingRowCheckbox(const char* label, const char* subtext, const char* chk_id,
                                      bool* v, const char* chk_label, bool* out_changed) {
-    DrawSettingLabel(label, subtext);
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    float box_sz = 24.0f * s_ui_scale;
+    float chk_area_w = box_sz + (chk_label ? 130.0f * s_ui_scale : 0.0f);
+    float max_label_w = avail_w - chk_area_w - 12.0f * s_ui_scale;
+    if (max_label_w < 60.0f * s_ui_scale) max_label_w = 60.0f * s_ui_scale;
 
-    float box_sz = 24.0f;
-    float chk_area_w = box_sz + (chk_label ? 130.0f : 0.0f);
+    DrawSettingLabel(label, subtext, max_label_w);
+
+    float target_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - chk_area_w;
     ImGui::SameLine();
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - chk_area_w);
+    if (target_x > ImGui::GetCursorPosX()) {
+        ImGui::SetCursorPosX(target_x);
+    }
 
     ImVec2 cp = ImGui::GetCursorScreenPos();
-    cp.y += 2.0f;
+    cp.y += 2.0f * s_ui_scale;
     ImGui::InvisibleButton(chk_id, ImVec2(chk_area_w, box_sz));
     bool hovered = ImGui::IsItemHovered();
     if (ImGui::IsItemClicked()) {
@@ -499,8 +525,8 @@ static void RenderSettingRowCheckbox(const char* label, const char* subtext, con
     if (*v) {
         dl->AddRectFilled(cp, ImVec2(cp.x + box_sz, cp.y + box_sz), IM_COL32(0, 210, 255, 255));
         dl->AddRect(cp, ImVec2(cp.x + box_sz, cp.y + box_sz), IM_COL32(0, 210, 255, 255));
-        dl->AddText(LauncherFonts::Regular ? LauncherFonts::Regular : ImGui::GetFont(), 16.0f,
-                    ImVec2(cp.x + 7.0f, cp.y + 3.0f), IM_COL32(0, 0, 0, 255), "X");
+        dl->AddText(LauncherFonts::Regular ? LauncherFonts::Regular : ImGui::GetFont(), 16.0f * s_ui_scale,
+                    ImVec2(cp.x + 7.0f * s_ui_scale, cp.y + 3.0f * s_ui_scale), IM_COL32(0, 0, 0, 255), "X");
     } else {
         dl->AddRectFilled(cp, ImVec2(cp.x + box_sz, cp.y + box_sz), IM_COL32(27, 27, 27, 255));
         dl->AddRect(cp, ImVec2(cp.x + box_sz, cp.y + box_sz), hovered ? IM_COL32(0, 210, 255, 255) : IM_COL32(78, 78, 78, 255));
@@ -508,7 +534,7 @@ static void RenderSettingRowCheckbox(const char* label, const char* subtext, con
 
     if (chk_label) {
         if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
-        dl->AddText(ImVec2(cp.x + box_sz + 8.0f, cp.y + 4.0f), IM_COL32(160, 160, 160, 255), chk_label);
+        dl->AddText(ImVec2(cp.x + box_sz + 8.0f * s_ui_scale, cp.y + 4.0f * s_ui_scale), IM_COL32(160, 160, 160, 255), chk_label);
         if (LauncherFonts::Small) ImGui::PopFont();
     }
 }
@@ -518,23 +544,73 @@ static void RenderSettingRowCheckbox(const char* label, const char* subtext, con
 // =============================================================================
 static void RenderSettingRowSlider(const char* label, const char* subtext, const char* sld_id,
                                    float* v, float min_v, float max_v, bool* out_changed) {
-    DrawSettingLabel(label, subtext);
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    bool side_by_side = (avail_w >= 440.0f * s_ui_scale);
+    float sld_box_w = side_by_side ? std::min(240.0f * s_ui_scale, avail_w * 0.48f) : avail_w;
+    float max_label_w = side_by_side ? (avail_w - sld_box_w - 12.0f * s_ui_scale) : avail_w;
 
-    float sld_box_w = 280.0f;
-    ImGui::SameLine();
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - sld_box_w);
+    DrawSettingLabel(label, subtext, max_label_w);
 
-    ImGui::SetNextItemWidth(sld_box_w - 60.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
+    if (side_by_side) {
+        float target_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - sld_box_w;
+        ImGui::SameLine();
+        if (target_x > ImGui::GetCursorPosX()) {
+            ImGui::SetCursorPosX(target_x);
+        }
+    } else {
+        ImGui::Dummy(ImVec2(0, 3.0f * s_ui_scale));
+    }
+
+    float value_text_w = 45.0f * s_ui_scale;
+    ImGui::SetNextItemWidth(sld_box_w - value_text_w - 8.0f * s_ui_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s_ui_scale, 6.0f * s_ui_scale));
     if (ImGui::SliderFloat(sld_id, v, min_v, max_v, "")) {
         if (out_changed) *out_changed = true;
     }
     ImGui::PopStyleVar();
 
-    ImGui::SameLine(0, 10);
+    ImGui::SameLine(0, 8.0f * s_ui_scale);
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
     if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
     ImGui::Text("%.1fx", *v);
+    if (LauncherFonts::Regular) ImGui::PopFont();
+    ImGui::PopStyleColor();
+}
+
+// =============================================================================
+// Helper: Setting Row with Integer Slider (Volume slider + percentage unit)
+// =============================================================================
+static void RenderSettingRowIntSlider(const char* label, const char* subtext, const char* sld_id,
+                                      int* v, int min_v, int max_v, const char* unit, bool* out_changed) {
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    bool side_by_side = (avail_w >= 440.0f * s_ui_scale);
+    float sld_box_w = side_by_side ? std::min(240.0f * s_ui_scale, avail_w * 0.48f) : avail_w;
+    float max_label_w = side_by_side ? (avail_w - sld_box_w - 12.0f * s_ui_scale) : avail_w;
+
+    DrawSettingLabel(label, subtext, max_label_w);
+
+    if (side_by_side) {
+        float target_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - sld_box_w;
+        ImGui::SameLine();
+        if (target_x > ImGui::GetCursorPosX()) {
+            ImGui::SetCursorPosX(target_x);
+        }
+    } else {
+        ImGui::Dummy(ImVec2(0, 3.0f * s_ui_scale));
+    }
+
+    float value_text_w = 52.0f * s_ui_scale;
+    ImGui::SetNextItemWidth(sld_box_w - value_text_w - 8.0f * s_ui_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s_ui_scale, 6.0f * s_ui_scale));
+    if (ImGui::SliderInt(sld_id, v, min_v, max_v, "")) {
+        if (out_changed) *out_changed = true;
+    }
+    ImGui::PopStyleVar();
+
+    ImGui::SameLine(0, 8.0f * s_ui_scale);
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
+    if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
+    ImGui::Text("%d%s", *v, unit ? unit : "");
     if (LauncherFonts::Regular) ImGui::PopFont();
     ImGui::PopStyleColor();
 }
@@ -545,26 +621,36 @@ static void RenderSettingRowSlider(const char* label, const char* subtext, const
 static void RenderSettingRowResolution(const char* label, const char* subtext,
                                        const char* id_w, const char* id_h,
                                        int* w, int* h, bool* out_changed) {
-    DrawSettingLabel(label, subtext);
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    float box_w = 80.0f * s_ui_scale;
+    float sep_w = 16.0f * s_ui_scale;
+    float total_w = box_w * 2.0f + sep_w + 16.0f * s_ui_scale;
+    bool side_by_side = (avail_w >= 440.0f * s_ui_scale);
+    float max_label_w = side_by_side ? (avail_w - total_w - 12.0f * s_ui_scale) : avail_w;
 
-    float box_w = 90.0f;
-    float sep_w = 20.0f;
-    float total_w = box_w * 2.0f + sep_w;
+    DrawSettingLabel(label, subtext, max_label_w);
 
-    ImGui::SameLine();
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - total_w);
+    if (side_by_side) {
+        float target_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - total_w;
+        ImGui::SameLine();
+        if (target_x > ImGui::GetCursorPosX()) {
+            ImGui::SetCursorPosX(target_x);
+        }
+    } else {
+        ImGui::Dummy(ImVec2(0, 3.0f * s_ui_scale));
+    }
 
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s_ui_scale, 6.0f * s_ui_scale));
     ImGui::SetNextItemWidth(box_w);
     if (ImGui::InputInt(id_w, w, 0, 0)) {
         if (*w < 0) *w = 0;
         if (out_changed) *out_changed = true;
     }
 
-    ImGui::SameLine(0, 4);
+    ImGui::SameLine(0, 4.0f * s_ui_scale);
     ImGui::TextUnformatted("x");
 
-    ImGui::SameLine(0, 4);
+    ImGui::SameLine(0, 4.0f * s_ui_scale);
     ImGui::SetNextItemWidth(box_w);
     if (ImGui::InputInt(id_h, h, 0, 0)) {
         if (*h < 0) *h = 0;
@@ -587,23 +673,24 @@ static void DrawKeyBadge(const char* key) {
 
     if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
     ImVec2 text_size = ImGui::CalcTextSize(key);
-    ImVec2 badge_size(text_size.x + 16.0f, text_size.y + 6.0f);
+    ImVec2 badge_size(text_size.x + 16.0f * s_ui_scale, text_size.y + 6.0f * s_ui_scale);
     ImVec2 pos = ImGui::GetCursorScreenPos();
-    pos.y += 1.0f;
+    pos.y += 1.0f * s_ui_scale;
     ImDrawList* draw_list = ImGui::GetWindowDrawList();
 
     draw_list->AddRectFilled(pos, ImVec2(pos.x + badge_size.x, pos.y + badge_size.y), IM_COL32(26, 26, 26, 255));
     draw_list->AddRect(pos, ImVec2(pos.x + badge_size.x, pos.y + badge_size.y), IM_COL32(78, 78, 78, 255));
-    draw_list->AddText(ImVec2(pos.x + 8.0f, pos.y + 3.0f), IM_COL32(0, 210, 255, 255), key);
+    draw_list->AddText(ImVec2(pos.x + 8.0f * s_ui_scale, pos.y + 3.0f * s_ui_scale), IM_COL32(0, 210, 255, 255), key);
 
     ImGui::Dummy(badge_size);
     if (LauncherFonts::Small) ImGui::PopFont();
 }
 
 // =============================================================================
-// Main Render Pass: 3-Tier Layout (Header 56px, Body, Footer 56px)
+// Main Render Pass: 3-Tier Layout (Header 56px, Body, Footer 56px scaled)
 // =============================================================================
 void LauncherUI::Render() {
+    s_ui_scale = scale_;
     ProcessPendingUpdates();
 
     if (auto_launch_pending_) {
@@ -629,10 +716,10 @@ void LauncherUI::Render() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::Begin("LauncherRootWindow", nullptr, window_flags);
 
-    float header_height = 56.0f;
-    float footer_height = 56.0f;
+    float header_height = 56.0f * scale_;
+    float footer_height = 56.0f * scale_;
     float body_height = vp->WorkSize.y - header_height - footer_height;
-    float sidebar_width = 220.0f;
+    float sidebar_width = 220.0f * scale_;
     float content_width = vp->WorkSize.x - sidebar_width;
 
     // 1. Top Header (Full width, 56px)
@@ -660,7 +747,7 @@ void LauncherUI::Render() {
 void LauncherUI::RenderHeader(float width, float height) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgSidebar());
     ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * scale_, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
 
     ImGui::BeginChild("LauncherHeader", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
@@ -671,8 +758,8 @@ void LauncherUI::RenderHeader(float width, float height) {
     dl->AddLine(ImVec2(win_pos.x, win_pos.y + height - 1.0f), ImVec2(win_pos.x + width, win_pos.y + height - 1.0f), IM_COL32(56, 56, 56, 255));
 
     // Brand: "ReCasted" (28px title font, pure white, vertically centered)
-    float title_y = (height - 28.0f) * 0.5f;
-    ImGui::SetCursorPos(ImVec2(24.0f, title_y));
+    float title_y = (height - 28.0f * scale_) * 0.5f;
+    ImGui::SetCursorPos(ImVec2(24.0f * scale_, title_y));
 
     if (LauncherFonts::Title) ImGui::PushFont(LauncherFonts::Title);
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
@@ -691,7 +778,7 @@ void LauncherUI::RenderHeader(float width, float height) {
 void LauncherUI::RenderSidebar(float width, float height) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgSidebar());
     ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 12.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 12.0f * scale_));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
 
     ImGui::BeginChild("LauncherSidebar", ImVec2(width, height), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
@@ -704,7 +791,7 @@ void LauncherUI::RenderSidebar(float width, float height) {
     auto DrawNavTab = [this, width](const char* label, LauncherTab tab) {
         bool is_active = (current_tab_ == tab);
         ImVec2 p = ImGui::GetCursorScreenPos();
-        ImVec2 size(width, 50.0f);
+        ImVec2 size(width, 50.0f * scale_);
 
         ImGui::InvisibleButton(label, size);
         bool hovered = ImGui::IsItemHovered();
@@ -720,7 +807,7 @@ void LauncherUI::RenderSidebar(float width, float height) {
             // Background matches content area #242424 and spans full width across right divider line
             draw_list->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), IM_COL32(36, 36, 36, 255));
             // 4px left cyan accent bar
-            draw_list->AddRectFilled(p, ImVec2(p.x + 4.0f, p.y + size.y), IM_COL32(0, 210, 255, 255));
+            draw_list->AddRectFilled(p, ImVec2(p.x + 4.0f * scale_, p.y + size.y), IM_COL32(0, 210, 255, 255));
         } else if (hovered) {
             // Hover background #2b2b2b
             draw_list->AddRectFilled(p, ImVec2(p.x + size.x - 1.0f, p.y + size.y), IM_COL32(43, 43, 43, 255));
@@ -729,7 +816,7 @@ void LauncherUI::RenderSidebar(float width, float height) {
         ImU32 text_col = (is_active || hovered) ? IM_COL32(255, 255, 255, 255) : IM_COL32(208, 208, 208, 255);
         if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
         ImVec2 text_sz = ImGui::CalcTextSize(label);
-        ImVec2 text_pos(p.x + 22.0f, p.y + (size.y - text_sz.y) * 0.5f);
+        ImVec2 text_pos(p.x + 22.0f * scale_, p.y + (size.y - text_sz.y) * 0.5f);
         draw_list->AddText(text_pos, text_col, label);
         if (LauncherFonts::Regular) ImGui::PopFont();
     };
@@ -752,7 +839,7 @@ void LauncherUI::RenderSidebar(float width, float height) {
 void LauncherUI::RenderFooter(float width, float height) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgSidebar());
     ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * scale_, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
 
     ImGui::BeginChild("LauncherFooter", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
@@ -763,8 +850,8 @@ void LauncherUI::RenderFooter(float width, float height) {
     dl->AddLine(ImVec2(win_pos.x, win_pos.y), ImVec2(win_pos.x + width, win_pos.y), IM_COL32(56, 56, 56, 255));
 
     // Summary Details (left side)
-    float content_y = (height - 20.0f) * 0.5f;
-    ImGui::SetCursorPos(ImVec2(24.0f, content_y));
+    float content_y = (height - 20.0f * scale_) * 0.5f;
+    ImGui::SetCursorPos(ImVec2(24.0f * scale_, content_y));
 
     if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
 
@@ -787,6 +874,8 @@ void LauncherUI::RenderFooter(float width, float height) {
             break;
         }
     }
+
+    std::string vol_str = std::to_string(config_.audio.volume) + "%";
 
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
     ImGui::TextUnformatted("Mode: ");
@@ -815,20 +904,27 @@ void LauncherUI::RenderFooter(float width, float height) {
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
     ImGui::TextUnformatted(lang_str.c_str());
     ImGui::PopStyleColor();
+
+    ImGui::SameLine(0, 0);
+    ImGui::TextUnformatted(" | Vol: ");
+    ImGui::SameLine(0, 0);
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
+    ImGui::TextUnformatted(vol_str.c_str());
+    ImGui::PopStyleColor();
     ImGui::PopStyleColor();
 
     // Manual override warning badge
     if (config_.manual_override.enabled) {
-        ImGui::SameLine(0, 14);
+        ImGui::SameLine(0, 14.0f * scale_);
         ImVec2 badge_p = ImGui::GetCursorScreenPos();
-        badge_p.y = win_pos.y + (height - 24.0f) * 0.5f;
+        badge_p.y = win_pos.y + (height - 24.0f * scale_) * 0.5f;
         const char* warn_txt = "[!] CUSTOM COMMAND LINE ACTIVE";
         ImVec2 warn_sz = ImGui::CalcTextSize(warn_txt);
-        ImVec2 box_sz(warn_sz.x + 16.0f, 24.0f);
+        ImVec2 box_sz(warn_sz.x + 16.0f * scale_, 24.0f * scale_);
 
         dl->AddRectFilled(badge_p, ImVec2(badge_p.x + box_sz.x, badge_p.y + box_sz.y), IM_COL32(56, 40, 0, 255));
         dl->AddRect(badge_p, ImVec2(badge_p.x + box_sz.x, badge_p.y + box_sz.y), IM_COL32(227, 179, 65, 255));
-        dl->AddText(ImVec2(badge_p.x + 8.0f, badge_p.y + 4.0f), IM_COL32(227, 179, 65, 255), warn_txt);
+        dl->AddText(ImVec2(badge_p.x + 8.0f * scale_, badge_p.y + 4.0f * scale_), IM_COL32(227, 179, 65, 255), warn_txt);
 
         ImGui::Dummy(box_sz);
     }
@@ -836,9 +932,9 @@ void LauncherUI::RenderFooter(float width, float height) {
     if (LauncherFonts::Small) ImGui::PopFont();
 
     // Save Button on Right (width 90px, height 36px, cyan #00d2ff, bold black text)
-    float save_btn_w = 90.0f;
-    float save_btn_h = 36.0f;
-    ImGui::SetCursorPos(ImVec2(width - save_btn_w - 24.0f, (height - save_btn_h) * 0.5f));
+    float save_btn_w = 90.0f * scale_;
+    float save_btn_h = 36.0f * scale_;
+    ImGui::SetCursorPos(ImVec2(width - save_btn_w - 24.0f * scale_, (height - save_btn_h) * 0.5f));
 
     ImGui::PushStyleColor(ImGuiCol_Button, UITheme::ColorCyan());
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, UITheme::ColorCyanHover());
@@ -863,9 +959,12 @@ void LauncherUI::RenderFooter(float width, float height) {
 // =============================================================================
 void LauncherUI::RenderContentArea(float width, float height) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgContent());
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 16.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f * scale_, 16.0f * scale_));
 
     ImGui::BeginChild("LauncherContentArea", ImVec2(width, height), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_None);
+    if (initial_scroll_y_ > 0.0f) {
+        ImGui::SetScrollY(initial_scroll_y_);
+    }
 
     switch (current_tab_) {
         case LauncherTab::Play:       RenderPlayTab(); break;
@@ -955,11 +1054,11 @@ void LauncherUI::RenderPlayTab() {
     BeginSectionPanel("PlayPresetsPanel", "PRESETS", nullptr);
 
     float avail_w = ImGui::GetContentRegionAvail().x;
-    float gap = 12.0f;
+    float gap = 12.0f * scale_;
     float card_w = (avail_w - 3.0f * gap) / 4.0f;
-    float card_h = 86.0f;
+    float card_h = 86.0f * scale_;
 
-    auto DrawPresetCard = [this](const char* id, const char* title, const char* desc, float w, float h) {
+    auto DrawPresetCard = [this, card_h](const char* id, const char* title, const char* desc, float w, float h) {
         bool is_active = (config_.preset == id) ||
                          (std::string(id) == "1080p_60" && config_.preset == "p1080_60") ||
                          (std::string(id) == "1080p_30" && config_.preset == "vanilla") ||
@@ -995,14 +1094,14 @@ void LauncherUI::RenderPlayTab() {
         // Title
         ImU32 title_col = is_active ? IM_COL32(0, 210, 255, 255) : IM_COL32(255, 255, 255, 255);
         if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
-        dl->AddText(ImVec2(p.x + 14.0f, p.y + 12.0f), title_col, title);
+        dl->AddText(ImVec2(p.x + 14.0f * scale_, p.y + 12.0f * scale_), title_col, title);
         if (LauncherFonts::Regular) ImGui::PopFont();
 
         // Desc
         if (LauncherFonts::Small) {
-            dl->AddText(LauncherFonts::Small, 14.0f, ImVec2(p.x + 14.0f, p.y + 36.0f), IM_COL32(160, 160, 160, 255), desc, nullptr, w - 24.0f);
+            dl->AddText(LauncherFonts::Small, 14.0f * scale_, ImVec2(p.x + 14.0f * scale_, p.y + 36.0f * scale_), IM_COL32(160, 160, 160, 255), desc, nullptr, w - 24.0f * scale_);
         } else {
-            dl->AddText(ImVec2(p.x + 14.0f, p.y + 36.0f), IM_COL32(160, 160, 160, 255), desc);
+            dl->AddText(ImVec2(p.x + 14.0f * scale_, p.y + 36.0f * scale_), IM_COL32(160, 160, 160, 255), desc);
         }
     };
 
@@ -1016,7 +1115,7 @@ void LauncherUI::RenderPlayTab() {
 
     EndSectionPanel();
 
-    ImGui::Dummy(ImVec2(0, 8.0f));
+    ImGui::Dummy(ImVec2(0, 8.0f * scale_));
 
     // Active Game Folder Quick Status Bar
     GameIntegrityInfo game_info = CheckGameIntegrity(config_.game_path);
@@ -1029,7 +1128,7 @@ void LauncherUI::RenderPlayTab() {
     ImGui::TextUnformatted(config_.game_path.c_str());
     ImGui::PopStyleColor();
 
-    ImGui::SameLine(0, 8);
+    ImGui::SameLine(0, 8.0f * scale_);
     if (game_info.has_core) {
         ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorGreen());
         ImGui::TextUnformatted("[Ready: gamecore.so]");
@@ -1046,20 +1145,20 @@ void LauncherUI::RenderPlayTab() {
     ImGui::PopStyleColor();
 
     ImGui::SameLine();
-    float change_w = 120.0f;
-    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - change_w - 20.0f);
-    if (ImGui::Button("Change Game...", ImVec2(change_w, 24.0f))) {
+    float change_w = 120.0f * scale_;
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - change_w - 20.0f * scale_);
+    if (ImGui::Button("Change Game...", ImVec2(change_w, 24.0f * scale_))) {
         current_tab_ = LauncherTab::GameSetup;
     }
     if (LauncherFonts::Small) ImGui::PopFont();
     ImGui::EndGroup();
 
-    ImGui::Dummy(ImVec2(0, 8.0f));
+    ImGui::Dummy(ImVec2(0, 8.0f * scale_));
 
     // 2. Big Action Button: LAUNCH GAME (Orange #ff8c00 with bold black text, height 54px)
     bool running = process_manager_.IsRunning();
     float action_w = ImGui::GetContentRegionAvail().x;
-    ImVec2 action_sz(action_w, 54.0f);
+    ImVec2 action_sz(action_w, 54.0f * scale_);
 
     if (running) {
         ImGui::PushStyleColor(ImGuiCol_Button, UITheme::ColorRed());
@@ -1089,40 +1188,40 @@ void LauncherUI::RenderPlayTab() {
         ImGui::PopStyleColor(5);
     }
 
-    ImGui::Dummy(ImVec2(0, 10.0f));
+    ImGui::Dummy(ImVec2(0, 10.0f * scale_));
 
     // 3. Console Log Panel (Fills remaining height)
     float log_h = ImGui::GetContentRegionAvail().y;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgCard());
     ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f * scale_);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
 
     ImGui::BeginChild("LogPanel", ImVec2(0.0f, log_h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
 
     // Header bar (height 34px, bg #212121)
     ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgCardSub());
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 0.0f));
-    ImGui::BeginChild("LogHeader", ImVec2(0.0f, 34.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * scale_, 0.0f));
+    ImGui::BeginChild("LogHeader", ImVec2(0.0f, 34.0f * scale_), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
 
-    float hdr_y = (34.0f - 20.0f) * 0.5f;
-    ImGui::SetCursorPos(ImVec2(14.0f, hdr_y));
+    float hdr_y = (34.0f * scale_ - 20.0f * scale_) * 0.5f;
+    ImGui::SetCursorPos(ImVec2(14.0f * scale_, hdr_y));
     if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
     ImGui::TextUnformatted("CONSOLE LOG");
     ImGui::PopStyleColor();
 
     // Copy and Clear buttons on right
-    float btn_w = 60.0f;
-    float btn_gap = 8.0f;
-    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - 2.0f * btn_w - btn_gap - 14.0f, (34.0f - 24.0f) * 0.5f));
-    if (ImGui::Button("Copy", ImVec2(btn_w, 24.0f))) {
+    float btn_w = 60.0f * scale_;
+    float btn_gap = 8.0f * scale_;
+    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - 2.0f * btn_w - btn_gap - 14.0f * scale_, (34.0f * scale_ - 24.0f * scale_) * 0.5f));
+    if (ImGui::Button("Copy", ImVec2(btn_w, 24.0f * scale_))) {
         if (!flat_log_text_.empty()) {
             ImGui::SetClipboardText(flat_log_text_.c_str());
         }
     }
     ImGui::SameLine(0, btn_gap);
-    if (ImGui::Button("Clear", ImVec2(btn_w, 24.0f))) {
+    if (ImGui::Button("Clear", ImVec2(btn_w, 24.0f * scale_))) {
         process_manager_.ClearLogs();
         flat_log_text_.clear();
         last_log_count_ = 0;
@@ -1188,9 +1287,13 @@ void LauncherUI::RenderSettingsTab() {
 
     // 1. DISPLAY & WINDOW Panel
     BeginSectionPanel("DisplayPanel", "DISPLAY & WINDOW", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("DisplayGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+
         // --- ROW 1 ---
-        ImGui::TableNextRow(0, 46.0f);
+        ImGui::TableNextRow(0, 0.0f);
 
         // Column 1: Fullscreen Mode
         ImGui::TableSetColumnIndex(0);
@@ -1198,7 +1301,7 @@ void LauncherUI::RenderSettingsTab() {
                                  "##Fullscreen", &config_.graphics.fullscreen, nullptr, &changed);
 
         // --- ROW 2 ---
-        ImGui::TableNextRow(0, 46.0f);
+        ImGui::TableNextRow(0, 0.0f);
 
         // Column 1: Window Dimensions
         ImGui::TableSetColumnIndex(0);
@@ -1214,15 +1317,16 @@ void LauncherUI::RenderSettingsTab() {
 
         ImGui::EndTable();
     }
+    ImGui::PopStyleVar();
 
-    ImGui::Dummy(ImVec2(0, 4.0f));
+    ImGui::Dummy(ImVec2(0, 4.0f * scale_));
 
     if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
     ImGui::TextUnformatted("NOTE: Engine Rendering & IGTI Scaling");
     ImGui::PopStyleColor();
 
-    ImGui::Dummy(ImVec2(0, 2.0f));
+    ImGui::Dummy(ImVec2(0, 2.0f * scale_));
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
     ImGui::TextWrapped(
         "- When Internal Render Resolution matches Resolution Mode, the engine uses native TAA.\n"
@@ -1234,13 +1338,17 @@ void LauncherUI::RenderSettingsTab() {
 
     EndSectionPanel();
 
-    ImGui::Dummy(ImVec2(0, 6.0f));
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
 
     // 2. GRAPHICS & PERFORMANCE Panel
     BeginSectionPanel("SettingsPanel", "GRAPHICS & PERFORMANCE", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("SettingsGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+
         // --- ROW 1 ---
-        ImGui::TableNextRow(0, 46.0f);
+        ImGui::TableNextRow(0, 0.0f);
 
         // Column 1: Resolution Mode
         ImGui::TableSetColumnIndex(0);
@@ -1280,7 +1388,7 @@ void LauncherUI::RenderSettingsTab() {
         }
 
         // --- ROW 2 ---
-        ImGui::TableNextRow(0, 46.0f);
+        ImGui::TableNextRow(0, 0.0f);
 
         // Column 1: Force 60 FPS
         ImGui::TableSetColumnIndex(0);
@@ -1299,7 +1407,7 @@ void LauncherUI::RenderSettingsTab() {
         }
 
         // --- ROW 3 ---
-        ImGui::TableNextRow(0, 46.0f);
+        ImGui::TableNextRow(0, 0.0f);
 
         // Column 1: Disable Bloom
         ImGui::TableSetColumnIndex(0);
@@ -1312,12 +1420,36 @@ void LauncherUI::RenderSettingsTab() {
                                  "##CapTexStreaming", &config_.graphics.cap_texture_streaming, nullptr, &changed);
 
         // --- ROW 4 ---
-        ImGui::TableNextRow(0, 46.0f);
+        ImGui::TableNextRow(0, 0.0f);
 
         // Column 1: Binary Patches
         ImGui::TableSetColumnIndex(0);
         RenderSettingRowCheckbox("Binary Patches", "Default is clean (--no-patches)",
                                  "##BinaryPatches", &config_.graphics.use_binary_patches, "Use patches.bin", &changed);
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+    EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 3. AUDIO & LOCALIZATION Panel
+    BeginSectionPanel("AudioLocalizationPanel", "AUDIO & LOCALIZATION", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("AudioLocalizationGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableNextRow(0, 0.0f);
+
+        // Column 1: Audio Master Volume
+        ImGui::TableSetColumnIndex(0);
+        bool vol_changed = false;
+        RenderSettingRowIntSlider("Master Audio Volume", "Scales SDL3 output gain (RC_AUDIO_VOLUME). 100% is default (0 dB)",
+                                  "##AudioVol", &config_.audio.volume, 0, 200, "%", &vol_changed);
+        if (vol_changed) {
+            changed = true;
+        }
 
         // Column 2: Game Language
         ImGui::TableSetColumnIndex(1);
@@ -1339,14 +1471,18 @@ void LauncherUI::RenderSettingsTab() {
 
         ImGui::EndTable();
     }
+    ImGui::PopStyleVar();
     EndSectionPanel();
 
-    ImGui::Dummy(ImVec2(0, 6.0f));
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
 
-    // 3. EXPERIMENTAL Panel
+    // 4. EXPERIMENTAL Panel
     BeginSectionPanel("ExperimentalPanel", "EXPERIMENTAL", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("ExperimentalGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextRow(0, 46.0f);
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableNextRow(0, 0.0f);
         ImGui::TableSetColumnIndex(0);
         RenderSettingRowCheckbox("Occlude All Lights", "Sets RC_OCCLUDE_ALL=1 (freezes ZpassDone counter to stop wall-bleed glow)",
                                  "##OccludeAll", &config_.experimental.occlude_all, nullptr, &changed);
@@ -1356,6 +1492,7 @@ void LauncherUI::RenderSettingsTab() {
                                  "##RedZoneAot", &config_.experimental.red_zone, nullptr, &changed);
         ImGui::EndTable();
     }
+    ImGui::PopStyleVar();
     EndSectionPanel();
 
     if (changed) {
@@ -1373,8 +1510,11 @@ void LauncherUI::RenderControlsTab() {
 
     bool changed = false;
 
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("MouseGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextRow(0, 44.0f);
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableNextRow(0, 0.0f);
 
         // Column 1: Enable Mouse Look
         ImGui::TableSetColumnIndex(0);
@@ -1386,7 +1526,7 @@ void LauncherUI::RenderControlsTab() {
         RenderSettingRowCheckbox("Invert Y Axis", "Vertical camera inversion",
                                  "##InvertY", &config_.controls.mouse_invert_y, nullptr, &changed);
 
-        ImGui::TableNextRow(0, 44.0f);
+        ImGui::TableNextRow(0, 0.0f);
 
         // Column 1: Mouse Sensitivity
         ImGui::TableSetColumnIndex(0);
@@ -1395,6 +1535,7 @@ void LauncherUI::RenderControlsTab() {
 
         ImGui::EndTable();
     }
+    ImGui::PopStyleVar();
 
     if (changed) {
         UpdateManualCommandFromConfig();
@@ -1403,20 +1544,20 @@ void LauncherUI::RenderControlsTab() {
 
     EndSectionPanel();
 
-    ImGui::Dummy(ImVec2(0, 8.0f));
+    ImGui::Dummy(ImVec2(0, 8.0f * scale_));
 
     // 2. Current Keybindings Table Panel (Fits all 9 rows cleanly)
     BeginSectionPanel("KeybindingsPanel", "CURRENT KEYBINDINGS", nullptr);
 
     if (ImGui::BeginTable("KeymapTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
-        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 240);
-        ImGui::TableSetupColumn("PS4 Input", ImGuiTableColumnFlags_WidthFixed, 200);
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 240.0f * scale_);
+        ImGui::TableSetupColumn("PS4 Input", ImGuiTableColumnFlags_WidthFixed, 200.0f * scale_);
         ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Mouse", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
 
-        auto Row = [](const char* action, const char* ps4, const char* kbd, const char* mouse) {
-            ImGui::TableNextRow(0, 32.0f);
+        auto Row = [this](const char* action, const char* ps4, const char* kbd, const char* mouse) {
+            ImGui::TableNextRow(0, 32.0f * scale_);
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted(action);

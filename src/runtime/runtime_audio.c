@@ -55,6 +55,15 @@ static int initialized, sdl_ready=-1;
 static size_t buffers_out, ports_opened;
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000u+(uint64_t)t.tv_nsec; }
+static float get_master_gain(void) {
+    const char *v = getenv("RC_AUDIO_VOLUME");
+    if (!v) v = getenv("RC_AUDIO_GAIN");
+    if (!v) return 1.0f;
+    float val = (float)atof(v);
+    if (val <= 0.0f) return 0.0f;
+    if (val > 10.0f) return val / 100.0f; /* e.g. 125 -> 1.25f, 200 -> 2.0f */
+    return val;
+}
 static void sleep_until(uint64_t deadline) {
     uint64_t now = now_ns();
     if (deadline <= now) return;
@@ -123,7 +132,14 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
     if (sdl_audio()) {
         SDL_AudioSpec spec={p->is_float ? SDL_AUDIO_F32 : SDL_AUDIO_S16, p->channels, 48000};
         p->stream=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,NULL,NULL);
-        if (p->stream) SDL_ResumeAudioStreamDevice(p->stream);
+        if (p->stream) {
+            float master_gain = get_master_gain();
+            if (master_gain != 1.0f) {
+                SDL_SetAudioStreamGain(p->stream, master_gain);
+                printf("Runtime: audio port %d master gain set to %.2fx (%d%%)\n", id, master_gain, (int)(master_gain * 100.0f + 0.5f));
+            }
+            SDL_ResumeAudioStreamDevice(p->stream);
+        }
         else fprintf(stderr,"Runtime: SDL audio stream failed (%s); port %d uses the timer sink\n",SDL_GetError(),id);
     }
     p->stats=(getenv("RC_AUDIO_STATS")!=NULL || getenv("BB_AUDIO_STATS")!=NULL);

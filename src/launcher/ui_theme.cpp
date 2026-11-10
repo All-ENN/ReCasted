@@ -8,7 +8,10 @@ ImFont* LauncherFonts::Title = nullptr;
 ImFont* LauncherFonts::Button = nullptr;
 ImFont* LauncherFonts::Small = nullptr;
 
-void UITheme::LoadFonts(ImGuiIO& io) {
+void UITheme::LoadFonts(ImGuiIO& io, float scale) {
+    if (scale <= 0.0f) scale = 1.0f;
+    io.Fonts->Clear();
+
     ImFontConfig config;
     config.OversampleH = 2;
     config.OversampleV = 2;
@@ -16,38 +19,38 @@ void UITheme::LoadFonts(ImGuiIO& io) {
 
     const ImWchar* ranges = io.Fonts->GetGlyphRangesCyrillic();
 
-    // Regular font at 18px (crisp, readable on Steam Deck and high-DPI displays)
+    // Regular font (crisp, readable on Steam Deck, Desktop and high-DPI 4K displays)
     LauncherFonts::Regular = io.Fonts->AddFontFromMemoryCompressedTTF(
         roboto_medium_compressed_data,
         roboto_medium_compressed_size,
-        18.0f,
+        18.0f * scale,
         &config,
         ranges
     );
 
-    // Title at 28px (distinct brand "ReCasted")
+    // Title (distinct brand "ReCasted")
     LauncherFonts::Title = io.Fonts->AddFontFromMemoryCompressedTTF(
         roboto_medium_compressed_data,
         roboto_medium_compressed_size,
-        28.0f,
+        28.0f * scale,
         &config,
         ranges
     );
 
-    // Button at 20px (for LAUNCH GAME and primary action buttons)
+    // Button (for LAUNCH GAME and primary action buttons)
     LauncherFonts::Button = io.Fonts->AddFontFromMemoryCompressedTTF(
         roboto_medium_compressed_data,
         roboto_medium_compressed_size,
-        20.0f,
+        20.0f * scale,
         &config,
         ranges
     );
 
-    // Small / Subtext / Log / Tables at 14.5px (clear, legible subtext)
+    // Small / Subtext / Log / Tables (clear, legible subtext)
     LauncherFonts::Small = io.Fonts->AddFontFromMemoryCompressedTTF(
         roboto_medium_compressed_data,
         roboto_medium_compressed_size,
-        14.5f,
+        14.5f * scale,
         &config,
         ranges
     );
@@ -56,8 +59,12 @@ void UITheme::LoadFonts(ImGuiIO& io) {
     io.FontDefault = LauncherFonts::Regular;
 }
 
-void UITheme::ApplyStyle() {
+void UITheme::ApplyStyle(float scale) {
+    if (scale <= 0.0f) scale = 1.0f;
     ImGuiStyle& style = ImGui::GetStyle();
+
+    // Reset base style so repeated scaling does not compound
+    style = ImGuiStyle();
 
     // Zero Rounding across all elements (matches * { border-radius: 0 !important; })
     style.WindowRounding    = 0.0f;
@@ -69,17 +76,17 @@ void UITheme::ApplyStyle() {
     style.TabRounding       = 0.0f;
 
     // Borders & Margins
-    style.WindowBorderSize  = 1.0f;
-    style.FrameBorderSize   = 1.0f;
-    style.PopupBorderSize   = 1.0f;
-    style.ChildBorderSize   = 1.0f;
-    style.TabBorderSize     = 1.0f;
+    style.WindowBorderSize  = 1.0f * scale;
+    style.FrameBorderSize   = 1.0f * scale;
+    style.PopupBorderSize   = 1.0f * scale;
+    style.ChildBorderSize   = 1.0f * scale;
+    style.TabBorderSize     = 1.0f * scale;
 
     style.WindowPadding     = ImVec2(0.0f, 0.0f);
-    style.FramePadding      = ImVec2(12.0f, 8.0f);
-    style.ItemSpacing       = ImVec2(12.0f, 12.0f);
-    style.ItemInnerSpacing  = ImVec2(10.0f, 8.0f);
-    style.ScrollbarSize     = 12.0f;
+    style.FramePadding      = ImVec2(12.0f * scale, 8.0f * scale);
+    style.ItemSpacing       = ImVec2(12.0f * scale, 12.0f * scale);
+    style.ItemInnerSpacing  = ImVec2(10.0f * scale, 8.0f * scale);
+    style.ScrollbarSize     = 12.0f * scale;
 
     // Exact palette matching external/launcher/style.css
     ImVec4* colors = style.Colors;
