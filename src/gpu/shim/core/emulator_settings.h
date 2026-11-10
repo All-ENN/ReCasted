@@ -64,14 +64,14 @@ public:
     u32 GetReadbacksMode() { static const auto value = u32(Number("RC_READBACKS", "BB_READBACKS", GpuReadbacksMode::Relaxed)); return value; }
     u32 GetVblankFrequency() {
         static const u32 value = [] {
-            const long hz = Number("RC_VBLANK_HZ", "BB_VBLANK_HZ", 0);
+            const long hz = Number("RC_VBLANK_HZ", "BB_VBLANK_HZ", 60);
             return hz > 0 ? u32(hz) : 0u;
         }();
         return value;
     }
     bool IsUncappedVblank() {
         static const bool value = [] {
-            const long hz = Number("RC_VBLANK_HZ", "BB_VBLANK_HZ", 0);
+            const long hz = Number("RC_VBLANK_HZ", "BB_VBLANK_HZ", 60);
             return hz <= 0 || hz > 120;
         }();
         return value;
