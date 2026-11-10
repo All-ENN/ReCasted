@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -48,14 +50,27 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
     present_thread = std::jthread([&](std::stop_token token) { PresentThread(token); });
 }
 
-VideoOutDriver::~VideoOutDriver() = default;
+VideoOutDriver::~VideoOutDriver() {
+    if (present_thread.joinable()) {
+        present_thread.request_stop();
+        {
+            std::scoped_lock lock{mutex};
+        }
+        present_cv.notify_all();
+        present_thread.join();
+    }
+}
 
 int VideoOutDriver::Open(const ServiceThreadParams* params) {
-    if (main_port.is_open) {
-        return ORBIS_VIDEO_OUT_ERROR_RESOURCE_BUSY;
+    {
+        std::scoped_lock lock{mutex};
+        if (main_port.is_open) {
+            return ORBIS_VIDEO_OUT_ERROR_RESOURCE_BUSY;
+        }
+        main_port.is_open = true;
     }
-    main_port.is_open = true;
     liverpool->SetVoPort(&main_port);
+    present_cv.notify_one();
     return 1;
 }
 
@@ -97,6 +112,7 @@ void VideoOutDriver::Close(s32 handle) {
         }
     }
     main_port.vblank_events.clear();
+    present_cv.notify_one();
 }
 
 VideoOutPort* VideoOutDriver::GetPort(int handle) {
@@ -334,34 +350,113 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
         frame = presenter->PrepareFrame(group, buffer.address_left);
     }
 
-    std::scoped_lock lock{mutex};
-    requests.push({
-        .frame = frame,
-        .port = port,
-        .flip_arg = flip_arg,
-        .index = index,
-        .eop = is_eop,
-    });
+    {
+        std::scoped_lock lock{mutex};
+        requests.push({
+            .frame = frame,
+            .port = port,
+            .flip_arg = flip_arg,
+            .index = index,
+            .eop = is_eop,
+        });
+    }
+    present_cv.notify_one();
+}
+
+void VideoOutDriver::ServiceIdleFrame(bool port_open) {
+    if (!port_open) {
+        DrawBlankFrame();
+    } else if (ImGui::Core::MustKeepDrawing()) {
+        DrawLastFrame();
+    }
+}
+
+void VideoOutDriver::PublishVblankTick() {
+    // Needs lock here as can be concurrently read by `sceVideoOutGetVblankStatus`
+    std::scoped_lock lock{main_port.vo_mutex};
+    auto& vblank_status = main_port.vblank_status;
+
+    for (auto event : main_port.vblank_events) {
+        auto equeue = Kernel::GetEqueue(event);
+        if (equeue != nullptr) {
+            equeue->TriggerEvent(
+                static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
+                Kernel::OrbisKernelEvent::Filter::VideoOut,
+                reinterpret_cast<void*>(
+                    static_cast<u64>(OrbisVideoOutInternalEventId::Vblank) |
+                    (vblank_status.count << 16)));
+        }
+    }
+
+    vblank_status.count++;
+    vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
+    vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
+    main_port.vblank_cv.notify_all();
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
-    const std::chrono::nanoseconds vblank_period(1000000000 /
-                                                 EmulatorSettings.GetVblankFrequency());
+    const u32 vblank_hz = EmulatorSettings.GetVblankFrequency();
+    if (vblank_hz == 0) {
+        PresentThreadEventDriven(token);
+    } else {
+        PresentThreadTimed(token, vblank_hz);
+    }
+}
+
+void VideoOutDriver::PresentThreadEventDriven(std::stop_token token) {
+    Common::SetCurrentThreadName("shadPS4:PresentThread");
+
+    // Flip immediately when GPU finishes preparing a frame instead of polling on a 60 Hz timer.
+    while (!token.stop_requested()) {
+        if (DebugState.IsGuestThreadsPaused()) {
+            DrawLastFrame();
+            std::unique_lock lk{mutex};
+            present_cv.wait_for(lk, std::chrono::milliseconds(16), [&] {
+                return token.stop_requested() || !DebugState.IsGuestThreadsPaused();
+            });
+            continue;
+        }
+
+        Request request{};
+        bool port_open{};
+        {
+            std::unique_lock lk{mutex};
+            if (requests.empty()) {
+                const bool active_idle = !main_port.is_open || ImGui::Core::MustKeepDrawing();
+                const auto timeout = active_idle ? std::chrono::milliseconds(16)
+                                                 : std::chrono::milliseconds(100);
+                present_cv.wait_for(lk, timeout, [&] {
+                    return !requests.empty() || token.stop_requested() ||
+                           DebugState.IsGuestThreadsPaused();
+                });
+            }
+            port_open = main_port.is_open;
+            if (!requests.empty() && !DebugState.IsGuestThreadsPaused() &&
+                !token.stop_requested()) {
+                request = requests.front();
+                requests.pop();
+            }
+        }
+
+        if (request) {
+            Flip(request);
+            FRAME_END;
+            PublishVblankTick();
+        } else if (!token.stop_requested()) {
+            ServiceIdleFrame(port_open);
+        }
+    }
+
+    main_port.flip_cv.notify_all();
+}
+
+void VideoOutDriver::PresentThreadTimed(std::stop_token token, u32 vblank_hz) {
+    const std::chrono::nanoseconds vblank_period(1000000000 / vblank_hz);
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
     Common::SetCurrentThreadRealtime(vblank_period);
 
     Common::AccurateTimer timer{vblank_period};
-
-    const auto receive_request = [this] -> Request {
-        std::scoped_lock lk{mutex};
-        if (!requests.empty()) {
-            const auto request = requests.front();
-            requests.pop();
-            return request;
-        }
-        return {};
-    };
 
     while (!token.stop_requested()) {
         timer.Start();
@@ -373,18 +468,23 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
 
         // Check if it's time to take a request.
-        auto& vblank_status = main_port.vblank_status;
+        const auto& vblank_status = main_port.vblank_status;
         const int forced_rate = EmulatorSettings.GetForceFlipRate();
         const int effective_rate = (forced_rate >= 0) ? forced_rate : main_port.flip_rate;
         if (vblank_status.count % (effective_rate + 1) == 0) {
-            const auto request = receive_request();
+            Request request{};
+            bool port_open{};
+            {
+                std::scoped_lock lk{mutex};
+                port_open = main_port.is_open;
+                if (!requests.empty()) {
+                    request = requests.front();
+                    requests.pop();
+                }
+            }
             if (!request) {
                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
-                    if (!main_port.is_open) {
-                        DrawBlankFrame();
-                    } else if (ImGui::Core::MustKeepDrawing()) {
-                        DrawLastFrame();
-                    }
+                    ServiceIdleFrame(port_open);
                 }
             } else {
                 Flip(request);
@@ -392,30 +492,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             }
         }
 
-        {
-            // Needs lock here as can be concurrently read by `sceVideoOutGetVblankStatus`
-            std::scoped_lock lock{main_port.vo_mutex};
-
-            // Trigger flip events for the port
-            for (auto event : main_port.vblank_events) {
-                auto equeue = Kernel::GetEqueue(event);
-                if (equeue != nullptr) {
-                    equeue->TriggerEvent(
-                        static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
-                        Kernel::OrbisKernelEvent::Filter::VideoOut,
-                        reinterpret_cast<void*>(
-                            static_cast<u64>(OrbisVideoOutInternalEventId::Vblank) |
-                            (vblank_status.count << 16)));
-                }
-            }
-
-            // Update vblank status
-            vblank_status.count++;
-            vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
-            vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
-            main_port.vblank_cv.notify_all();
-        }
-
+        PublishVblankTick();
         timer.End();
     }
 

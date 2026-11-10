@@ -109,10 +109,15 @@ private:
     void Flip(const Request& req);
     void DrawBlankFrame(); // Video port out not open
     void DrawLastFrame();  // Used when there is no flip request
+    void ServiceIdleFrame(bool port_open);
+    void PublishVblankTick();
     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
     void PresentThread(std::stop_token token);
+    void PresentThreadEventDriven(std::stop_token token);
+    void PresentThreadTimed(std::stop_token token, u32 vblank_hz);
 
     std::mutex mutex;
+    std::condition_variable present_cv;
     VideoOutPort main_port{};
     std::jthread present_thread;
     std::queue<Request> requests;
