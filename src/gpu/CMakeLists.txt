@@ -147,7 +147,12 @@ target_include_directories(rcgpu PRIVATE
 target_compile_definitions(rcgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG IMGUI_USER_CONFIG="imgui/imgui_config.h")
 if (NOT WIN32)
     target_compile_options(rcgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers -ftls-model=initial-exec)
-    target_link_options(rcgpu PRIVATE -Wl,--allow-shlib-undefined -Wl,-rpath,'$ORIGIN' -Wl,-rpath,'$ORIGIN/lib')
+    target_link_options(rcgpu PRIVATE -Wl,--allow-shlib-undefined)
+    set_target_properties(rcgpu PROPERTIES
+        BUILD_RPATH "\$ORIGIN;\$ORIGIN/lib"
+        INSTALL_RPATH "\$ORIGIN;\$ORIGIN/lib"
+        BUILD_WITH_INSTALL_RPATH TRUE
+    )
 else()
     target_compile_options(rcgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 endif()

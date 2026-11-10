@@ -442,6 +442,14 @@ bool ProcessManager::Launch(
             setenv(k.c_str(), v.c_str(), 1);
         }
 
+        // Prepend bundled library directories so portable Linux releases find lib/ dependencies
+        const std::string lib_prefix = (base_dir / "lib").string() + ":" + base_dir.string();
+        const char* cur_ld = getenv("LD_LIBRARY_PATH");
+        const std::string new_ld = (cur_ld && cur_ld[0] != '\0')
+                                       ? (lib_prefix + ":" + std::string(cur_ld))
+                                       : lib_prefix;
+        setenv("LD_LIBRARY_PATH", new_ld.c_str(), 1);
+
         // Change directory
         if (chdir(base_dir.string().c_str()) != 0) {
             std::cerr << "Failed to chdir\n";

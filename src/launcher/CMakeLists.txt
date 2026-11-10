@@ -65,6 +65,11 @@ else()
         pthread
         dl
     )
+    set_target_properties(recasted-launcher PROPERTIES
+        BUILD_RPATH "\$ORIGIN;\$ORIGIN/lib"
+        INSTALL_RPATH "\$ORIGIN;\$ORIGIN/lib"
+        BUILD_WITH_INSTALL_RPATH TRUE
+    )
     if (NOT DEFINED CMAKE_RUNTIME_OUTPUT_DIRECTORY)
         set_target_properties(recasted-launcher PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${ROOT_DIR}/out/launcher"
