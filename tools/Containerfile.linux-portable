@@ -1,0 +1,79 @@
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates git build-essential gcc-14 g++-14 make cmake ninja-build pkg-config \
+    python3 glslang-tools patchelf \
+    libboost-dev libvulkan-dev libxxhash-dev \
+    libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+    libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+    libwayland-dev libdecor-0-dev libdrm-dev libgbm-dev \
+    libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev \
+    libasound2-dev libpulse-dev libpipewire-0.3-dev \
+    libdbus-1-dev libudev-dev libibus-1.0-dev libusb-1.0-0-dev liburing-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV CC=gcc-14 \
+    CXX=g++-14 \
+    PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig \
+    CMAKE_PREFIX_PATH=/usr/local \
+    CPLUS_INCLUDE_PATH=/usr/local/include \
+    LIBRARY_PATH=/usr/local/lib
+
+RUN set -eux; \
+    JOBS=6; \
+    mkdir -p /tmp/deps-src /tmp/deps-build; \
+    git clone --depth 1 --branch 3.1.1 https://github.com/richgel999/miniz.git /tmp/deps-src/miniz; \
+    cmake -S /tmp/deps-src/miniz -B /tmp/deps-build/miniz -GNinja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+        -DBUILD_SHARED_LIBS=ON -DBUILD_EXAMPLES=OFF; \
+    cmake --build /tmp/deps-build/miniz -j"$JOBS" && cmake --install /tmp/deps-build/miniz; \
+    \
+    git clone --depth 1 --branch v0.9.8 https://github.com/Neargye/magic_enum.git /tmp/deps-src/magic_enum; \
+    cmake -S /tmp/deps-src/magic_enum -B /tmp/deps-build/magic_enum -GNinja \
+        -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+        -DMAGIC_ENUM_OPT_BUILD_EXAMPLES=OFF -DMAGIC_ENUM_OPT_BUILD_TESTS=OFF; \
+    cmake --install /tmp/deps-build/magic_enum; \
+    \
+    git clone --depth 1 https://github.com/Tessil/robin-map.git /tmp/deps-src/robin-map; \
+    cmake -S /tmp/deps-src/robin-map -B /tmp/deps-build/robin-map -GNinja \
+        -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib; \
+    cmake --install /tmp/deps-build/robin-map; \
+    \
+    git clone --depth 1 https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git /tmp/deps-src/vma; \
+    cmake -S /tmp/deps-src/vma -B /tmp/deps-build/vma -GNinja \
+        -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib -DVMA_ENABLE_INSTALL=ON; \
+    cmake --install /tmp/deps-build/vma; \
+    \
+    git clone --depth 1 --branch v1.4.366 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/deps-src/vulkan-headers; \
+    cmake -S /tmp/deps-src/vulkan-headers -B /tmp/deps-build/vulkan-headers -GNinja \
+        -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib; \
+    cmake --install /tmp/deps-build/vulkan-headers; \
+    \
+    git clone --depth 1 https://github.com/fmtlib/fmt.git /tmp/deps-src/fmt; \
+    cmake -S /tmp/deps-src/fmt -B /tmp/deps-build/fmt -GNinja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+        -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=ON; \
+    cmake --build /tmp/deps-build/fmt -j"$JOBS" && cmake --install /tmp/deps-build/fmt; \
+    \
+    git clone --depth 1 --recursive https://github.com/zyantific/zydis.git /tmp/deps-src/zydis; \
+    cmake -S /tmp/deps-src/zydis/dependencies/zycore -B /tmp/deps-build/zycore -GNinja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DZYCORE_BUILD_SHARED_LIB=OFF -DZYCORE_BUILD_EXAMPLES=OFF -DZYCORE_BUILD_TESTS=OFF; \
+    cmake --build /tmp/deps-build/zycore -j"$JOBS" && cmake --install /tmp/deps-build/zycore; \
+    cmake -S /tmp/deps-src/zydis -B /tmp/deps-build/zydis -GNinja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+        -DZYDIS_BUILD_SHARED_LIB=ON -DZYAN_SYSTEM_ZYCORE=ON \
+        -DZYDIS_BUILD_EXAMPLES=OFF -DZYDIS_BUILD_TOOLS=OFF -DZYDIS_BUILD_TESTS=OFF -DZYDIS_BUILD_DOXYGEN=OFF; \
+    cmake --build /tmp/deps-build/zydis -j"$JOBS" && cmake --install /tmp/deps-build/zydis; \
+    \
+    git clone --depth 1 https://github.com/libsdl-org/SDL.git /tmp/deps-src/sdl3; \
+    cmake -S /tmp/deps-src/sdl3 -B /tmp/deps-build/sdl3 -GNinja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+        -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF; \
+    cmake --build /tmp/deps-build/sdl3 -j"$JOBS" && cmake --install /tmp/deps-build/sdl3; \
+    \
+    rm -rf /tmp/deps-src /tmp/deps-build; \
+    echo "/usr/local/lib" > /etc/ld.so.conf.d/local.conf && ldconfig
