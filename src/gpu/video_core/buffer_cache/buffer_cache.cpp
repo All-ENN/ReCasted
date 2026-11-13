@@ -185,6 +185,22 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         return;
     }
     const auto flush_request = [this, device_addr, size, is_write, async] {
+        if (is_write && !async) {
+            const VAddr page_begin = Common::AlignDown(device_addr, BYTES_PER_PAGE);
+            const VAddr page_end = Common::AlignUp(device_addr + size, BYTES_PER_PAGE);
+            const u64 page_len = page_end - page_begin;
+
+            u64 page_gpu_bytes = 0;
+            gpu_modified_ranges.ForEachInRange(page_begin, page_len, [&](VAddr start, VAddr end) {
+                page_gpu_bytes += end - start;
+            });
+
+            if (page_gpu_bytes == 0) {
+                memory_tracker->UnmarkRegionAsGpuModified(page_begin, page_len, false);
+                memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+                return;
+            }
+        }
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -731,19 +747,46 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
     }
     if (!clean) {
         memory_tracker->ForEachUploadRange(device_addr, size, is_written, [&](u64 addr, u64 size) {
+            if (!copies.empty()) {
+                auto& prev = copies.back();
+                if (prev.dstOffset + prev.size == addr) {
+                    prev.size += size;
+                    total_size_bytes += size;
+                    return;
+                }
+            }
             copies.emplace_back(total_size_bytes, addr, size);
             total_size_bytes += size;
         });
     }
     if (!copies.empty()) {
-        const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
-        for (auto& copy : copies) {
-            memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
-            copy.srcOffset += staging.offset;
-            copy.dstOffset -= arena->cpu_addr;
+        constexpr u64 CHUNK_LIMIT = 16_MB;
+        size_t batch_start = 0;
+        while (batch_start < copies.size()) {
+            u64 batch_bytes = 0;
+            size_t copy_idx = batch_start;
+            while (copy_idx < copies.size()) {
+                const u64 copy_size = copies[copy_idx].size;
+                if (batch_bytes > 0 && batch_bytes + copy_size > CHUNK_LIMIT) {
+                    break;
+                }
+                batch_bytes += copy_size;
+                ++copy_idx;
+            }
+            const auto staging = staging_pool.Request(batch_bytes, MemoryType::HostUncached);
+            u64 staging_cur = 0;
+            for (size_t i = batch_start; i < copy_idx; ++i) {
+                auto& copy = copies[i];
+                memory->CopySparseMemory(copy.dstOffset, staging.mapped + staging_cur, copy.size);
+                copy.srcOffset = staging.offset + staging_cur;
+                copy.dstOffset -= arena->cpu_addr;
+                staging_cur += copy.size;
+            }
+            staging.Flush();
+            runtime.CopyBuffer(staging.buffer, arena,
+                               std::span{&copies[batch_start], copy_idx - batch_start});
+            batch_start = copy_idx;
         }
-        staging.Flush();
-        runtime.CopyBuffer(staging.buffer, arena, copies);
     }
     if (is_texel_buffer && !is_written) {
         return SynchronizeMemoryFromImage(arena, device_addr, size);

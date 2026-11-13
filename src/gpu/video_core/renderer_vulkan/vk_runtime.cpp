@@ -113,12 +113,26 @@ void Runtime::TickFrame() {
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                          std::span<const vk::BufferCopy> copies) {
+    if (copies.empty()) {
+        return;
+    }
     scheduler.EndRendering();
 
-    bool needs_flush{};
+    const bool src_is_host = src->mem_type == VideoCore::MemoryType::HostUncached ||
+                             src->mem_type == VideoCore::MemoryType::HostCached;
+    const bool dst_is_host = dst->mem_type == VideoCore::MemoryType::HostUncached ||
+                             dst->mem_type == VideoCore::MemoryType::HostCached;
+
+    bool needs_flush = false;
     for (const auto& copy : copies) {
-        needs_flush |= IsBufferAccessed(src, copy.srcOffset, copy.size);
-        needs_flush |= IsBufferAccessed(dst, copy.dstOffset, copy.size, true);
+        if (!src_is_host && IsBufferAccessed(src, copy.srcOffset, copy.size)) {
+            needs_flush = true;
+            break;
+        }
+        if (!dst_is_host && IsBufferAccessed(dst, copy.dstOffset, copy.size, true)) {
+            needs_flush = true;
+            break;
+        }
     }
     if (needs_flush) {
         FlushBarriers();
@@ -127,11 +141,17 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.copyBuffer(src->Handle(), dst->Handle(), copies);
 
-    for (const auto& copy : copies) {
-        AccessBuffer(src, copy.srcOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
-                     vk::AccessFlagBits2::eTransferRead);
-        AccessBuffer(dst, copy.dstOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
-                     vk::AccessFlagBits2::eTransferWrite);
+    if (!src_is_host) {
+        for (const auto& copy : copies) {
+            AccessBuffer(src, copy.srcOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
+                         vk::AccessFlagBits2::eTransferRead);
+        }
+    }
+    if (!dst_is_host) {
+        for (const auto& copy : copies) {
+            AccessBuffer(dst, copy.dstOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
+                         vk::AccessFlagBits2::eTransferWrite);
+        }
     }
 }
 
