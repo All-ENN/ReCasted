@@ -132,6 +132,13 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     config_path_ = app_dir_ / "recasted_config.json";
     config_ = LauncherConfig::LoadFromFile(config_path_);
 
+    // Auto-enable Red Zone AOT Protection on Windows for Intel CPUs
+    // to prevent crashes from SysV leaf red zone corruption by Windows XSTATE.
+    if (ShouldAutoEnableRedZone() && !config_.experimental.red_zone) {
+        config_.experimental.red_zone = true;
+        SaveConfig();
+    }
+
     // If default game_path doesn't exist, try auto-detecting
     if (!std::filesystem::exists(app_dir_ / config_.game_path)) {
         auto candidates = DetectGameInstallations();
@@ -163,6 +170,9 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     // Initial diagnostic boot logs matching web prototype app.js
     std::string t = GetCurrentTimeString();
     process_manager_.AppendLog("[" + t + "] ReCasted Launcher initialized.");
+    if (ShouldAutoEnableRedZone()) {
+        process_manager_.AppendLog("[" + t + "] [Hardware] Intel CPU detected on Windows: Red Zone AOT Protection automatically enabled.");
+    }
 
     auto info = CheckGameIntegrity(config_.game_path);
     if (info.has_core) {
@@ -1488,7 +1498,7 @@ void LauncherUI::RenderSettingsTab() {
                                  "##OccludeAll", &config_.experimental.occlude_all, nullptr, &changed);
 
         ImGui::TableSetColumnIndex(1);
-        RenderSettingRowCheckbox("Red Zone AOT Protection", "Sets RC_RED_ZONE=1 (trampolines for Intel 11th+ Gen XSTATE; heavy CPU cost)",
+        RenderSettingRowCheckbox("Red Zone AOT Protection", "Sets RC_RED_ZONE=1 (trampolines for Intel 11th+ Gen XSTATE; auto-enabled on Intel Windows)",
                                  "##RedZoneAot", &config_.experimental.red_zone, nullptr, &changed);
         ImGui::EndTable();
     }

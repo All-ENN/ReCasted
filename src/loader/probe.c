@@ -254,6 +254,26 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     runtime_report();
     puts(entered_game ? "Original guest entry instructions executed; game initialization is incomplete." :
                         "Native libc initialization is incomplete; game entry has not run.");
+    puts("");
+    puts("================================================================================");
+    puts("  [ERROR] UNSUPPORTED GAME BUILD / MODIFIED EXECUTABLE DETECTED");
+    puts("================================================================================");
+    puts("  An unsupported PS4 import was called during execution.");
+    printf("  Import: %s (%s)\n", names[id], runtime_import_name(names[id]));
+    puts("");
+    puts("  ReCasted strictly targets the official, unmodded PS4 update v1.09");
+    puts("  (Title ID: CUSA01073 / CUSA01047).");
+    puts("");
+    puts("  This failure typically occurs when:");
+    puts("   1. Running base game version 1.00 instead of update 1.09.");
+    puts("   2. Running a modified build where imports, symbols, or PRX dependencies");
+    puts("      were altered, stripped, or corrupted.");
+    puts("");
+    puts("  Modified builds and v1.00 base versions are NOT supported.");
+    puts("  Please use a clean, unmodified official PS4 v1.09 game dump and re-run");
+    puts("  game preparation.");
+    puts("================================================================================");
+    puts("");
     fflush(NULL);
     _exit(20); /* no destructors: GPU, audio and guest threads are still running */
 }

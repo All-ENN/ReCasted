@@ -1,10 +1,61 @@
 #include "config.h"
 #include <fstream>
 #include <iostream>
+#include <cstring>
+
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#elif defined(__x86_64__) || defined(__i386__)
+#if defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
+#endif
 
 namespace rc {
 
 using nlohmann::json;
+
+bool IsIntelCpu() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if defined(_MSC_VER)
+    int info[4] = {0};
+    __cpuid(info, 0);
+    char vendor[13] = {0};
+    std::memcpy(vendor + 0, &info[1], 4);
+    std::memcpy(vendor + 4, &info[3], 4);
+    std::memcpy(vendor + 8, &info[2], 4);
+    return std::strcmp(vendor, "GenuineIntel") == 0;
+#elif defined(__GNUC__) || defined(__clang__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid(0, &eax, &ebx, &ecx, &edx)) {
+        char vendor[13] = {0};
+        std::memcpy(vendor + 0, &ebx, 4);
+        std::memcpy(vendor + 4, &edx, 4);
+        std::memcpy(vendor + 8, &ecx, 4);
+        return std::strcmp(vendor, "GenuineIntel") == 0;
+    }
+#endif
+#endif
+    return false;
+}
+
+bool ShouldAutoEnableRedZone() {
+#if defined(_WIN32)
+    return IsIntelCpu();
+#else
+    return false;
+#endif
+}
+
+LauncherConfig::LauncherConfig() {
+    if (ShouldAutoEnableRedZone()) {
+        experimental.red_zone = true;
+    }
+}
 
 void LauncherConfig::ApplyPreset(const std::string& name) {
     preset = name;

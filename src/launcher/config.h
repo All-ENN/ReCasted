@@ -6,6 +6,9 @@
 
 namespace rc {
 
+bool IsIntelCpu();
+bool ShouldAutoEnableRedZone();
+
 struct GraphicsConfig {
     std::string resolution_mode = "1080p";     // "1080p", "1440p_neo", "900p", "720p", "480p", "240p"
     bool fullscreen = false;                   // RC_FULLSCREEN
@@ -53,6 +56,7 @@ struct LauncherConfig {
     std::string user_dir;                        // Custom user dir for saves/trophies (empty = auto)
     ManualOverrideConfig manual_override;
 
+    LauncherConfig();
     static LauncherConfig LoadFromFile(const std::filesystem::path& path);
     bool SaveToFile(const std::filesystem::path& path) const;
     void ApplyPreset(const std::string& preset_name);
