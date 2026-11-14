@@ -14,6 +14,8 @@
 #include <chrono>
 #include <algorithm>
 #include <cctype>
+#include <set>
+#include <toml++/toml.hpp>
 
 namespace rc {
 
@@ -166,6 +168,7 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
 
     status_message_ = "Ready";
     RefreshTrophies();
+    RefreshPatches();
 
     // Initial diagnostic boot logs matching web prototype app.js
     std::string t = GetCurrentTimeString();
@@ -620,7 +623,11 @@ static void RenderSettingRowIntSlider(const char* label, const char* subtext, co
     ImGui::SameLine(0, 8.0f * s_ui_scale);
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
     if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
-    ImGui::Text("%d%s", *v, unit ? unit : "");
+    if (*v == 0 && unit && std::string(unit).find("FPS") != std::string::npos) {
+        ImGui::TextUnformatted("Off");
+    } else {
+        ImGui::Text("%d%s", *v, unit ? unit : "");
+    }
     if (LauncherFonts::Regular) ImGui::PopFont();
     ImGui::PopStyleColor();
 }
@@ -833,6 +840,7 @@ void LauncherUI::RenderSidebar(float width, float height) {
 
     DrawNavTab("Play", LauncherTab::Play);
     DrawNavTab("Settings", LauncherTab::Settings);
+    DrawNavTab("Patches", LauncherTab::Patches);
     DrawNavTab("Controls", LauncherTab::Controls);
     DrawNavTab("Trophies", LauncherTab::Trophies);
     DrawNavTab("Manual Edit", LauncherTab::ManualEdit);
@@ -875,7 +883,7 @@ void LauncherUI::RenderFooter(float width, float height) {
     else if (config_.graphics.resolution_mode == "240p") mode_str = "240p (-framebuffer 240)";
 
     std::string fps_str = config_.graphics.force_60fps ? "60 FPS (pkg_settings)" : "30 FPS (PS4 Base)";
-    std::string patch_str = config_.graphics.use_binary_patches ? "Active (patches.bin)" : "None (--no-patches)";
+    std::string patch_str = config_.graphics.use_binary_patches ? "Active (patches/)" : "None (--no-patches)";
 
     std::string lang_str = "English (US)";
     for (int i = 0; i < kLanguageCount; ++i) {
@@ -979,6 +987,7 @@ void LauncherUI::RenderContentArea(float width, float height) {
     switch (current_tab_) {
         case LauncherTab::Play:       RenderPlayTab(); break;
         case LauncherTab::Settings:   RenderSettingsTab(); break;
+        case LauncherTab::Patches:    RenderPatchesTab(); break;
         case LauncherTab::Controls:   RenderControlsTab(); break;
         case LauncherTab::Trophies:   RenderTrophiesTab(); break;
         case LauncherTab::ManualEdit: RenderManualEditTab(); break;
@@ -1023,6 +1032,9 @@ bool LauncherUI::LaunchGame() {
             process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Render block: MotionBlurEnable = true");
         } else {
             process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Render block: MotionBlurEnable = false");
+        }
+        if (config_.graphics.unlock_alloc_limits) {
+            process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Allocation limits unlocked: XMemGpu=3072MB, SystemMemorySize=8192MB, EnforceLimits=false");
         }
         if (config_.graphics.resolution_mode != "1080p" && config_.graphics.resolution_mode != "1440p_neo") {
             process_manager_.AppendLog("[" + t + "] [commandline.txt] Adding flag: -framebuffer " + config_.graphics.resolution_mode);
@@ -1310,6 +1322,11 @@ void LauncherUI::RenderSettingsTab() {
         RenderSettingRowCheckbox("Fullscreen Mode", "Sets RC_FULLSCREEN=1 environment variable",
                                  "##Fullscreen", &config_.graphics.fullscreen, nullptr, &changed);
 
+        // Column 2: Disable VBLANK
+        ImGui::TableSetColumnIndex(1);
+        RenderSettingRowCheckbox("Disable VBLANK", "Sets RC_VBLANK_HZ=0. Eliminates 60 Hz pacing penalties (required for high FPS)",
+                                 "##DisableVblank", &config_.graphics.disable_vblank, nullptr, &changed);
+
         // --- ROW 2 ---
         ImGui::TableNextRow(0, 0.0f);
 
@@ -1324,6 +1341,14 @@ void LauncherUI::RenderSettingsTab() {
         RenderSettingRowResolution("Internal Render Resolution", "Console output reported to game (RC_INTERNAL_WIDTH x RC_INTERNAL_HEIGHT)",
                                    "##IntW", "##IntH",
                                    &config_.graphics.internal_width, &config_.graphics.internal_height, &changed);
+
+        // --- ROW 3 ---
+        ImGui::TableNextRow(0, 0.0f);
+
+        // Column 1: FPS Limit
+        ImGui::TableSetColumnIndex(0);
+        RenderSettingRowIntSlider("FPS Limit", "Frame rate limiter (RC_FPS_LIMIT). 0 = Uncapped",
+                                  "##FpsLimit", &config_.graphics.fps_limit, 0, 240, " FPS", &changed);
 
         ImGui::EndTable();
     }
@@ -1382,18 +1407,29 @@ void LauncherUI::RenderSettingsTab() {
                                  "##ResMode", &res_idx, res_modes, 6, &changed);
         if (changed) {
             config_.graphics.resolution_mode = res_values[res_idx];
-            config_.graphics.direct_memory_gb = (config_.graphics.resolution_mode == "1440p_neo") ? 6 : 5;
+            if (config_.graphics.resolution_mode == "1440p_neo" && config_.graphics.direct_memory_gb < 6) {
+                config_.graphics.direct_memory_gb = 6;
+            }
         }
 
         // Column 2: Direct Memory Budget
         ImGui::TableSetColumnIndex(1);
-        const char* mem_modes[] = { "6 GiB (Recommended for Neo)", "5 GiB (PS4 Base)" };
-        int mem_idx = (config_.graphics.direct_memory_gb == 6) ? 0 : 1;
+        const char* mem_modes[] = {
+            "8 GiB (Required for 4K / Ultrawide)",
+            "6 GiB (Required for Neo)",
+            "5 GiB (PS4 Base)"
+        };
+        const int mem_values[] = { 8, 6, 5 };
+        int mem_idx = 2;
+        if (config_.graphics.direct_memory_gb >= 8) mem_idx = 0;
+        else if (config_.graphics.direct_memory_gb == 6) mem_idx = 1;
+        else mem_idx = 2;
+
         bool mem_changed = false;
-        RenderSettingRowDropdown("Direct Memory Budget", "Unified guest RAM allocation",
-                                 "##MemBudget", &mem_idx, mem_modes, 2, &mem_changed);
+        RenderSettingRowDropdown("Direct Memory Budget", "Unified guest RAM allocation (RC_DMEM_MB)",
+                                 "##MemBudget", &mem_idx, mem_modes, 3, &mem_changed);
         if (mem_changed) {
-            config_.graphics.direct_memory_gb = (mem_idx == 0) ? 6 : 5;
+            config_.graphics.direct_memory_gb = mem_values[mem_idx];
             changed = true;
         }
 
@@ -1432,10 +1468,17 @@ void LauncherUI::RenderSettingsTab() {
         // --- ROW 4 ---
         ImGui::TableNextRow(0, 0.0f);
 
-        // Column 1: Binary Patches
+        // Column 1: Unlock Allocation Limits
         ImGui::TableSetColumnIndex(0);
-        RenderSettingRowCheckbox("Binary Patches", "Default is clean (--no-patches)",
-                                 "##BinaryPatches", &config_.graphics.use_binary_patches, "Use patches.bin", &changed);
+        bool unlock_changed = false;
+        RenderSettingRowCheckbox("Unlock Allocation Limits", "Unlocks pkg_settings.set memory caps (XMemGpu 3072 MB, EnforceLimits=false, SystemMemory 8192 MB)",
+                                 "##UnlockAllocLimits", &config_.graphics.unlock_alloc_limits, nullptr, &unlock_changed);
+        if (unlock_changed) {
+            if (config_.graphics.unlock_alloc_limits && config_.graphics.direct_memory_gb < 8) {
+                config_.graphics.direct_memory_gb = 8;
+            }
+            changed = true;
+        }
 
         ImGui::EndTable();
     }
@@ -1506,6 +1549,443 @@ void LauncherUI::RenderSettingsTab() {
     EndSectionPanel();
 
     if (changed) {
+        UpdateManualCommandFromConfig();
+        SaveConfig();
+    }
+}
+
+// =============================================================================
+// TAB: PATCHES (TOML / AOB Modular Patch Manager)
+// =============================================================================
+
+bool LauncherUI::IsSettingActive(const std::string& key) const {
+    if (key.size() > 5 && key.substr(key.size() - 5) == ".toml") {
+        return active_patch_filenames_.count(key) > 0;
+    }
+    if (key == "neo_mode" || key == "1440p_neo") return config_.graphics.resolution_mode == "1440p_neo";
+    if (key == "disable_vblank" || key == "vblank_disabled") return config_.graphics.disable_vblank;
+    if (key == "unlock_alloc_limits" || key == "unlock_memory") return config_.graphics.unlock_alloc_limits;
+    if (key == "1080p") return config_.graphics.resolution_mode == "1080p";
+    if (key == "900p") return config_.graphics.resolution_mode == "900p";
+    if (key == "720p") return config_.graphics.resolution_mode == "720p";
+    if (key == "force_60fps") return config_.graphics.force_60fps;
+    if (key == "motion_blur") return config_.graphics.motion_blur;
+    if (key == "disable_bloom") return config_.graphics.disable_bloom;
+    if (key == "cap_texture_streaming") return config_.graphics.cap_texture_streaming;
+    if (key == "fullscreen") return config_.graphics.fullscreen;
+    if (key == "occlude_all") return config_.experimental.occlude_all;
+    if (key == "red_zone") return config_.experimental.red_zone;
+    return false;
+}
+
+std::string LauncherUI::GetSettingDisplayName(const std::string& key) const {
+    if (key.size() > 5 && key.substr(key.size() - 5) == ".toml") {
+        for (const auto& p : loaded_patches_) {
+            if (p.filename == key) return p.title;
+        }
+        return key;
+    }
+    if (key == "neo_mode" || key == "1440p_neo") return "PS4 Pro / Neo Mode (1440p)";
+    if (key == "disable_vblank" || key == "vblank_disabled") return "Disable VBLANK (PC Frametime)";
+    if (key == "unlock_alloc_limits" || key == "unlock_memory") return "Unlock Allocation Limits (Settings -> Graphics)";
+    if (key == "1080p") return "1080p Resolution Mode";
+    if (key == "900p") return "900p Performance Mode";
+    if (key == "720p") return "720p Performance Mode";
+    if (key == "force_60fps") return "Force 60 FPS Target";
+    if (key == "motion_blur") return "Motion Blur";
+    if (key == "disable_bloom") return "Disable Bloom";
+    if (key == "cap_texture_streaming") return "Cap Texture Streaming";
+    if (key == "fullscreen") return "Fullscreen Mode";
+    if (key == "occlude_all") return "Occlude All Lights";
+    if (key == "red_zone") return "Red Zone AOT Protection";
+    return key;
+}
+
+void LauncherUI::SaveActivePatches() {
+    std::filesystem::path patches_dir = app_dir_ / "patches";
+    std::error_code ec;
+    std::filesystem::create_directories(patches_dir, ec);
+    std::filesystem::path active_file = patches_dir / "active.txt";
+
+    std::ofstream af(active_file);
+    if (!af.is_open()) return;
+
+    af << "# ReCasted active patches list\n";
+    af << "# Managed automatically by ReCasted Launcher\n";
+    for (const auto& name : active_patch_filenames_) {
+        af << name << "\n";
+    }
+}
+
+void LauncherUI::UpdatePatchParamInFile(const std::filesystem::path& file_path, const std::string& param_name, const std::string& new_val) {
+    try {
+        auto tbl = toml::parse_file(file_path.string());
+        if (auto params = tbl["param"].as_table()) {
+            if (auto p = (*params)[param_name].as_table()) {
+                std::string type = (*p)["type"].value_or("int");
+                if (type == "int") {
+                    (*p).insert_or_assign("value", std::stoi(new_val));
+                } else if (type == "float") {
+                    (*p).insert_or_assign("value", std::stod(new_val));
+                } else {
+                    (*p).insert_or_assign("value", new_val);
+                }
+                std::ofstream ofs(file_path);
+                if (ofs.is_open()) {
+                    ofs << tbl << "\n";
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "[Launcher] Failed to update param in " << file_path << ": " << e.what() << "\n";
+    }
+}
+
+void LauncherUI::RefreshPatches() {
+    loaded_patches_.clear();
+    active_patch_filenames_.clear();
+
+    std::filesystem::path patches_dir = app_dir_ / "patches";
+    if (!std::filesystem::exists(patches_dir)) {
+        std::error_code ec;
+        std::filesystem::create_directories(patches_dir, ec);
+        return;
+    }
+
+    std::filesystem::path active_file = patches_dir / "active.txt";
+    if (std::filesystem::exists(active_file)) {
+        std::ifstream af(active_file);
+        std::string line;
+        while (std::getline(af, line)) {
+            size_t first = line.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) continue;
+            size_t last = line.find_last_not_of(" \t\r\n");
+            std::string name = line.substr(first, last - first + 1);
+            if (!name.empty() && name[0] != '#' && name[0] != ';') {
+                if (!name.ends_with(".toml")) name += ".toml";
+                active_patch_filenames_.insert(name);
+            }
+        }
+    }
+
+    std::vector<std::filesystem::path> toml_files;
+    for (const auto& entry : std::filesystem::directory_iterator(patches_dir)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".toml") {
+            toml_files.push_back(entry.path());
+        }
+    }
+    std::sort(toml_files.begin(), toml_files.end());
+
+    for (const auto& file_path : toml_files) {
+        try {
+            auto tbl = toml::parse_file(file_path.string());
+            PatchCardInfo patch;
+            patch.file_path = file_path;
+            patch.filename = file_path.filename().string();
+            patch.title = file_path.stem().string();
+
+            if (auto meta = tbl["meta"].as_table()) {
+                if (auto t = (*meta)["title"].value<std::string>()) patch.title = *t;
+                if (auto a = (*meta)["author"].value<std::string>()) patch.author = *a;
+                if (auto d = (*meta)["description"].value<std::string>()) patch.description = *d;
+                else if (auto n = (*meta)["note"].value<std::string>()) patch.description = *n;
+
+                if (auto req_arr = (*meta)["requires"].as_array()) {
+                    for (const auto& r : *req_arr) {
+                        if (auto str = r.value<std::string>()) patch.requires_settings.push_back(*str);
+                    }
+                } else if (auto req_str = (*meta)["requires"].value<std::string>()) {
+                    patch.requires_settings.push_back(*req_str);
+                } else if (auto req_str2 = (*meta)["require"].value<std::string>()) {
+                    patch.requires_settings.push_back(*req_str2);
+                }
+
+                if (auto inc_arr = (*meta)["incompatible"].as_array()) {
+                    for (const auto& r : *inc_arr) {
+                        if (auto str = r.value<std::string>()) patch.incompatible_settings.push_back(*str);
+                    }
+                } else if (auto inc_str = (*meta)["incompatible"].value<std::string>()) {
+                    patch.incompatible_settings.push_back(*inc_str);
+                } else if (auto conf_str = (*meta)["conflict"].value<std::string>()) {
+                    patch.incompatible_settings.push_back(*conf_str);
+                }
+            }
+
+            if (auto params = tbl["param"].as_table()) {
+                for (const auto& [param_key, param_node] : *params) {
+                    if (auto p_tbl = param_node.as_table()) {
+                        PatchParam param;
+                        param.name = std::string(param_key.str());
+                        param.label = (*p_tbl)["label"].value_or((*p_tbl)["name"].value_or(param.name));
+                        param.type = (*p_tbl)["type"].value_or("int");
+
+                        param.int_min = static_cast<int>((*p_tbl)["min"].value_or(0));
+                        param.int_max = static_cast<int>((*p_tbl)["max"].value_or(240));
+                        param.int_step = static_cast<int>((*p_tbl)["step"].value_or(1));
+
+                        param.float_min = static_cast<float>((*p_tbl)["min"].value_or(0.0));
+                        param.float_max = static_cast<float>((*p_tbl)["max"].value_or(10.0));
+                        param.float_step = static_cast<float>((*p_tbl)["step"].value_or(0.1));
+
+                        if (param.type == "preset") {
+                            param.current_value = (*p_tbl)["value"].value_or((*p_tbl)["default"].value_or(""));
+                            if (auto opts = (*p_tbl)["options"].as_table()) {
+                                for (const auto& [opt_k, opt_node] : *opts) {
+                                    std::string ok = std::string(opt_k.str());
+                                    param.option_keys.push_back(ok);
+                                    PatchParamOption opt;
+                                    if (auto o_tbl = opt_node.as_table()) {
+                                        opt.label = (*o_tbl)["label"].value_or(ok);
+                                        if (auto consts = (*o_tbl)["constants"].as_table()) {
+                                            for (const auto& [ck, cv] : *consts) {
+                                                std::ostringstream oss;
+                                                if (cv.is_integer()) oss << cv.as_integer()->get();
+                                                else if (cv.is_floating_point()) oss << cv.as_floating_point()->get();
+                                                else if (cv.is_string()) oss << cv.as_string()->get();
+                                                opt.constants[std::string(ck.str())] = oss.str();
+                                            }
+                                        }
+                                    } else {
+                                        opt.label = ok;
+                                    }
+                                    param.options[ok] = opt;
+                                }
+                            }
+                        } else {
+                            std::ostringstream oss;
+                            if (auto v = (*p_tbl)["value"].node()) {
+                                if (v->is_integer()) oss << v->as_integer()->get();
+                                else if (v->is_floating_point()) oss << v->as_floating_point()->get();
+                                else if (v->is_string()) oss << v->as_string()->get();
+                            } else if (auto d = (*p_tbl)["default"].node()) {
+                                if (d->is_integer()) oss << d->as_integer()->get();
+                                else if (d->is_floating_point()) oss << d->as_floating_point()->get();
+                                else if (d->is_string()) oss << d->as_string()->get();
+                            }
+                            param.current_value = oss.str();
+                        }
+                        patch.params.push_back(param);
+                    }
+                }
+            }
+
+            patch.is_active = (active_patch_filenames_.count(patch.filename) > 0);
+            loaded_patches_.push_back(patch);
+        } catch (const std::exception& e) {
+            std::cerr << "[Launcher] Error parsing patch " << file_path << ": " << e.what() << "\n";
+        }
+    }
+}
+
+void LauncherUI::RenderPatchesTab() {
+    bool config_changed = false;
+
+    // Header Panel: Master switch & Action buttons
+    BeginSectionPanel("PatchesHeaderPanel", "PATCH ENGINE CONFIGURATION", nullptr);
+
+    ImGui::BeginGroup();
+    bool master_enabled = config_.graphics.use_binary_patches;
+    if (ImGui::Checkbox("##MasterPatchSwitch", &master_enabled)) {
+        config_.graphics.use_binary_patches = master_enabled;
+        config_changed = true;
+    }
+    ImGui::SameLine();
+    ImGui::TextColored(master_enabled ? ImVec4(0.2f, 1.0f, 0.4f, 1.0f) : ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
+                       master_enabled ? "GAME PATCHES ENABLED (TOML / AOB ENGINE)" : "GAME PATCHES DISABLED (--no-patches)");
+
+    if (!master_enabled) {
+        ImGui::TextDisabled("Enable the master switch above to activate game modifications.");
+    } else {
+        ImGui::TextDisabled("Active patches are loaded dynamically at game startup via patches/active.txt.");
+    }
+    ImGui::EndGroup();
+
+    ImGui::SameLine();
+    float buttons_width = 330.0f * scale_;
+    float avail = ImGui::GetContentRegionAvail().x;
+    if (avail > buttons_width) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - buttons_width));
+    }
+
+    if (ImGui::Button("Open Patches Folder", ImVec2(160.0f * scale_, 32.0f * scale_))) {
+        std::filesystem::path p_dir = app_dir_ / "patches";
+        std::filesystem::create_directories(p_dir);
+#if defined(_WIN32)
+        std::string cmd = "explorer \"" + p_dir.string() + "\"";
+        system(cmd.c_str());
+#else
+        std::string cmd = "xdg-open \"" + p_dir.string() + "\" &";
+        system(cmd.c_str());
+#endif
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reload Patches", ImVec2(150.0f * scale_, 32.0f * scale_))) {
+        RefreshPatches();
+    }
+
+    EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 10.0f * scale_));
+
+    // Stats bar: X active out of Y
+    size_t active_count = 0;
+    for (const auto& p : loaded_patches_) {
+        if (p.is_active) active_count++;
+    }
+
+    std::string count_str = "Available Patches: " + std::to_string(loaded_patches_.size()) +
+                            "  |  Active: " + std::to_string(active_count);
+    BeginSectionPanel("PatchesListPanel", "INSTALLED PATCHES", count_str.c_str());
+
+    if (loaded_patches_.empty()) {
+        ImGui::TextDisabled("No .toml patch files found in patches/ directory.");
+        ImGui::TextDisabled("Click 'Open Patches Folder' to place patch files there.");
+    }
+
+    // If master switch is off, visually dim and disable the list
+    if (!master_enabled) {
+        ImGui::BeginDisabled(true);
+    }
+
+    for (size_t i = 0; i < loaded_patches_.size(); ++i) {
+        auto& patch = loaded_patches_[i];
+
+        // Evaluate dynamic locks
+        patch.is_locked = false;
+        patch.lock_reason.clear();
+
+        for (const auto& req : patch.requires_settings) {
+            if (!IsSettingActive(req)) {
+                patch.is_locked = true;
+                patch.lock_reason = "Requires setting: " + GetSettingDisplayName(req);
+                break;
+            }
+        }
+        if (!patch.is_locked) {
+            for (const auto& inc : patch.incompatible_settings) {
+                if (IsSettingActive(inc)) {
+                    patch.is_locked = true;
+                    patch.lock_reason = "Incompatible with: " + GetSettingDisplayName(inc);
+                    break;
+                }
+            }
+        }
+
+        ImGui::PushID(static_cast<int>(i));
+
+        ImGui::BeginGroup();
+
+        // 1. Title + Toggle checkbox
+        bool checked = patch.is_active && !patch.is_locked;
+        bool checkbox_disabled = patch.is_locked || !master_enabled;
+
+        if (checkbox_disabled) ImGui::BeginDisabled(true);
+
+        std::string cb_id = "##cb_" + patch.filename;
+        if (ImGui::Checkbox(cb_id.c_str(), &checked)) {
+            patch.is_active = checked;
+            if (checked) {
+                active_patch_filenames_.insert(patch.filename);
+            } else {
+                active_patch_filenames_.erase(patch.filename);
+            }
+            SaveActivePatches();
+        }
+
+        if (checkbox_disabled) ImGui::EndDisabled();
+
+        ImGui::SameLine();
+        if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
+        ImGui::Text("%s", patch.title.c_str());
+        if (LauncherFonts::Regular) ImGui::PopFont();
+
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%s)", patch.filename.c_str());
+
+        if (!patch.author.empty()) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.5f, 0.7f, 1.0f, 1.0f), "by %s", patch.author.c_str());
+        }
+
+        // Lock / Dependency Warning Badge
+        if (patch.is_locked) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "[ LOCKED: %s ]", patch.lock_reason.c_str());
+        }
+
+        // 2. Description
+        if (!patch.description.empty()) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 28.0f * scale_);
+            ImGui::TextWrapped("%s", patch.description.c_str());
+        }
+
+        // 3. Parameters
+        if (!patch.params.empty()) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 28.0f * scale_);
+            ImGui::Dummy(ImVec2(0, 4.0f * scale_));
+
+            for (auto& param : patch.params) {
+                ImGui::PushID(param.name.c_str());
+
+                if (param.type == "preset") {
+                    std::string combo_label = param.label.empty() ? param.name : param.label;
+                    std::string current_opt_label = param.current_value;
+                    if (param.options.count(param.current_value) > 0) {
+                        current_opt_label = param.options[param.current_value].label;
+                    }
+
+                    ImGui::SetNextItemWidth(320.0f * scale_);
+                    if (ImGui::BeginCombo(combo_label.c_str(), current_opt_label.c_str())) {
+                        for (const auto& opt_key : param.option_keys) {
+                            bool is_sel = (opt_key == param.current_value);
+                            const auto& opt = param.options[opt_key];
+                            if (ImGui::Selectable(opt.label.c_str(), is_sel)) {
+                                param.current_value = opt_key;
+                                UpdatePatchParamInFile(patch.file_path, param.name, opt_key);
+                            }
+                            if (is_sel) ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                } else if (param.type == "int") {
+                    std::string slider_label = param.label.empty() ? param.name : param.label;
+                    int ival = std::stoi(param.current_value.empty() ? "0" : param.current_value);
+                    ImGui::SetNextItemWidth(220.0f * scale_);
+                    if (ImGui::SliderInt(slider_label.c_str(), &ival, param.int_min, param.int_max, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+                        param.current_value = std::to_string(ival);
+                        UpdatePatchParamInFile(patch.file_path, param.name, param.current_value);
+                    }
+                } else if (param.type == "float") {
+                    std::string slider_label = param.label.empty() ? param.name : param.label;
+                    float fval = std::stof(param.current_value.empty() ? "0" : param.current_value);
+                    ImGui::SetNextItemWidth(220.0f * scale_);
+                    if (ImGui::SliderFloat(slider_label.c_str(), &fval, param.float_min, param.float_max, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                        param.current_value = std::to_string(fval);
+                        UpdatePatchParamInFile(patch.file_path, param.name, param.current_value);
+                    }
+                }
+
+                ImGui::PopID();
+            }
+        }
+
+        ImGui::EndGroup();
+
+        // Separator between cards
+        ImGui::Dummy(ImVec2(0, 8.0f * scale_));
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0, 8.0f * scale_));
+
+        ImGui::PopID();
+    }
+
+    if (!master_enabled) {
+        ImGui::EndDisabled();
+    }
+
+    EndSectionPanel();
+
+    if (config_changed) {
         UpdateManualCommandFromConfig();
         SaveConfig();
     }
@@ -2291,10 +2771,10 @@ void LauncherUI::RenderManualEditTab() {
             config_.graphics.cap_texture_streaming ? "-disable_texture_streaming" : "(Engine default dynamic streaming)");
 
         // 6. Binary Patches
-        Row("Binary Patches",
-            config_.graphics.use_binary_patches ? "Enabled (patches.bin)" : "Clean (--no-patches)",
+        Row("Game Patches",
+            config_.graphics.use_binary_patches ? "Enabled (TOML Engine)" : "Clean (--no-patches)",
             "Launch Parameter", false,
-            config_.graphics.use_binary_patches ? "--patches patches/patches_cusa01073.bin" : "--no-patches");
+            config_.graphics.use_binary_patches ? "--patches patches" : "--no-patches");
 
         // 7. Fullscreen Display
         Row("Display Mode",

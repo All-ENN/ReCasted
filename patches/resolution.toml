@@ -1,0 +1,30 @@
+[meta]
+title = "High Resolution (1440p / 4K)"
+author = "ALR Labs"
+description = "Overrides internal swapchain resolution for 1440p and 4K displays (native 1080p is the base game resolution)."
+version = "1.0.0"
+builds = ["CUSA01073", "CUSA01047"]
+requires = ["unlock_alloc_limits"]
+incompatible = ["ultrawide.toml"]
+
+[param.resolution]
+type = "preset"
+label = "Resolution"
+default = "2560x1440 (1440p)"
+value = "2560x1440 (1440p)"
+
+[param.resolution.options."2560x1440 (1440p)"]
+label = "2560x1440 (1440p)"
+constants = { width = 2560, height = 1440 }
+
+[param.resolution.options."3840x2160 (4K)"]
+label = "3840x2160 (4K)"
+constants = { width = 3840, height = 2160 }
+
+[[patch]]
+name = "swapchain_dimensions"
+# address = 0x184a9f2 (CUSA01073 reference)
+pattern = "72 0E 48 B8 00 0F 00 00 70 08 00 00"
+offset = 0
+expect = "72 0E 48 B8 00 0F 00 00 70 08 00 00"
+write = { hex = "90 90 48 B8", u32_pair = ["{width}", "{height}"] }

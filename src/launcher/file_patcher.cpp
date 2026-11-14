@@ -25,6 +25,7 @@ std::string FilePatcher::ComputePatchedPkgSettings(
     const std::string& original,
     bool force_60fps,
     bool motion_blur,
+    bool unlock_alloc_limits,
     std::vector<std::string>& out_changes)
 {
     std::string text = original;
@@ -69,6 +70,44 @@ std::string FilePatcher::ComputePatchedPkgSettings(
         }
     }
     out_changes.push_back("MotionBlurEnable = " + val_str + (motion_blur ? " (Motion Blur Enabled)" : " (Motion Blur Disabled)"));
+
+    // 3. Unlock Allocation Limits (?orbis section: SystemMemorySize, EnforceLimits, XMemGpu)
+    auto replace_regex_first = [](std::string& str, const std::regex& re, const std::string& new_val) {
+        std::smatch m;
+        if (std::regex_search(str, m, re)) {
+            std::string repl = m[1].str() + new_val + m[2].str();
+            str = str.substr(0, m.position(0)) + repl + str.substr(m.position(0) + m.length(0));
+            return true;
+        }
+        return false;
+    };
+
+    size_t pos_orbis = text.find("?orbis");
+    if (pos_orbis != std::string::npos) {
+        std::string head = text.substr(0, pos_orbis);
+        std::string tail = text.substr(pos_orbis);
+
+        std::regex re_sysmem(R"((SystemMemorySize\s*=\s*)\d+(\s*MB))");
+        std::regex re_enforce(R"((EnforceLimits\s*=\s*)(?:true|false)())");
+        std::regex re_xmemgpu(R"((\[Name\s*=\s*\"XMemGpu\"\s*\]\s*\.Size\s*=\s*)\d+(\s*MB))");
+
+        if (unlock_alloc_limits) {
+            replace_regex_first(tail, re_sysmem, "8192");
+            replace_regex_first(tail, re_enforce, "false");
+            replace_regex_first(tail, re_xmemgpu, "3072");
+            out_changes.push_back("Unlock Allocation Limits: SystemMemorySize = 8192 MB, EnforceLimits = false, XMemGpu = 3072 MB");
+        } else {
+            replace_regex_first(tail, re_sysmem, "4608");
+            replace_regex_first(tail, re_enforce, "true");
+            replace_regex_first(tail, re_xmemgpu, "1165");
+            out_changes.push_back("Standard Allocation Limits: SystemMemorySize = 4608 MB, EnforceLimits = true, XMemGpu = 1165 MB");
+        }
+        text = head + tail;
+    } else if (unlock_alloc_limits) {
+        if (!text.empty() && text.back() != '\n') text += "\n";
+        text += "?orbis {\n  SystemMemory {\n    SystemMemorySize = 8192 MB\n    EnforceLimits = false\n    Limits {\n      [Name=\"XMemGpu\"] .Size = 3072 MB\n    }\n  }\n}\n";
+        out_changes.push_back("Unlock Allocation Limits: Added ?orbis block with 8192MB/3072MB/EnforceLimits=false");
+    }
 
     return text;
 }
@@ -164,7 +203,7 @@ std::vector<FileModificationPreview> FilePatcher::GeneratePreview(
         if (orig.empty()) {
             orig = "Render {\n    WindowTitle = \"RCPS4\"\n}\n";
         }
-        p.content_preview = ComputePatchedPkgSettings(orig, config.graphics.force_60fps, config.graphics.motion_blur, p.changes_applied);
+        p.content_preview = ComputePatchedPkgSettings(orig, config.graphics.force_60fps, config.graphics.motion_blur, config.graphics.unlock_alloc_limits, p.changes_applied);
         previews.push_back(p);
     }
 

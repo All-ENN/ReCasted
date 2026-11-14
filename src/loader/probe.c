@@ -25,6 +25,7 @@
 #include "gpu/bbgpu.h"
 /* rcps4: our resolve chain (delta -> stock runtime -> bbgpu), C linkage. */
 #include "resolve_chain.h"
+#include "patch_engine.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -1141,9 +1142,25 @@ int main(int argc, char **argv) {
         }
         memcpy(image + relocs[i].target, &value, 8);
     }
-    if (patch_file && !no_patches) {
-        apply_patches(patch_file, segments, ns, relocs, nr);
-    } else if (no_patches) {
+    if (!no_patches) {
+        /* Apply active TOML patches (from patches/ or custom directory/file) */
+        const char *toml_patches_dir = patch_file ? patch_file : "patches";
+        apply_toml_patches(toml_patches_dir, image, size, (const LoaderSegment *)segments, ns);
+
+        /* Backward compatibility: if patch_file was explicitly passed as legacy RCPATCH2 */
+        if (patch_file) {
+            FILE *f_check = fopen(patch_file, "rb");
+            if (f_check) {
+                char magic[8];
+                if (fread(magic, 1, 8, f_check) == 8 && (!memcmp(magic, "RCPATCH2", 8) || !memcmp(magic, "BBPATCH2", 8))) {
+                    fclose(f_check);
+                    apply_patches(patch_file, segments, ns, relocs, nr);
+                } else {
+                    fclose(f_check);
+                }
+            }
+        }
+    } else {
         printf("Patches disabled (--no-patches or RC_NO_PATCHES set); running clean unpatched binary.\n");
     }
     if (!cpu_only) bbgpu_patch_image(image, size);

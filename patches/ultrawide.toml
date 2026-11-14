@@ -1,0 +1,63 @@
+[meta]
+title = "Ultrawide (21:9)"
+author = "ALR Labs"
+description = "Removes pillarboxing, unlocks the gameplay aspect ratio clamp, and resizes internal G-Buffers for 21:9 ultrawide displays."
+version = "1.0.0"
+builds = ["CUSA01073", "CUSA01047"]
+requires = ["unlock_alloc_limits"]
+incompatible = ["resolution.toml"]
+
+[param.resolution]
+type = "preset"
+label = "Aspect Preset"
+default = "3440x1440 (21:9)"
+value = "3440x1440 (21:9)"
+
+[param.resolution.options."2560x1080 (21:9)"]
+label = "2560x1080 (21:9)"
+constants = { width = 2560, height = 1080 }
+
+[param.resolution.options."3440x1440 (21:9)"]
+label = "3440x1440 (21:9)"
+constants = { width = 3440, height = 1440 }
+
+[param.resolution.options."3840x1440 (24:10)"]
+label = "3840x1440 (24:10)"
+constants = { width = 3840, height = 1440 }
+
+# 32:9 is experimental (vert- framing crops character view in gameplay)
+# [param.resolution.options."5120x1440 (32:9)"]
+# label = "5120x1440 (32:9)"
+# constants = { width = 5120, height = 1440 }
+
+[[patch]]
+name = "letterbox_bypass"
+# address = 0x179b0ac (CUSA01073 reference)
+pattern = "C5 F8 2E C8 74 68"
+offset = 4
+expect = "74 68"
+write = "EB 68"
+
+[[patch]]
+name = "aspect_clamp_bypass"
+# address = 0x179b6cb (CUSA01073 reference)
+pattern = "8D 51 FF 83 FA 02 77 50"
+offset = 6
+expect = "77 50"
+write = "EB 50"
+
+[[patch]]
+name = "gbuffer_resolution_unlock"
+# address = 0x16ee204 (CUSA01073 reference)
+pattern = "48 0F 45 50 10 B8 04 00 00 00"
+offset = 0
+expect = "48 0F 45 50 10"
+write = "48 8B 10 90 90"
+
+[[patch]]
+name = "swapchain_dimensions"
+# address = 0x184a9f2 (CUSA01073 reference)
+pattern = "72 0E 48 B8 00 0F 00 00 70 08 00 00"
+offset = 0
+expect = "72 0E 48 B8 00 0F 00 00 70 08 00 00"
+write = { hex = "90 90 48 B8", u32_pair = ["{width}", "{height}"] }

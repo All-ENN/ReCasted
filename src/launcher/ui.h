@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 #include <array>
+#include <set>
+#include <map>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -19,10 +21,41 @@ namespace rc {
 enum class LauncherTab {
     Play,
     Settings,
+    Patches,
     Controls,
     Trophies,
     ManualEdit,
     GameSetup
+};
+
+struct PatchParamOption {
+    std::string label;
+    std::map<std::string, std::string> constants;
+};
+
+struct PatchParam {
+    std::string name;
+    std::string label;
+    std::string type; // "int", "float", "preset"
+    int int_min = 0, int_max = 240, int_step = 1;
+    float float_min = 0.0f, float_max = 10.0f, float_step = 0.1f;
+    std::string current_value;
+    std::vector<std::string> option_keys;
+    std::map<std::string, PatchParamOption> options;
+};
+
+struct PatchCardInfo {
+    std::filesystem::path file_path;
+    std::string filename;
+    std::string title;
+    std::string author;
+    std::string description;
+    std::vector<std::string> requires_settings;
+    std::vector<std::string> incompatible_settings;
+    bool is_active = false;
+    bool is_locked = false;
+    std::string lock_reason;
+    std::vector<PatchParam> params;
 };
 
 struct GameIntegrityInfo {
@@ -108,10 +141,22 @@ private:
     // Tab Renderers
     void RenderPlayTab();
     void RenderSettingsTab();
+    void RenderPatchesTab();
     void RenderControlsTab();
     void RenderTrophiesTab();
     void RenderManualEditTab();
     void RenderGameSetupTab();
+
+    // Patches helpers
+    void RefreshPatches();
+    void SaveActivePatches();
+    void UpdatePatchParamInFile(const std::filesystem::path& file_path, const std::string& param_name, const std::string& new_val);
+    bool IsSettingActive(const std::string& key) const;
+    std::string GetSettingDisplayName(const std::string& key) const;
+
+    // Patches UI state
+    std::vector<PatchCardInfo> loaded_patches_;
+    std::set<std::string> active_patch_filenames_;
 
     // Trophies helpers
     enum class TrophyFilter {

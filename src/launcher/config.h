@@ -21,7 +21,10 @@ struct GraphicsConfig {
     bool disable_bloom = false;                // -no_bloom in commandline.txt
     bool cap_texture_streaming = false;        // -disable_texture_streaming in commandline.txt
     bool use_binary_patches = false;           // --no-patches vs patches
-    int direct_memory_gb = 5;                  // DIRECT_MEM_GB (5GB for base PS4, 6GB for Neo)
+    bool disable_vblank = false;               // RC_VBLANK_HZ=0 (event-driven PC frametime)
+    int fps_limit = 0;                         // RC_FPS_LIMIT (0 = uncapped)
+    int direct_memory_gb = 5;                  // RC_DMEM_MB / 1024 (5GB base PS4, 6GB Neo, 8GB Unlocked)
+    bool unlock_alloc_limits = false;          // pkg_settings.set memory caps (SystemMemorySize 8192 MB, EnforceLimits=false, XMemGpu 3072 MB)
 };
 
 struct ControlsConfig {

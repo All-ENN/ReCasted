@@ -45,7 +45,7 @@ cob() { # cob <src> [cflags] — compile C if stale
 cxxob() { # cxxob <src> — compile C++ if stale
     local o="$BUILD_TMP/objs/$(basename "${1%.*}").o"
     [[ "$o" -nt "$1" ]] || $CXX -std=c++20 $OPT_FLAGS -Wall -pthread \
-        $INCL -I"$ROOT/src" -I"$ROOT/src/runtime" -I"$BB" -c "$1" -o "$o"
+        $INCL -I"$ROOT/src" -I"$ROOT/src/runtime" -I"$ROOT/libs" -I"$BB" -c "$1" -o "$o"
 }
 
 echo "== Compiling C runtime and loader =="
@@ -71,7 +71,8 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/sync_extra.cpp "$ROOT"/src/runtime/trace_gpu.cpp \
          "$ROOT"/src/runtime/dispatch_refill.cpp \
          "$ROOT"/src/common/trophy_db.cpp \
-         "$ROOT"/src/loader/redzone_aot.cpp; do cxxob "$s"; done
+         "$ROOT"/src/loader/redzone_aot.cpp \
+         "$ROOT"/src/loader/patch_engine.cpp; do cxxob "$s"; done
 
 echo "== Linking rcps4-probe.exe =="
 # Linker options:

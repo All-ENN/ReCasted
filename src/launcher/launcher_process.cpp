@@ -59,6 +59,13 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
         envs["RC_INTERNAL_HEIGHT"] = std::to_string(config.graphics.internal_height);
     }
 
+    if (config.graphics.disable_vblank) {
+        envs["RC_VBLANK_HZ"] = "0";
+    }
+    if (config.graphics.fps_limit > 0) {
+        envs["RC_FPS_LIMIT"] = std::to_string(config.graphics.fps_limit);
+    }
+
     envs["RC_OCCLUDE_ALL"] = config.experimental.occlude_all ? "1" : "0";
     envs["RC_RED_ZONE"] = config.experimental.red_zone ? "1" : "0";
 
@@ -72,7 +79,7 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     envs["RC_LANGUAGE"] = std::to_string(config.language);
     envs["RC_AUDIO_LANG"] = std::to_string(config.language);
     envs["RC_AUDIO_VOLUME"] = std::to_string(config.audio.volume);
-    envs["DIRECT_MEM_GB"] = std::to_string(config.graphics.direct_memory_gb);
+    envs["RC_DMEM_MB"] = std::to_string(config.graphics.direct_memory_gb * 1024);
 
     return envs;
 }
@@ -99,6 +106,12 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
         overrides.push_back({"RC_INTERNAL_WIDTH", std::to_string(config.graphics.internal_width)});
         overrides.push_back({"RC_INTERNAL_HEIGHT", std::to_string(config.graphics.internal_height)});
     }
+    if (config.graphics.disable_vblank) {
+        overrides.push_back({"RC_VBLANK_HZ", "0"});
+    }
+    if (config.graphics.fps_limit > 0) {
+        overrides.push_back({"RC_FPS_LIMIT", std::to_string(config.graphics.fps_limit)});
+    }
     if (config.experimental.occlude_all) {
         overrides.push_back({"RC_OCCLUDE_ALL", "1"});
     }
@@ -124,7 +137,7 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     int default_mem = (config.graphics.resolution_mode == "1440p_neo") ? 6 : 5;
     if (config.graphics.direct_memory_gb != default_mem) {
-        overrides.push_back({"DIRECT_MEM_GB", std::to_string(config.graphics.direct_memory_gb)});
+        overrides.push_back({"RC_DMEM_MB", std::to_string(config.graphics.direct_memory_gb * 1024)});
     }
 
     std::ostringstream ss;
@@ -135,7 +148,7 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
         for (char& c : game_arg) if (c == '/') c = '\\';
     }
 
-    std::string patch_path = "patches/patches.bin";
+    std::string patch_path = "patches";
     std::string patches_arg = config.graphics.use_binary_patches ? ("--patches " + patch_path) : "--no-patches";
 
     if (is_windows) {
@@ -381,7 +394,7 @@ bool ProcessManager::Launch(
     } else {
         std::string game_arg = config.game_path;
         for (char& c : game_arg) if (c == '/') c = '\\';
-        std::string patch_path = "patches/patches.bin";
+        std::string patch_path = "patches";
     std::string patches_arg = config.graphics.use_binary_patches ? ("--patches " + patch_path) : "--no-patches";
         full_cmd = bin_path.string() + " gamecore.so --app0 \"" + game_arg + "\" --content-profile content.bin " + patches_arg + " --user user --timeout 0";
     }
@@ -469,7 +482,7 @@ bool ProcessManager::Launch(
             args_vec.push_back("content.bin");
             if (config.graphics.use_binary_patches) {
                 args_vec.push_back("--patches");
-                args_vec.push_back("patches/patches.bin");
+                args_vec.push_back("patches");
             } else {
                 args_vec.push_back("--no-patches");
             }

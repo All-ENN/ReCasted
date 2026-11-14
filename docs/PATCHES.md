@@ -1,79 +1,96 @@
-# Game Patches & Resolution/FPS Presets (Legacy)
+# Game Patches System (TOML & AOB Patterns)
 
-> [!WARNING]
-> **LEGACY ARCHITECTURE — ADVANCED / MANUAL USE ONLY**
-> As of ReCasted **v0.2.0+**, the project has transitioned away from binary patch files (`patches.bin`) in favor of native engine configuration (`pkg_settings.set`, `commandline.txt`) managed directly through the **ReCasted Launcher**.
-> 
-> When using the launcher, presets (30 FPS, 60 FPS, Steam Deck 720p, PS4 Pro 1440p) configure the engine natively without modifying binary code. This document is maintained solely for legacy environments, manual CLI testing, and binary patch reverse engineering.
+ReCasted features a modular, safe, human-readable patch engine powered by **TOML configuration files** (`patches/*.toml`) and **AOB (Array of Bytes) pattern scanning**.
+
+Patches can be toggled and configured dynamically from the **Patches** tab in the **ReCasted Launcher**, or managed via `patches/active.txt`.
 
 ---
 
-ReCasted applies binary patches at startup from `patches.bin` (`RCPATCH2` format) to enhance the game beyond retail PlayStation 4 limits:
-- **60 FPS Unlock:** Scales the engine delta-timer from 30 FPS lock to full 60 FPS gameplay.
-- **Internal Resolution Scaling:** Enables higher native rendering (1440p / 2K) for modern PC displays.
-- **State Transition Crash Guard:** Fixes race conditions during rapid scene loading.
+## Architecture Overview
+
+Each patch is defined in a standalone `.toml` file inside `patches/`.
+
+### 1. Structure of a TOML Patch
+
+```toml
+[meta]
+title = "Framerate Target"
+author = "ALR Labs"
+description = "Unlocks internal framerate scale to achieve 60, 90, 120, 144, or 240 FPS."
+version = "1.0.0"
+builds = ["CUSA01073", "CUSA01047"]
+requires = []                # Settings required to activate this patch
+incompatible = []            # Settings or patches that block this patch
+
+[param.fps]
+type = "preset"
+label = "Framerate"
+default = "60 FPS"
+value = "60 FPS"
+
+[param.fps.options."90 FPS"]
+label = "90 FPS"
+constants = { scale = "0x3fc0" }
+
+[param.fps.options."120 FPS"]
+label = "120 FPS"
+constants = { scale = "0x4000" }
+
+[[patch]]
+name = "framerate_scale_hook"
+address = 0x1723444
+pattern = "8B 46 24 4D 69 FC 48 01 00 00 41 89 46 1C"
+offset = 0
+expect = "8B 46 24 4D 69 FC 48 01 00 00 41 89 46 1C"
+write = { hex = "4D 69 FC 48 01 00 00 66 41 C7 46 1E", u16 = "{scale}" }
+```
+
+### 2. Targeting: AOB Scanning & Direct Addresses
+
+A rule can find its target using either:
+* **AOB Pattern Scan (`pattern = "..."`)**: Scans guest `.text` executable segments. Supports `??` or `?` wildcards. An optional `offset` shifts the match location.
+* **Direct Address (`address = 0x...` or `offset = 0x...`)**: Directly targets a guest image offset without scanning. If both are specified, pattern scanning is preferred across builds with direct address serving as a fallback.
+
+### 3. Safety Verification (`expect = "..."`)
+
+Before any bytes are modified in RAM, the patch engine verifies that existing memory matches the `expect` hex byte sequence. If the memory doesn't match (e.g. an incompatible binary revision or overlapping hook), the patch engine safely aborts the rule without crashing the game.
+
+### 4. Expression & Constant Evaluation
+
+Patch payloads support variable substitution from parameters and arithmetic evaluation:
+* Numeric types: `u8`, `u16`, `u32`, `u64`, `f32`, `f64`.
+* Compound pairs: `u32_pair = ["{width}", "{height}"]` for 64-bit combined values.
+* Hex payloads: `hex = "90 90 48 B8"` with optional numeric suffixes.
+* Expressions: supports `+`, `-`, `*`, `/`, `%`, `<<`, `>>`, `&`, `|`, `^`.
 
 ---
 
-## Why Only 1080p and 1440p?
+## Included Patch Presets
 
-- **Why no < 1080p patch?**  
-  Hard-patching the game binary to resolutions below 1080p (e.g. 720p) breaks in-engine video playback and cutscenes. If you want lower rendering resolutions for performance on handhelds or iGPUs, **do not binary patch it** — use the engine's built-in `-framebuffer 720` flag in `commandline.txt` instead! See **[Engine Settings Guide](ENGINE_SETTINGS.md)**.
-- **Why no 4K patch?**  
-  4K resolution exceeds internal guest memory heap buffers allocated for Liverpool surfaces, causing out-of-memory allocation panics.
-
----
-
-## Available Patch Presets
-
-The `patches/` folder contains 4 ready-to-use presets:
-
-| Preset File | Resolution | Target FPS |
+| Patch File | Description | Options & Requirements |
 |---|---|---|
-| `patches_1080p_30fps.bin` | 1920x1080 | 30 FPS *(Default)* |
-| `patches_1080p_60fps.bin` | 1920x1080 | 60 FPS |
-| `patches_1440p_30fps.bin` | 2560x1440 | 30 FPS |
-| `patches_1440p_60fps.bin` | 2560x1440 | 60 FPS |
+| `patches/fps_target.toml` | Framerate scale unlock (native 60 FPS is configured in Settings) | 90 FPS, 120 FPS, 144 FPS, 240 FPS.<br>**Requires:** Disable VBLANK (`disable_vblank`). |
+| `patches/ultrawide.toml` | 21:9 ultrawide with pillarbox/letterbox bypass, aspect ratio clamp bypass, and G-Buffer resolution unlock | 2560x1080, 3440x1440, 3840x1440.<br>**Requires:** Unlock Allocation Limits (`unlock_alloc_limits`).<br>**Incompatible with:** `resolution.toml`. |
+| `patches/resolution.toml` | Custom swapchain resolution override for 1440p and 4K displays (native 1080p is default game resolution) | 1440p (2K), 4K.<br>**Requires:** Unlock Allocation Limits (`unlock_alloc_limits`).<br>**Incompatible with:** `ultrawide.toml`. |
 
 ---
 
-## How to Switch Presets (Without a Launcher)
+## Managing Active Patches
 
-### Method 1: Direct File Copy (Simplest, no Python required)
-Whenever ReCasted launches, it loads `patches.bin`. Simply copy your preferred preset over `patches.bin`:
+### Method 1: ReCasted Launcher (Recommended)
+1. Open the **Patches** tab (between Settings and Controls).
+2. Check the master switch **Enable Game Patches**.
+3. Toggle any desired patches and configure their dropdown options. Changes are saved instantly.
 
-**Windows:**
-```cmd
-copy patches\patches_1440p_60fps.bin patches.bin
+### Method 2: `patches/active.txt` (CLI / Headless)
+The loader and launcher communicate through `patches/active.txt`. Simply list the active `.toml` filenames:
+```text
+fps_target.toml
+ultrawide.toml
 ```
 
-**Linux:**
-```bash
-cp patches/patches_1440p_60fps.bin patches.bin
-```
+---
 
-### Method 2: Via Environment Variables (in `run.bat` or `run.sh`)
-You can specify the target resolution and framerate directly before launching:
+## Legacy Binary Format (`RCPATCH2`)
 
-**Windows (`run.bat`):**
-```cmd
-set RC_RES=1440p
-set RC_60FPS=1
-run.bat
-```
-
-**Linux (`run.sh`):**
-```bash
-RC_RES=1440p RC_60FPS=1 ./run.sh
-```
-
-### Method 3: Regenerate Manually via CLI
-If you have Python installed, you can generate a custom patch file anytime:
-
-```bash
-# Generate 1440p @ 60 FPS:
-python3 tools/rc_patch.py --res 1440p --fps 60 patches.bin
-
-# Generate all 4 presets into a folder:
-python3 tools/rc_patch.py --all patches/
-```
+For backward compatibility, ReCasted still accepts binary `.bin` patch files generated by `tools/rc_patch.py`. If a path to an `RCPATCH2` file is passed via CLI (`--patches patches/patches.bin`), it will be applied after any active TOML patches.

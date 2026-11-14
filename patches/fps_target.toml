@@ -1,0 +1,46 @@
+[meta]
+title = "High Framerate (90-240 FPS)"
+author = "ALR Labs"
+description = "Unlocks internal framerate scale and lowers simulation min_dt floor to achieve 90, 120, 144, or 240 FPS without speedup."
+version = "1.0.0"
+builds = ["CUSA01073", "CUSA01047"]
+requires = ["disable_vblank"]
+
+[param.fps]
+type = "preset"
+label = "Framerate"
+default = "120 FPS"
+value = "120 FPS"
+
+[param.fps.options."90 FPS"]
+label = "90 FPS"
+constants = { scale = "0x3f2a" }
+
+[param.fps.options."120 FPS"]
+label = "120 FPS"
+constants = { scale = "0x3f00" }
+
+[param.fps.options."144 FPS"]
+label = "144 FPS"
+constants = { scale = "0x3ed5" }
+
+[param.fps.options."240 FPS"]
+label = "240 FPS"
+constants = { scale = "0x3e80" }
+
+[[patch]]
+name = "framerate_scale_hook"
+# address = 0x1723444 (CUSA01073 reference)
+pattern = "8B 46 24 4D 69 FC 48 01 00 00 41 89 46 1C"
+offset = 0
+expect = "8B 46 24 4D 69 FC 48 01 00 00 41 89 46 1C"
+write = { hex = "4D 69 FC 48 01 00 00 66 41 C7 46 1E", u16 = "{scale}" }
+
+[[patch]]
+name = "simulation_min_dt_floor"
+# address = 0x2a5fe50 (CUSA01073 reference)
+# Lowers global timer min_dt floor from 1/60s to 1/240s so simulation runs at 1x real-time speed
+pattern = "11 11 11 11 11 11 91 3F 00 00 00 00 00 00 F0 3F"
+offset = 0
+expect = "11 11 11 11 11 11 91 3F"
+write = { f64 = "1.0 / 240.0" }

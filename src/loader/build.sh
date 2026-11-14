@@ -36,7 +36,7 @@ cob() { # cob <src> [cflags] — compile C if stale
 cxxob() { # cxxob <src> — compile C++ if stale
     local o="$OUT/objs/$(basename "${1%.*}").o"
     [[ "$o" -nt "$1" ]] || "$CXX" -std=c++20 -O2 -g -Wall -pthread -no-pie \
-        -I"$ROOT/src" -I"$ROOT/src/runtime" -c "$1" -o "$o"
+        -I"$ROOT/src" -I"$ROOT/src/runtime" -I"$ROOT/libs" -c "$1" -o "$o"
 }
 
 for s in "$ROOT"/src/loader/probe.c "$ROOT"/src/loader/stub_gpu.c \
@@ -57,7 +57,8 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/resolve_chain.cpp "$ROOT"/src/runtime/posix_file.cpp \
          "$ROOT"/src/runtime/sync_extra.cpp "$ROOT"/src/runtime/trace_gpu.cpp \
          "$ROOT"/src/common/trophy_db.cpp \
-         "$ROOT"/src/loader/redzone_aot.cpp; do cxxob "$s"; done
+         "$ROOT"/src/loader/redzone_aot.cpp \
+         "$ROOT"/src/loader/patch_engine.cpp; do cxxob "$s"; done
 # rcps4: dispatch refill MUST use /usr/include (v341), the same headers
 # librcgpu was built with (its CMake found system FindVulkan despite
 # CMAKE_PREFIX_PATH; /usr/local v365 would mismatch DispatchLoaderDynamic's

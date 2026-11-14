@@ -25,6 +25,7 @@ Tracked directly in git:
 | `libs/robin-map/` | Tessil/robin-map (MIT) | Header-only fast Robin Hood hash map |
 | `libs/vma/` | GPUOpen VulkanMemoryAllocator (MIT) | Header-only Vulkan memory allocator |
 | `libs/xxhash/` | Cyan4973 xxHash (BSD) | Fast non-cryptographic hash algorithm |
+| `libs/toml++/` | marzer toml++ v3.4.0 (MIT) | Header-only C++17/20 TOML configuration parser |
 
 ## Helper Scripts
 - `setup-deps.sh`: Host setup script for Linux/Fedora developers (installs toolchains and dev packages).

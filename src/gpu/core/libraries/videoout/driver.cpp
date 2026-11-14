@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <thread>
 
 #include "common/assert.h"
 #include "common/debug.h"
@@ -406,6 +407,14 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 void VideoOutDriver::PresentThreadEventDriven(std::stop_token token) {
     Common::SetCurrentThreadName("shadPS4:PresentThread");
 
+    const u32 frame_limit = EmulatorSettings.GetFrameLimit();
+    const auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
+                                          : std::chrono::nanoseconds(0);
+    auto next_flip = std::chrono::steady_clock::now();
+    if (frame_limit) {
+        std::printf("VideoOut: event-driven with frame limit %u FPS\n", frame_limit);
+    }
+
     // Flip immediately when GPU finishes preparing a frame instead of polling on a 60 Hz timer.
     while (!token.stop_requested()) {
         if (DebugState.IsGuestThreadsPaused()) {
@@ -439,6 +448,14 @@ void VideoOutDriver::PresentThreadEventDriven(std::stop_token token) {
         }
 
         if (request) {
+            if (frame_limit) {
+                auto now = std::chrono::steady_clock::now();
+                if (now < next_flip) {
+                    std::this_thread::sleep_until(next_flip);
+                    now = std::chrono::steady_clock::now();
+                }
+                next_flip = std::max(now, next_flip + frame_period);
+            }
             Flip(request);
             FRAME_END;
             PublishVblankTick();
@@ -487,6 +504,17 @@ void VideoOutDriver::PresentThreadTimed(std::stop_token token, u32 vblank_hz) {
                     ServiceIdleFrame(port_open);
                 }
             } else {
+                const u32 frame_limit = EmulatorSettings.GetFrameLimit();
+                if (frame_limit) {
+                    static auto next_flip_timed = std::chrono::steady_clock::now();
+                    const auto frame_period_timed = std::chrono::nanoseconds(1000000000 / frame_limit);
+                    auto now = std::chrono::steady_clock::now();
+                    if (now < next_flip_timed) {
+                        std::this_thread::sleep_until(next_flip_timed);
+                        now = std::chrono::steady_clock::now();
+                    }
+                    next_flip_timed = std::max(now, next_flip_timed + frame_period_timed);
+                }
                 Flip(request);
                 FRAME_END;
             }

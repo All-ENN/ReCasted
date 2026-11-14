@@ -130,7 +130,10 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("disable_bloom")) cfg.graphics.disable_bloom = g["disable_bloom"].get<bool>();
             if (g.contains("cap_texture_streaming")) cfg.graphics.cap_texture_streaming = g["cap_texture_streaming"].get<bool>();
             if (g.contains("use_binary_patches")) cfg.graphics.use_binary_patches = g["use_binary_patches"].get<bool>();
+            if (g.contains("disable_vblank")) cfg.graphics.disable_vblank = g["disable_vblank"].get<bool>();
+            if (g.contains("fps_limit")) cfg.graphics.fps_limit = g["fps_limit"].get<int>();
             if (g.contains("direct_memory_gb")) cfg.graphics.direct_memory_gb = g["direct_memory_gb"].get<int>();
+            if (g.contains("unlock_alloc_limits")) cfg.graphics.unlock_alloc_limits = g["unlock_alloc_limits"].get<bool>();
         }
 
         if (j.contains("controls")) {
@@ -199,7 +202,10 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"disable_bloom", graphics.disable_bloom},
             {"cap_texture_streaming", graphics.cap_texture_streaming},
             {"use_binary_patches", graphics.use_binary_patches},
-            {"direct_memory_gb", graphics.direct_memory_gb}
+            {"disable_vblank", graphics.disable_vblank},
+            {"fps_limit", graphics.fps_limit},
+            {"direct_memory_gb", graphics.direct_memory_gb},
+            {"unlock_alloc_limits", graphics.unlock_alloc_limits}
         };
 
         j["controls"] = {
