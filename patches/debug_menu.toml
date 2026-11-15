@@ -1,0 +1,15 @@
+[meta]
+title = "Developer Debug Menu"
+author = "Lance McDonald (manfightdragon)"
+description = "Enables the internal developer debug menu."
+version = "1.0.0"
+builds = ["CUSA01073", "CUSA01047"]
+
+[[patch]]
+name = "debug_menu_toggle_hook"
+# Replaces stack canary check at function epilogue with an atomic toggle for the debug menu flag
+# In shadPS4: Address 0x006e2ae5 (-0x400000 = 0x002e2ae5 in guest image)
+pattern = "48 C7 45 B0 00 00 00 00 49 8B 06 48 3B 45 D0 75 0F 48 83 C4 48 5B 41 5C"
+offset = 8
+expect = "49 8B 06 48 3B 45 D0 75 0F"
+write = "80 35 34 A8 74 04 01 90 90"
