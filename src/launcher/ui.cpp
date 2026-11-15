@@ -1499,7 +1499,7 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::TableSetColumnIndex(0);
         bool vol_changed = false;
         RenderSettingRowIntSlider("Master Audio Volume", "Scales SDL3 output gain (RC_AUDIO_VOLUME). 100% is default (0 dB)",
-                                  "##AudioVol", &config_.audio.volume, 0, 200, "%", &vol_changed);
+                                  "##AudioVol", &config_.audio.volume, 100, 500, "%", &vol_changed);
         if (vol_changed) {
             changed = true;
         }

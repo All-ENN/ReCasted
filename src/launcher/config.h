@@ -34,7 +34,7 @@ struct ControlsConfig {
 };
 
 struct AudioConfig {
-    int volume = 100;                          // RC_AUDIO_VOLUME (0% to 200%, default 100 = 0 dB)
+    int volume = 100;                          // RC_AUDIO_VOLUME (100% to 500%, default 100 = 0 dB)
 };
 
 struct ExperimentalConfig {
