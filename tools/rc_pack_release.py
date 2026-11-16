@@ -115,17 +115,12 @@ def build_linux_release(out_dir: Path) -> Path:
 
     # 3. Runners & scripts
     whitelist.append((ROOT / "run.sh", f"{prefix}/run.sh"))
-    whitelist.append((ROOT / "tools" / "rc_prepare.py", f"{prefix}/rc_prepare.py"))
-    whitelist.append((ROOT / "tools" / "rc_patch.py", f"{prefix}/rc_patch.py"))
 
-    # 4. Preset patches (RCPATCH2 and modern TOML)
-    for p in sorted((ROOT / "patches").glob("*.bin")):
-        whitelist.append((p, f"{prefix}/patches/{p.name}"))
+    # 4. Preset patches (modern TOML)
     for p in sorted((ROOT / "patches").glob("*.toml")):
         whitelist.append((p, f"{prefix}/patches/{p.name}"))
     if (ROOT / "patches" / "active.txt").exists():
         whitelist.append((ROOT / "patches" / "active.txt", f"{prefix}/patches/active.txt"))
-    whitelist.append((ROOT / "patches" / "patches_1080p_30fps.bin", f"{prefix}/patches.bin"))
 
     # 5. Documentation & License
     whitelist.append((ROOT / "README.md", f"{prefix}/README.md"))
@@ -198,17 +193,12 @@ def build_windows_release(out_dir: Path) -> Path | None:
 
     # 3. Runners & scripts
     whitelist.append((ROOT / "run.bat", f"{prefix}/run.bat"))
-    whitelist.append((ROOT / "tools" / "rc_prepare.py", f"{prefix}/rc_prepare.py"))
-    whitelist.append((ROOT / "tools" / "rc_patch.py", f"{prefix}/rc_patch.py"))
 
-    # 4. Preset patches (RCPATCH2 and modern TOML)
-    for p in sorted((ROOT / "patches").glob("*.bin")):
-        whitelist.append((p, f"{prefix}/patches/{p.name}"))
+    # 4. Preset patches (modern TOML)
     for p in sorted((ROOT / "patches").glob("*.toml")):
         whitelist.append((p, f"{prefix}/patches/{p.name}"))
     if (ROOT / "patches" / "active.txt").exists():
         whitelist.append((ROOT / "patches" / "active.txt", f"{prefix}/patches/active.txt"))
-    whitelist.append((ROOT / "patches" / "patches_1080p_30fps.bin", f"{prefix}/patches.bin"))
 
     # 5. Documentation & License
     whitelist.append((ROOT / "README.md", f"{prefix}/README.md"))

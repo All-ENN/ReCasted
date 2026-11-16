@@ -39,13 +39,12 @@ for line in out.splitlines():
 # 3. Scripts and tools
 shutil.copy(ROOT / "run.sh", dist / "run.sh")
 (dist / "run.sh").chmod(0o755)
-shutil.copy(ROOT / "tools" / "rc_prepare.py", dist / "rc_prepare.py")
-shutil.copy(ROOT / "tools" / "rc_patch.py", dist / "rc_patch.py")
 
 # 4. Patches
-for p in (ROOT / "patches").glob("*.bin"):
+for p in (ROOT / "patches").glob("*.toml"):
     shutil.copy(p, dist / "patches" / p.name)
-shutil.copy(ROOT / "patches" / "patches_1080p_30fps.bin", dist / "patches.bin")
+if (ROOT / "patches" / "active.txt").exists():
+    shutil.copy(ROOT / "patches" / "active.txt", dist / "patches" / "active.txt")
 
 # 5. Docs and licenses
 shutil.copy(ROOT / "README.md", dist / "README.md")

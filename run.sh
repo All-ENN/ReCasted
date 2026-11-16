@@ -80,26 +80,9 @@ if [ ! -f "$BOOT_BIN" ]; then
     CONTENT="$PREP_OUT/content.bin"
 fi
 
-PATCHES="$ROOT/patches.bin"
-if [ ! -f "$PATCHES" ] && [ -f "$ROOT/out/rcps4-build/patches.bin" ]; then
-    PATCHES="$ROOT/out/rcps4-build/patches.bin"
-fi
-if [ ! -f "$PATCHES" ]; then
-    if [ -f "$ROOT/patches/patches_1080p_30fps.bin" ]; then
-        cp "$ROOT/patches/patches_1080p_30fps.bin" "$ROOT/patches.bin"
-        PATCHES="$ROOT/patches.bin"
-    elif [ -f "$ROOT/rc_patch.py" ]; then
-        python3 "$ROOT/rc_patch.py" "$ROOT/patches.bin"
-        PATCHES="$ROOT/patches.bin"
-    elif [ -f "$ROOT/tools/rc_patch.py" ]; then
-        python3 "$ROOT/tools/rc_patch.py" "$ROOT/patches.bin"
-        PATCHES="$ROOT/patches.bin"
-    fi
-fi
-
 shift $(( $# > 0 ? 1 : 0 )) || true
 
-PATCH_ARG=("--patches" "$PATCHES")
+PATCH_ARG=("--patches" "$ROOT/patches")
 if [ "${RC_NO_PATCHES:-0}" = "1" ]; then
     PATCH_ARG=("--no-patches")
 fi
