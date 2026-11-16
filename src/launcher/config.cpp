@@ -43,10 +43,12 @@ bool IsIntelCpu() {
     return false;
 }
 
-bool ShouldAutoEnableRedZone() {
+bool ShouldShowIntelWarning() {
 #if defined(_WIN32)
     return IsIntelCpu();
 #else
+    const char* env = std::getenv("RC_SHOW_INTEL_WARNING");
+    if (env && std::strcmp(env, "1") == 0) return true;
     return false;
 #endif
 }
@@ -90,9 +92,6 @@ std::map<std::string, std::pair<std::string, std::string>> ControlsConfig::GetDe
 }
 
 LauncherConfig::LauncherConfig() {
-    if (ShouldAutoEnableRedZone()) {
-        experimental.red_zone = true;
-    }
 }
 
 void LauncherConfig::ApplyPreset(const std::string& name) {

@@ -10,7 +10,7 @@
 namespace rc {
 
 bool IsIntelCpu();
-bool ShouldAutoEnableRedZone();
+bool ShouldShowIntelWarning();
 
 struct ActionDef {
     std::string id;

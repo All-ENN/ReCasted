@@ -134,13 +134,6 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     config_path_ = app_dir_ / "recasted_config.json";
     config_ = LauncherConfig::LoadFromFile(config_path_);
 
-    // Auto-enable Red Zone AOT Protection on Windows for Intel CPUs
-    // to prevent crashes from SysV leaf red zone corruption by Windows XSTATE.
-    if (ShouldAutoEnableRedZone() && !config_.experimental.red_zone) {
-        config_.experimental.red_zone = true;
-        SaveConfig();
-    }
-
     // If default game_path doesn't exist, try auto-detecting
     if (!std::filesystem::exists(app_dir_ / config_.game_path)) {
         auto candidates = DetectGameInstallations();
@@ -173,8 +166,8 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     // Initial diagnostic boot logs matching web prototype app.js
     std::string t = GetCurrentTimeString();
     process_manager_.AppendLog("[" + t + "] ReCasted Launcher initialized.");
-    if (ShouldAutoEnableRedZone()) {
-        process_manager_.AppendLog("[" + t + "] [Hardware] Intel CPU detected on Windows: Red Zone AOT Protection automatically enabled.");
+    if (ShouldShowIntelWarning()) {
+        process_manager_.AppendLog("[" + t + "] [Hardware] Intel CPU on Windows detected (11th+ Gen may require Red Zone AOT Protection if crashing).");
     }
 
     auto info = CheckGameIntegrity(config_.game_path);
@@ -1307,10 +1300,49 @@ void LauncherUI::RenderPlayTab() {
 }
 
 // =============================================================================
+// Helper: Intel CPU on Windows Warning Banner (Red frame at top of Settings)
+// =============================================================================
+static void RenderIntelWarningBanner() {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(32, 18, 18, 255));
+    ImGui::PushStyleColor(ImGuiCol_Border, UITheme::ColorRed());
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.5f * s_ui_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f * s_ui_scale, 12.0f * s_ui_scale));
+
+    ImGuiChildFlags child_flags = ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY;
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar;
+
+    ImGui::BeginChild("IntelWarningBanner", ImVec2(0.0f, 0.0f), child_flags, flags);
+
+    if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorRed());
+    ImGui::TextUnformatted("Intel CPU on Windows detected, please read the following information carefully:");
+    ImGui::PopStyleColor();
+    if (LauncherFonts::Regular) ImGui::PopFont();
+
+    ImGui::Dummy(ImVec2(0, 4.0f * s_ui_scale));
+
+    if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(235, 235, 235, 255));
+    ImGui::TextWrapped("If you have an 11th Gen or newer CPU, the game may not launch without the Red Zone patcher. If you encounter a crash on start, please enable \"Red Zone AOT Protection\" in Experimental settings below.");
+    ImGui::PopStyleColor();
+    if (LauncherFonts::Regular) ImGui::PopFont();
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+
+    ImGui::Dummy(ImVec2(0, 10.0f * s_ui_scale));
+}
+
+// =============================================================================
 // TAB 2: SETTINGS (Display, Graphics & Experimental)
 // =============================================================================
 void LauncherUI::RenderSettingsTab() {
     bool changed = false;
+
+    if (ShouldShowIntelWarning()) {
+        RenderIntelWarningBanner();
+    }
 
     // 1. DISPLAY & WINDOW Panel
     BeginSectionPanel("DisplayPanel", "DISPLAY & WINDOW", nullptr);
@@ -1546,7 +1578,7 @@ void LauncherUI::RenderSettingsTab() {
                                  "##OccludeAll", &config_.experimental.occlude_all, nullptr, &changed);
 
         ImGui::TableSetColumnIndex(1);
-        RenderSettingRowCheckbox("Red Zone AOT Protection", "Sets RC_RED_ZONE=1 (trampolines for Intel 11th+ Gen XSTATE; auto-enabled on Intel Windows)",
+        RenderSettingRowCheckbox("Red Zone AOT Protection", "Sets RC_RED_ZONE=1 (trampolines for Intel 11th+ Gen XSTATE crashes; keep disabled for max FPS)",
                                  "##RedZoneAot", &config_.experimental.red_zone, nullptr, &changed);
         ImGui::EndTable();
     }
