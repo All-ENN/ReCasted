@@ -65,7 +65,7 @@ LD_LIBRARY_PATH="/src/out/gpu:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH
     python3 /src/tools/rc_pack_release.py --platform linux
 
 echo "=== ABI summary (max required symbol versions) ==="
-ldd --version | head -n1
+ldd --version | head -n1 || true
 for f in /src/out/rcps4-build/rcps4-gpu /src/out/gpu/librcgpu.so /src/out/launcher/recasted-launcher /src/out/tools/rc_prepare /src/out/linux-release/lib/*.so*; do
     printf '%-52s GLIBC=%-11s GLIBCXX=%-14s CXXABI=%s\n' \
         "$(basename "$f")" \

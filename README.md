@@ -5,6 +5,10 @@
 - **CUSA01073 v1.09 (EU)** — Status: Fully Playable
 - **CUSA01047 v1.09 (USA)** — Status: Supported
 
+> [!WARNING]
+> **Official Release Notice:**  
+> The **only** official and verified source for ReCasted releases is the [GitLab Releases](https://gitlab.com/AndyALRLabs/ReCasted/-/releases) page. Any third-party launchers, repack sites, or external mirrors are unverified and untracked. Download and use them at your own risk.
+
 ReCasted is a minimal, lightweight High-Level Emulation (HLE) compatibility layer and native PC loader designed to execute *Ratchet & Clank (PS4)* directly on host x86-64 hardware without full-system emulation or virtualization overhead.
 
 By bridging Sony Orbis OS system calls and the Liverpool GNM graphics pipeline directly into Win32/Linux POSIX APIs and Vulkan 1.3, ReCasted allows the unmodified game binary to execute as a native host process.
