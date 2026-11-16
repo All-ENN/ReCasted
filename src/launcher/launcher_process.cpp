@@ -1,5 +1,6 @@
 #include "launcher_process.h"
 #include <iostream>
+#include <fstream>
 #include <sstream>
 #include <iomanip>
 #include <cstring>
@@ -28,6 +29,30 @@ ProcessManager::~ProcessManager() {
 
 std::string ProcessManager::GetDefaultBinaryName(bool is_windows) {
     return is_windows ? "rcps4-probe.exe" : "rcps4-gpu";
+}
+
+static bool WriteRecastedIni(const LauncherConfig& config, const std::filesystem::path& ini_path) {
+    std::ofstream out(ini_path);
+    if (!out.is_open()) return false;
+
+    out << "# ReCasted Control & Mouse Settings\n";
+    out << "mouse_look=" << (config.controls.mouse_look ? "1" : "0") << "\n";
+    out << "mouse_invert_y=" << (config.controls.mouse_invert_y ? "1" : "0") << "\n";
+    out << "mouse_sensitivity=" << std::fixed << std::setprecision(2) << config.controls.mouse_sensitivity << "\n\n";
+
+    out << "# Key & Mouse Bindings\n";
+    for (const auto& [action, keys] : config.controls.key_bindings) {
+        std::string line;
+        if (!keys.first.empty()) {
+            line += keys.first;
+        }
+        if (!keys.second.empty()) {
+            if (!line.empty()) line += ",";
+            line += keys.second;
+        }
+        out << "key." << action << "=" << line << "\n";
+    }
+    return true;
 }
 
 std::map<std::string, std::string> ProcessManager::BuildEnvironment(const LauncherConfig& config) {
@@ -352,7 +377,13 @@ bool ProcessManager::Launch(
     std::string cmd = GenerateCommandLine(config, is_win);
     AppendLog("[Launcher] Executing: " + cmd);
 
+    std::filesystem::path ini_path = base_dir / "recasted.ini";
+    if (WriteRecastedIni(config, ini_path)) {
+        AppendLog("[Launcher] Generated control bindings: " + ini_path.string());
+    }
+
     auto envs = BuildEnvironment(config);
+    envs["RC_CONFIG"] = ini_path.string();
 
 #if defined(_WIN32)
     // Windows implementation

@@ -190,6 +190,11 @@ private:
     bool show_hidden_trophies_{false};
     char trophy_search_buf_[128]{0};
     std::chrono::steady_clock::time_point last_trophy_refresh_{};
+
+    // Controls UI state
+    std::string rebinding_action_;
+    bool rebinding_is_secondary_{false};
+    bool rebinding_just_started_{false};
 };
 
 } // namespace rc

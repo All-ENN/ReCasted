@@ -391,10 +391,11 @@ static float parse_float_invariant(const char *s) {
  * ~1200 pixels/s turn the camera at full speed), mouse_invert_y=1. */
 static int mouse_look=1, mouse_invert_y;
 static float mouse_sensitivity=1.0f;
+static float mouse_tau_ms=8.0f;
 /* key.<input>= / pad.<input>= lines of the settings file. */
 static void load_bindings(void) {
     bind_defaults();
-    mouse_look=1; mouse_invert_y=0; mouse_sensitivity=1.0f;
+    mouse_look=1; mouse_invert_y=0; mouse_sensitivity=1.0f; mouse_tau_ms=8.0f;
     int sens_from_env = 0;
     const char *env_look=pad_env("RC_MOUSE_LOOK","BB_MOUSE_LOOK");
     if (env_look && *env_look) mouse_look=atoi(env_look)!=0;
@@ -408,6 +409,11 @@ static void load_bindings(void) {
     }
     const char *env_inv=pad_env("RC_MOUSE_INVERT_Y","BB_MOUSE_INVERT_Y");
     if (env_inv && *env_inv) mouse_invert_y=atoi(env_inv)!=0;
+    const char *env_tau=pad_env("RC_MOUSE_TAU",NULL);
+    if (env_tau && *env_tau) {
+        const float v=parse_float_invariant(env_tau);
+        if (v>=0.5f && v<=100.0f) mouse_tau_ms=v;
+    }
     const char *path=pad_env("RC_CONFIG","BB_CONFIG");
     if (!path) {
         FILE *try_f = fopen("recasted.ini", "r");
@@ -434,6 +440,10 @@ static void load_bindings(void) {
                     if (v>=0.05f && v<=20.0f) mouse_sensitivity=v;
                 }
             }
+            else if (!strncmp(line,"mouse_tau=",10)) {
+                const float v=parse_float_invariant(value);
+                if (v>=0.5f && v<=100.0f) mouse_tau_ms=v;
+            }
             continue;
         }
         if ((!keyboard && !pad) || !eq) continue;
@@ -459,8 +469,8 @@ static void load_bindings(void) {
         }
     }
     fclose(f);
-    printf("Runtime: mouse controls: look=%d, sensitivity=%.2f, invert_y=%d\n",
-           mouse_look, mouse_sensitivity, mouse_invert_y);
+    printf("Runtime: mouse controls: look=%d, sensitivity=%.2f, invert_y=%d, tau=%.1fms\n",
+           mouse_look, mouse_sensitivity, mouse_invert_y, mouse_tau_ms);
 }
 /* The mouse while the window holds it: buttons, and the wheel as short presses (one per notch,
  * each held and released for a few frames so the game sees it). */
@@ -542,14 +552,15 @@ static void apply_keyboard(PadData *d, const bool *k) {
  * or applying deadzones independently per axis produces vectors with magnitude ~180 on diagonals,
  * which triggers Luna Engine's edge reconstruction clamp (FUN_027ea4d0) and zeroes out horizontal
  * camera motion! Radial scaling guarantees length <= 127 in all directions. */
-#define LOOK_TAU_US 25000.0f
 static float look_x, look_y;
 static uint64_t look_last_us;
 static void apply_mouse_look(PadData *d, double dx, double dy, uint64_t now, int captured) {
     float dt=look_last_us && now>look_last_us ? (float)(now-look_last_us) : 0.0f;
     look_last_us=now;
     if (!captured) { look_x=look_y=0; return; }
-    if (dt>LOOK_TAU_US) dt=LOOK_TAU_US;
+    float tau_us = mouse_tau_ms * 1000.0f;
+    if (tau_us < 500.0f) tau_us = 500.0f;
+    if (dt>tau_us) dt=tau_us;
     static int deadzone=-1;
     if (deadzone<0) {
         const char *env=pad_env("RC_MOUSE_DEADZONE","BB_MOUSE_DEADZONE");
@@ -559,10 +570,10 @@ static void apply_mouse_look(PadData *d, double dx, double dy, uint64_t now, int
     static float ref_speed = -1.0f;
     if (ref_speed < 0.0f) {
         const char *env_ref = pad_env("RC_MOUSE_REF_SPEED", NULL);
-        ref_speed = env_ref && *env_ref ? parse_float_invariant(env_ref) : 1000.0f;
-        if (ref_speed < 100.0f || ref_speed > 10000.0f) ref_speed = 1000.0f;
+        ref_speed = env_ref && *env_ref ? parse_float_invariant(env_ref) : 400.0f;
+        if (ref_speed < 50.0f || ref_speed > 10000.0f) ref_speed = 400.0f;
     }
-    const float gain=127.0f/(ref_speed*LOOK_TAU_US/1e6f)*mouse_sensitivity, decay=1.0f-dt/LOOK_TAU_US;
+    const float gain=127.0f/(ref_speed*tau_us/1e6f)*mouse_sensitivity, decay=1.0f-dt/tau_us;
     look_x=look_x*decay+(float)dx*gain;
     look_y=look_y*decay+(float)(mouse_invert_y ? -dy : dy)*gain;
 

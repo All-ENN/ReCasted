@@ -51,6 +51,44 @@ bool ShouldAutoEnableRedZone() {
 #endif
 }
 
+ControlsConfig::ControlsConfig() {
+    key_bindings = GetDefaultKeyBindings();
+}
+
+const std::vector<ActionDef>& ControlsConfig::GetActionDefinitions() {
+    static const std::vector<ActionDef> defs = {
+        {"circle", "Fire Weapon", "Circle", "Left Ctrl", "Mouse Left"},
+        {"r1", "Heli-Pack / Long Jump", "R1", "Left Shift", ""},
+        {"square", "Wrench Melee / Interact", "Square", "F", ""},
+        {"r2", "Fire Weapon (Alt / Trigger)", "R2", "E", "Mouse X1"},
+        {"l2", "Aim / Lock-Strafe", "L2", "R", "Mouse Right"},
+        {"l1", "Strafe", "L1", "X", "Mouse X2"},
+        {"cross", "Jump / Glide", "Cross", "Space", ""},
+        {"triangle", "Weapon Wheel", "Triangle", "Q", ""},
+        {"move_up", "Move Forward", "LS Up", "W", ""},
+        {"move_down", "Move Backward", "LS Down", "S", ""},
+        {"move_left", "Move Left", "LS Left", "A", ""},
+        {"move_right", "Move Right", "LS Right", "D", ""},
+        {"up", "Quick Select Up", "D-Pad Up", "1", "Wheel Up"},
+        {"right", "Quick Select Right", "D-Pad Right", "2", ""},
+        {"down", "Quick Select Down", "D-Pad Down", "3", "Wheel Down"},
+        {"left", "Quick Select Left", "D-Pad Left", "4", ""},
+        {"options", "Pause / Game Menu", "Options", "Return", "Escape"},
+        {"touchpad", "Map / Gadgetron Menu", "Touchpad", "Tab", ""},
+        {"l3", "Crouch / First-Person View", "L3", "Z", ""},
+        {"r3", "Center Camera", "R3", "C", "Mouse Middle"}
+    };
+    return defs;
+}
+
+std::map<std::string, std::pair<std::string, std::string>> ControlsConfig::GetDefaultKeyBindings() {
+    std::map<std::string, std::pair<std::string, std::string>> bindings;
+    for (const auto& a : GetActionDefinitions()) {
+        bindings[a.id] = {a.default_pri, a.default_sec};
+    }
+    return bindings;
+}
+
 LauncherConfig::LauncherConfig() {
     if (ShouldAutoEnableRedZone()) {
         experimental.red_zone = true;
@@ -141,6 +179,15 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (c.contains("mouse_look")) cfg.controls.mouse_look = c["mouse_look"].get<bool>();
             if (c.contains("mouse_sensitivity")) cfg.controls.mouse_sensitivity = c["mouse_sensitivity"].get<float>();
             if (c.contains("mouse_invert_y")) cfg.controls.mouse_invert_y = c["mouse_invert_y"].get<bool>();
+            if (c.contains("key_bindings")) {
+                for (auto& [act, keys] : c["key_bindings"].items()) {
+                    if (keys.is_array() && keys.size() >= 2) {
+                        cfg.controls.key_bindings[act] = {keys[0].get<std::string>(), keys[1].get<std::string>()};
+                    } else if (keys.is_string()) {
+                        cfg.controls.key_bindings[act] = {keys.get<std::string>(), ""};
+                    }
+                }
+            }
         }
 
         if (j.contains("experimental")) {
@@ -212,10 +259,16 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"unlock_alloc_limits", graphics.unlock_alloc_limits}
         };
 
+        json bindings_json = json::object();
+        for (const auto& [act, keys] : controls.key_bindings) {
+            bindings_json[act] = json::array({keys.first, keys.second});
+        }
+
         j["controls"] = {
             {"mouse_look", controls.mouse_look},
             {"mouse_sensitivity", controls.mouse_sensitivity},
-            {"mouse_invert_y", controls.mouse_invert_y}
+            {"mouse_invert_y", controls.mouse_invert_y},
+            {"key_bindings", bindings_json}
         };
 
         j["audio"] = {

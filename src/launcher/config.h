@@ -2,12 +2,23 @@
 
 #include <string>
 #include <filesystem>
+#include <vector>
+#include <map>
+#include <utility>
 #include <nlohmann/json.hpp>
 
 namespace rc {
 
 bool IsIntelCpu();
 bool ShouldAutoEnableRedZone();
+
+struct ActionDef {
+    std::string id;
+    std::string label;
+    std::string ps4_button;
+    std::string default_pri;
+    std::string default_sec;
+};
 
 struct GraphicsConfig {
     std::string resolution_mode = "1080p";     // "1080p", "1440p_neo", "900p", "720p", "480p", "240p"
@@ -31,6 +42,13 @@ struct ControlsConfig {
     bool mouse_look = true;                    // RC_MOUSE_LOOK
     float mouse_sensitivity = 1.0f;            // RC_MOUSE_SENSITIVITY
     bool mouse_invert_y = false;               // RC_MOUSE_INVERT_Y
+
+    // Map from action id (e.g. "circle", "cross") -> pair<primary_key, secondary_key>
+    std::map<std::string, std::pair<std::string, std::string>> key_bindings;
+
+    ControlsConfig();
+    static const std::vector<ActionDef>& GetActionDefinitions();
+    static std::map<std::string, std::pair<std::string, std::string>> GetDefaultKeyBindings();
 };
 
 struct AudioConfig {
