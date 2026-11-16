@@ -7,9 +7,20 @@ builds = ["CUSA01073", "CUSA01047"]
 
 [[patch]]
 name = "bouncer_entitlement_bypass"
-# Pattern matches the entitlement test and conditional jump in inventory registration
+# Pattern matches the entitlement test and conditional jump in Gadgetron vendor UI (FUN_012fe4b0)
 # Offset +21 targets the 6-byte JE (0F 84 49 0B 00 00) and replaces it with NOPs (90 90 90 90 90 90)
+# This allows The Bouncer to appear in the vendor shop for 100 bolts.
 pattern = "41 F6 C7 01 44 8B BD 64 FB FF FF 4C 8B A5 78 FB FF FF 49 89 CE 0F 84 49 0B 00 00"
 offset = 21
 expect = "0F 84 49 0B 00 00"
 write = "90 90 90 90 90 90"
+
+[[patch]]
+name = "bouncer_inventory_unlock"
+# Pattern matches the entitlement check and flag update in weapon acquisition handler (FUN_014af210)
+# Offset +14 targets 'AND R14B, 0x01' (41 80 E6 01) and replaces it with 'MOV R14B, 0x01; NOP' (41 B6 01 90)
+# This sets DAT_04f13970 ('Has PreOrder Weapon') = 1, sets profile bit 0x40000, and grants the weapon into player inventory.
+pattern = "48 8D 3D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 41 80 E6 01 44 88 30 E8 ?? ?? ?? ?? 45 84 F6 75 15"
+offset = 14
+expect = "41 80 E6 01"
+write = "41 B6 01 90"
