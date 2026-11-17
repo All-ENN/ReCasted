@@ -1,0 +1,64 @@
+[meta]
+title = "Camera Turn Speed (Sensitivity Multiplier)"
+author = "ALR Labs"
+description = "Scales the maximum angular turn speed of the third-person gameplay, strafe/aim, and spaceship cameras."
+version = "1.0.0"
+builds = ["CUSA01073", "CUSA01047"]
+
+[param.speed]
+type = "preset"
+label = "Camera Speed"
+default = "2.0x"
+value = "2.0x"
+
+[param.speed.options."1.5x"]
+label = "1.5x"
+constants = { multiplier = 1.5 }
+
+[param.speed.options."2.0x"]
+label = "2.0x"
+constants = { multiplier = 2.0 }
+
+[param.speed.options."2.5x"]
+label = "2.5x"
+constants = { multiplier = 2.5 }
+
+[param.speed.options."3.0x"]
+label = "3.0x"
+constants = { multiplier = 3.0 }
+
+[[patch]]
+name = "walking_camera_velocity_scale_ref"
+# address = 0x011b7d51 (CUSA01073 reference)
+# Points walking camera deg-to-rad velocity scale from shared limit float to camera angular velocity float
+pattern = "C5 FA 10 0D ?? ?? ?? ?? C5 FA 10 1D ?? ?? ?? ?? C5 FA 10 55 B4 C5 F2 59 45 BC"
+offset = 0
+expect = "C5 FA 10 0D 33 82 6A 02"
+write = "C5 FA 10 0D 37 95 6A 02"
+
+[[patch]]
+name = "camera_angular_velocity_scale"
+# address = 0x03861290 (CUSA01073 reference)
+# Scales deg-to-rad velocity constant in .rodata (applies to both third-person walking and strafe/aim camera)
+pattern = "8F C2 F5 3C 00 00 80 3F 35 FA 8E 3C 17 B7 D1 38 35 FA 0E BC B3 58 B7 41"
+offset = 8
+expect = "35 FA 8E 3C"
+write = { f32 = "0.017453292 * {multiplier}" }
+
+[[patch]]
+name = "spaceship_camera_yaw_speed"
+# address = 0x038abbbc (CUSA01073 reference)
+# Scales spaceship yaw rotational velocity in .rodata
+pattern = "CD CC CC 3D 00 00 80 BF E1 7A 3C 41 A4 70 ED 40 00 00 20 41 33 33 53 40"
+offset = 8
+expect = "E1 7A 3C 41"
+write = { f32 = "11.78 * {multiplier}" }
+
+[[patch]]
+name = "spaceship_camera_pitch_speed"
+# address = 0x038abbc0 (CUSA01073 reference)
+# Scales spaceship pitch rotational velocity in .rodata
+pattern = "CD CC CC 3D 00 00 80 BF E1 7A 3C 41 A4 70 ED 40 00 00 20 41 33 33 53 40"
+offset = 12
+expect = "A4 70 ED 40"
+write = { f32 = "7.42 * {multiplier}" }

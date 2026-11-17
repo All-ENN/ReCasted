@@ -463,10 +463,16 @@ int ApplySinglePatchFile(const std::filesystem::path& file_path,
         // 4. Compute replacement payload (write)
         std::vector<uint8_t> write_bytes;
 
-        if (auto w_str = rule->get("write")->as_string()) {
+        auto w_node = rule->get("write");
+        if (!w_node) {
+            std::cerr << "  [FAIL] Rule '" << rule_name << "': missing 'write' field!\n";
+            continue;
+        }
+
+        if (auto w_str = w_node->as_string()) {
             std::string sub = SubstituteVariables(w_str->get(), vars);
             write_bytes = ParseHexBytes(sub);
-        } else if (auto w_tbl = rule->get("write")->as_table()) {
+        } else if (auto w_tbl = w_node->as_table()) {
             if (auto hex_val = w_tbl->get("hex")) {
                 std::string sub = SubstituteVariables(hex_val->value_or(""), vars);
                 std::vector<uint8_t> h = ParseHexBytes(sub);
@@ -508,16 +514,18 @@ int ApplySinglePatchFile(const std::filesystem::path& file_path,
                 size_t old_sz = write_bytes.size();
                 write_bytes.resize(old_sz + sizeof(uint64_t));
                 std::memcpy(write_bytes.data() + old_sz, &val, sizeof(uint64_t));
-            } else if (auto u32_pair = w_tbl->get("u32_pair")->as_array()) {
-                if (u32_pair->size() >= 2) {
-                    std::string expr0 = (*u32_pair)[0].value_or("");
-                    std::string expr1 = (*u32_pair)[1].value_or("");
-                    auto v0 = static_cast<uint32_t>(EvaluateExpression(expr0, vars));
-                    auto v1 = static_cast<uint32_t>(EvaluateExpression(expr1, vars));
-                    size_t old_sz = write_bytes.size();
-                    write_bytes.resize(old_sz + 8);
-                    std::memcpy(write_bytes.data() + old_sz, &v0, 4);
-                    std::memcpy(write_bytes.data() + old_sz + 4, &v1, 4);
+            } else if (auto pair_node = w_tbl->get("u32_pair")) {
+                if (auto u32_pair = pair_node->as_array()) {
+                    if (u32_pair->size() >= 2) {
+                        std::string expr0 = (*u32_pair)[0].value_or("");
+                        std::string expr1 = (*u32_pair)[1].value_or("");
+                        auto v0 = static_cast<uint32_t>(EvaluateExpression(expr0, vars));
+                        auto v1 = static_cast<uint32_t>(EvaluateExpression(expr1, vars));
+                        size_t old_sz = write_bytes.size();
+                        write_bytes.resize(old_sz + 8);
+                        std::memcpy(write_bytes.data() + old_sz, &v0, 4);
+                        std::memcpy(write_bytes.data() + old_sz + 4, &v1, 4);
+                    }
                 }
             }
         }
