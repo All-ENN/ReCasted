@@ -8,6 +8,8 @@
 
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
+extern "C" int runtime_readback_is_isolated(uintptr_t addr);
+
 namespace Vulkan {
 
 static constexpr u64 COPY_SHADER_HASH = 0xfefebf9f;
@@ -105,6 +107,10 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
         const VAddr dst_addr = dst_buf_sharp.base_address + (dst_idx * buf_stride);
         const u32 size = (end + 1) * buf_stride;
         buffer_cache.MarkRegionAsGpuModified(dst_addr, size);
+        if (runtime_readback_is_isolated(dst_addr)) {
+            // Asynchronously download isolated readback buffer to guest memory without CPU stall
+            buffer_cache.ReadMemory(dst_addr, size, false, true /* async */, true /* assume_locks */);
+        }
     }
 
     return true;

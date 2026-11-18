@@ -26,6 +26,7 @@
 /* rcps4: our resolve chain (delta -> stock runtime -> bbgpu), C linkage. */
 #include "resolve_chain.h"
 #include "patch_engine.h"
+#include "runtime_readback_buffers.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -1094,6 +1095,8 @@ int main(int argc, char **argv) {
     unsigned char *sse4a_trampolines = allocate_near(image, sse4a_tramp_cap);
     size_t rz_tramp_cap = 8 * 1024 * 1024; /* 8 MiB for AOT Red Zone trampolines */
     unsigned char *rz_trampolines = allocate_near(image, rz_tramp_cap);
+    size_t rb_tramp_cap = page_size;
+    unsigned char *rb_trampolines = allocate_near(image, rb_tramp_cap);
     if (!cpu_only) {
         /* rcps4: SFO overrides this; Ratchet & Clank is only the fallback. */
         char title[128]="Ratchet & Clank", serial[16]="UNKNOWN", sfo[4096];
@@ -1166,11 +1169,13 @@ int main(int argc, char **argv) {
     if (!cpu_only) bbgpu_patch_image(image, size);
     patch_sse4a(image, size, segments, ns, sse4a_trampolines, sse4a_tramp_cap);
     patch_red_zones(image, size, segments, ns, rz_trampolines, rz_tramp_cap);
+    runtime_readback_buffers_install(image, size, rb_trampolines, rb_tramp_cap);
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
     protect(sse4a_trampolines, sse4a_tramp_cap, 5);
     protect(rz_trampolines, rz_tramp_cap, 5);
+    protect(rb_trampolines, rb_tramp_cap, 5);
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;

@@ -609,6 +609,13 @@ static ABI int32_t map_flexible_named(void **inout, uint64_t size, int prot, int
     (void)name; return map_flexible(inout,size,prot,flags);
 }
 static ABI int32_t release_flexible(void *address, uint64_t size) { return direct_unmap(address,size); }
+void *runtime_memory_alloc_flexible_page(size_t size) {
+    uint64_t aligned_size = (size + PAGE - 1) & ~(PAGE - 1);
+    void *addr = NULL;
+    int32_t result = map_flexible(&addr, aligned_size, 0x33, 0);
+    if (result != 0) return NULL;
+    return addr;
+}
 static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_t alignment) {
     if (!alignment) alignment=PAGE;
     if (!inout || !size || size%PAGE || !valid_alignment(alignment)) return INVALID;
