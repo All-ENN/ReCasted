@@ -27,6 +27,7 @@
 #include "resolve_chain.h"
 #include "patch_engine.h"
 #include "runtime_readback_buffers.h"
+#include "runtime_occlusion_static.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -1097,6 +1098,8 @@ int main(int argc, char **argv) {
     unsigned char *rz_trampolines = allocate_near(image, rz_tramp_cap);
     size_t rb_tramp_cap = page_size;
     unsigned char *rb_trampolines = allocate_near(image, rb_tramp_cap);
+    size_t occl_tramp_cap = page_size;
+    unsigned char *occl_trampolines = allocate_near(image, occl_tramp_cap);
     if (!cpu_only) {
         /* rcps4: SFO overrides this; Ratchet & Clank is only the fallback. */
         char title[128]="Ratchet & Clank", serial[16]="UNKNOWN", sfo[4096];
@@ -1170,12 +1173,14 @@ int main(int argc, char **argv) {
     patch_sse4a(image, size, segments, ns, sse4a_trampolines, sse4a_tramp_cap);
     patch_red_zones(image, size, segments, ns, rz_trampolines, rz_tramp_cap);
     runtime_readback_buffers_install(image, size, rb_trampolines, rb_tramp_cap);
+    runtime_occlusion_static_install(image, size, occl_trampolines, occl_tramp_cap);
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
     protect(sse4a_trampolines, sse4a_tramp_cap, 5);
     protect(rz_trampolines, rz_tramp_cap, 5);
     protect(rb_trampolines, rb_tramp_cap, 5);
+    protect(occl_trampolines, occl_tramp_cap, 5);
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;

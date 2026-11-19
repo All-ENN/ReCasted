@@ -104,6 +104,7 @@ int32_t runtime_guest_errno(int host_errno);
 void *runtime_low_map(size_t size, int prot);
 void *runtime_memory_alloc_flexible_page(size_t size);
 int runtime_readback_is_isolated(uintptr_t addr);
+int runtime_texture_is_isolated_occlusion(uintptr_t addr);
 /* Windows: reserves the PS4 user address range as a placeholder (no-op elsewhere). */
 void runtime_memory_reserve(void);
 uintptr_t runtime_ajm_resolve(const char *name);
