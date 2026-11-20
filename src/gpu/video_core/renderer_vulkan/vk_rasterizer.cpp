@@ -2243,8 +2243,17 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             } else {
                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
                 VideoCore::ObtainBufferFlags flags = {};
+                const bool is_particle_copy = (stage.pgm_hash == 0xc52f5136) &&
+                                              !runtime_readback_is_isolated(vsharp.base_address);
+                if (stage.pgm_hash == 0xc52f5136) {
+                    VideoCore::g_hle_copy_tracker.Record(static_cast<uint32_t>(size), !is_particle_copy);
+                }
                 if (desc.is_written) {
-                    flags |= VideoCore::ObtainBufferFlags::IsWritten;
+                    if (is_particle_copy) {
+                        flags |= VideoCore::ObtainBufferFlags::IgnoreStreamBuffer;
+                    } else {
+                        flags |= VideoCore::ObtainBufferFlags::IsWritten;
+                    }
                 }
                 if (desc.is_formatted) {
                     flags |= VideoCore::ObtainBufferFlags::IsTexelBuffer;
@@ -2262,7 +2271,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 buffer_infos[info_n++] =
                     vk::DescriptorBufferInfo{buffer->Handle(), offset_aligned, size + adjust};
                 bound_buffers.emplace_back(buffer, offset, size, src_access);
-                if (desc.is_written) {
+                if (desc.is_written && !is_particle_copy) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
                 }

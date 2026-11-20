@@ -15,7 +15,6 @@ extern "C" uint32_t runtime_readback_get_isolated_size(uintptr_t addr);
 namespace Vulkan {
 
 static constexpr u64 COPY_SHADER_HASH = 0xfefebf9f;
-static constexpr u64 LINEAR_COPY_SHADER_HASH = 0xc52f5136;
 
 static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
                                  Rasterizer& rasterizer) {
@@ -119,106 +118,11 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
     return true;
 }
 
-static bool ExecuteLinearCopyShaderHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
-                                       Rasterizer& rasterizer) {
-    if (info.buffers.size() < 2) {
-        return false;
-    }
-
-    const Shader::BufferResource* src_desc = nullptr;
-    const Shader::BufferResource* dst_desc = nullptr;
-    for (const auto& desc : info.buffers) {
-        if (desc.IsSpecial()) {
-            continue;
-        }
-        if (desc.is_written) {
-            if (!dst_desc) {
-                dst_desc = &desc;
-            }
-        } else {
-            if (!src_desc) {
-                src_desc = &desc;
-            }
-        }
-    }
-    if (!src_desc || !dst_desc) {
-        return false;
-    }
-
-    const auto src_buf_sharp = src_desc->GetSharp(info);
-    const auto dst_buf_sharp = dst_desc->GetSharp(info);
-    if (src_buf_sharp.base_address == 0 || dst_buf_sharp.base_address == 0) {
-        return false;
-    }
-
-    const u32 total_groups = cs_program.dim_x * std::max(1u, static_cast<u32>(cs_program.dim_y)) *
-                             std::max(1u, static_cast<u32>(cs_program.dim_z));
-    if (total_groups == 0) {
-        return true;
-    }
-
-    // Shader executes 64 threads per workgroup, each copying 16 bytes (vec4)
-    u32 copy_size = total_groups * 64 * 16;
-    const u32 src_size = src_buf_sharp.GetSize();
-    const u32 dst_size = dst_buf_sharp.GetSize();
-    if (src_size > 0) {
-        copy_size = std::min(copy_size, src_size);
-    }
-    if (dst_size > 0) {
-        copy_size = std::min(copy_size, dst_size);
-    }
-
-    if (copy_size == 0) {
-        return true;
-    }
-
-    auto& runtime = rasterizer.GetRuntime();
-    auto& buffer_cache = rasterizer.GetBufferCache();
-
-    const auto [src_buf, src_buf_offset] = buffer_cache.ObtainBuffer(
-        src_buf_sharp.base_address, copy_size);
-    const auto [dst_buf, dst_buf_offset] = buffer_cache.ObtainBuffer(
-        dst_buf_sharp.base_address, copy_size,
-        VideoCore::ObtainBufferFlags::IgnoreStreamBuffer);
-
-    if (!src_buf || !dst_buf) {
-        return false;
-    }
-
-    const vk::BufferCopy copy = {
-        .srcOffset = src_buf_offset,
-        .dstOffset = dst_buf_offset,
-        .size = copy_size,
-    };
-
-    static uint32_t s_log_count = 0;
-    const bool is_isolated = runtime_readback_is_isolated(dst_buf_sharp.base_address) != 0;
-    VideoCore::g_hle_copy_tracker.Record(copy_size, is_isolated);
-    if (s_log_count++ < 20 || (s_log_count % 300 == 0)) {
-        LOG_INFO(Render_Vulkan, "HLE linear copy (0xc52f5136): src={:#x}, dst={:#x}, size={}, is_isolated={}",
-                 src_buf_sharp.base_address, dst_buf_sharp.base_address, copy_size, is_isolated);
-    }
-
-    runtime.CopyBuffer(src_buf, dst_buf, std::span{&copy, 1});
-    rasterizer.GetTextureCache().InvalidateMemoryFromGPU(dst_buf_sharp.base_address, copy_size);
-
-    if (is_isolated) {
-        u32 exact_size = runtime_readback_get_isolated_size(dst_buf_sharp.base_address);
-        u32 rb_size = exact_size ? exact_size : copy_size;
-        buffer_cache.MarkRegionAsGpuModified(dst_buf_sharp.base_address, rb_size);
-        buffer_cache.ReadMemory(dst_buf_sharp.base_address, rb_size, false, true /* async */, true /* assume_locks */);
-    }
-
-    return true;
-}
-
 bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
                       const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer) {
     switch (info.pgm_hash) {
     case COPY_SHADER_HASH:
         return ExecuteCopyShaderHLE(info, cs_program, rasterizer);
-    case LINEAR_COPY_SHADER_HASH:
-        return ExecuteLinearCopyShaderHLE(info, cs_program, rasterizer);
     default:
         return false;
     }
