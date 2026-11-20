@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 
@@ -27,6 +28,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/veh_tracker.h"
 #include "video_core/skipcache/skipcache.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -1038,9 +1040,70 @@ void Rasterizer::OnSubmit() {
     // the occlusion path, which shadPS4 currently answers with a fixed "visible" result.
     static u64 last_packet_frame = 0;
     if (frame - last_packet_frame >= 300) {
+        const u64 frame_delta = frame - last_packet_frame;
         last_packet_frame = frame;
+
+        static auto last_wall_tp = std::chrono::steady_clock::now();
+        const auto now_tp = std::chrono::steady_clock::now();
+        const auto wall_ms = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_wall_tp).count());
+        last_wall_tp = now_tp;
+        const double fps = wall_ms > 0 ? (static_cast<double>(frame_delta) * 1000.0 / static_cast<double>(wall_ms)) : 0.0;
+
         auto& pk = liverpool->packet_stats;
         auto& rs = liverpool->run_stats;
+        const u64 draws = pk.draws;
+        const u64 dispatches = pk.dispatches;
+
+        auto& ws = scheduler.WaitStats();
+        const u64 hz = tsc_hz_;
+        const auto to_ms = [hz](u64 cyc) { return hz ? cyc * 1000 / hz : 0; };
+        const u64 finish_ms = to_ms(ws[0].ns);
+        const u64 finish_cnt = ws[0].count;
+        const u64 dlbuf_ms = to_ms(ws[3].ns);
+        const u64 dlbuf_cnt = ws[3].count;
+        const u64 dlimg_ms = to_ms(ws[4].ns);
+        const u64 dlimg_cnt = ws[4].count;
+        ws = {};
+
+        const auto veh = VideoCore::g_veh_tracker.Drain();
+        const auto hle = VideoCore::g_hle_copy_tracker.Drain();
+        const auto lane_stats = VideoCore::StreamCopyLane::Instance().DrainStats();
+
+        std::string veh_pages_str;
+        for (const auto& [p, cnt] : veh.top_pages) {
+            veh_pages_str += fmt::format(" {:#x}/{}", p, cnt);
+        }
+        std::string veh_rips_str;
+        for (const auto& [rip, cnt] : veh.top_rips) {
+            veh_rips_str += fmt::format(" {}/{}", VideoCore::FormatGuestRip(rip), cnt);
+        }
+        const u64 total_faults = veh.write_faults + veh.read_faults;
+
+        std::fprintf(stderr,
+            "[Perf] FRAME frame=%llu fps=%.1f wall=%llums (draws=%llu disp=%llu) per300f\n"
+            "[Perf] VEH total=%llu (write=%llu read=%llu)%s%s per300f\n"
+            "[Perf] STREAM jobs=%llu bytes=%llu KB (inline_full=%llu unres=%llu) per300f\n"
+            "[Perf] WAITS finish=%llu/%llums dlimg=%llu/%llums dlbuf=%llu/%llums per300f\n"
+            "[Perf] HLE_COPY sh:c52f5136 count=%llu (isolated=%llu) bytes=%llu KB per300f\n",
+            static_cast<unsigned long long>(frame), fps, static_cast<unsigned long long>(wall_ms),
+            static_cast<unsigned long long>(draws), static_cast<unsigned long long>(dispatches),
+            static_cast<unsigned long long>(total_faults),
+            static_cast<unsigned long long>(veh.write_faults),
+            static_cast<unsigned long long>(veh.read_faults),
+            veh_pages_str.empty() ? "" : fmt::format(" hot_pg:{}", veh_pages_str).c_str(),
+            veh_rips_str.empty() ? "" : fmt::format(" top_rip:{}", veh_rips_str).c_str(),
+            static_cast<unsigned long long>(lane_stats.jobs),
+            static_cast<unsigned long long>(lane_stats.bytes / 1024),
+            static_cast<unsigned long long>(lane_stats.inline_full),
+            static_cast<unsigned long long>(lane_stats.inline_unresolved),
+            static_cast<unsigned long long>(finish_cnt), static_cast<unsigned long long>(finish_ms),
+            static_cast<unsigned long long>(dlimg_cnt), static_cast<unsigned long long>(dlimg_ms),
+            static_cast<unsigned long long>(dlbuf_cnt), static_cast<unsigned long long>(dlbuf_ms),
+            static_cast<unsigned long long>(hle.count), static_cast<unsigned long long>(hle.isolated_count),
+            static_cast<unsigned long long>(hle.bytes / 1024));
+        std::fflush(stderr);
+
         // The six opcodes that most often end a register run, ranked rather than a residual.
         std::string brk;
         for (u32 n = 0; n < 6; ++n) {
@@ -1061,7 +1124,7 @@ void Rasterizer::OnSubmit() {
         LOG_INFO(Render,
                  "PACKETS draws={} predicated={} dispatch={} occl={} setpred={} run={} runs={} "
                  "outer={} brk={} per300f",
-                 pk.draws, pk.predicated_draws, pk.dispatches, pk.occlusion_events,
+                 draws, pk.predicated_draws, dispatches, pk.occlusion_events,
                  pk.set_predication, rs.run_packets, rs.runs, rs.outer_packets, brk);
         pk = {};
         rs = {};

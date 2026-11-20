@@ -27,6 +27,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderdoc.h"
+#include "video_core/veh_tracker.h"
 #include "imgui/trophy_ui.h"
 #include "common/trophy_db.h"
 
@@ -376,7 +377,10 @@ void rcgpu_mouse_look_enable(int enabled) {
     Frontend::WindowSDL::EnableMouseLook(enabled != 0);
 }
 
-void rcgpu_patch_image(unsigned char*, uint64_t) {}
+void rcgpu_patch_image(unsigned char* img, uint64_t sz) {
+    VideoCore::g_guest_image_base = reinterpret_cast<uintptr_t>(img);
+    VideoCore::g_guest_image_size = sz;
+}
 
 unsigned rcgpu_symbol_count(void) {
     return unsigned(g_symbols.size());
