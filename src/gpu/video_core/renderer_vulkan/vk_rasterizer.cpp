@@ -35,9 +35,6 @@
 
 namespace Vulkan {
 
-extern "C" int runtime_readback_is_isolated(uintptr_t addr);
-extern "C" uint32_t runtime_readback_get_isolated_size(uintptr_t addr);
-
 namespace Skipcache = VideoCore::Skipcache;
 
 // Every log site expands to a logger map lookup, a shared pointer round trip,
@@ -934,26 +931,6 @@ void Rasterizer::DispatchDirect() {
     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
     DebugState.IncDispatch();
 
-    for (const auto& desc : cs.buffers) {
-        if (desc.is_written && !desc.IsSpecial()) {
-            const auto vsharp = desc.GetSharp(cs);
-            if (vsharp.base_address != 0 && runtime_readback_is_isolated(vsharp.base_address)) {
-                u32 exact_size = runtime_readback_get_isolated_size(vsharp.base_address);
-                u64 size = exact_size ? exact_size : memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
-                if (size == 0) {
-                    size = 192;
-                }
-                static uint32_t s_disp_log = 0;
-                if (s_disp_log++ < 20 || (s_disp_log % 300 == 0)) {
-                    LOG_INFO(Render_Vulkan, "DispatchDirect isolated readback triggered: addr={:#x}, size={}",
-                             vsharp.base_address, size);
-                }
-                buffer_cache.MarkRegionAsGpuModified(vsharp.base_address, size);
-                buffer_cache.ReadMemory(vsharp.base_address, size, false, true /* async */, true /* assume_locks */);
-            }
-        }
-    }
-
     ResetBindings(true);
     if (flush_draw_interval_ != 0) {
         copy_scope.reset();
@@ -995,27 +972,6 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     cmdbuf.dispatchIndirect(buffer->Handle(), base);
     DebugState.IncDispatch();
-
-    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
-    for (const auto& desc : cs.buffers) {
-        if (desc.is_written && !desc.IsSpecial()) {
-            const auto vsharp = desc.GetSharp(cs);
-            if (vsharp.base_address != 0 && runtime_readback_is_isolated(vsharp.base_address)) {
-                u32 exact_size = runtime_readback_get_isolated_size(vsharp.base_address);
-                u64 size_buf = exact_size ? exact_size : memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
-                if (size_buf == 0) {
-                    size_buf = 192;
-                }
-                static uint32_t s_ind_log = 0;
-                if (s_ind_log++ < 20 || (s_ind_log % 300 == 0)) {
-                    LOG_INFO(Render_Vulkan, "DispatchIndirect isolated readback triggered: addr={:#x}, size={}",
-                             vsharp.base_address, size_buf);
-                }
-                buffer_cache.MarkRegionAsGpuModified(vsharp.base_address, size_buf);
-                buffer_cache.ReadMemory(vsharp.base_address, size_buf, false, true /* async */, true /* assume_locks */);
-            }
-        }
-    }
 
     ResetBindings(true);
 }
@@ -2243,17 +2199,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             } else {
                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
                 VideoCore::ObtainBufferFlags flags = {};
-                const bool is_particle_copy = (stage.pgm_hash == 0xc52f5136) &&
-                                              !runtime_readback_is_isolated(vsharp.base_address);
-                if (stage.pgm_hash == 0xc52f5136) {
-                    VideoCore::g_hle_copy_tracker.Record(static_cast<uint32_t>(size), !is_particle_copy);
-                }
                 if (desc.is_written) {
-                    if (is_particle_copy) {
-                        flags |= VideoCore::ObtainBufferFlags::IgnoreStreamBuffer;
-                    } else {
-                        flags |= VideoCore::ObtainBufferFlags::IsWritten;
-                    }
+                    flags |= VideoCore::ObtainBufferFlags::IsWritten;
                 }
                 if (desc.is_formatted) {
                     flags |= VideoCore::ObtainBufferFlags::IsTexelBuffer;
@@ -2271,7 +2218,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 buffer_infos[info_n++] =
                     vk::DescriptorBufferInfo{buffer->Handle(), offset_aligned, size + adjust};
                 bound_buffers.emplace_back(buffer, offset, size, src_access);
-                if (desc.is_written && !is_particle_copy) {
+                if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
                 }

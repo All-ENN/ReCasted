@@ -72,7 +72,6 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/dispatch_refill.cpp \
          "$ROOT"/src/common/trophy_db.cpp \
          "$ROOT"/src/loader/redzone_aot.cpp \
-         "$ROOT"/src/runtime/runtime_readback_buffers.cpp \
          "$ROOT"/src/runtime/runtime_occlusion_static.cpp \
          "$ROOT"/src/loader/patch_engine.cpp; do cxxob "$s"; done
 
