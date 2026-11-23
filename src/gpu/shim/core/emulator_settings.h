@@ -161,6 +161,7 @@ public:
     bool IsPushConstDedup() { return true; }
     u32 GetStreamCopyIdleUs() { static const auto value = u32(Number("RC_STREAM_COPY_IDLE_US", "BB_STREAM_COPY_IDLE_US", 20)); return value; }
     u32 GetStreamCopyLaneThreads() { static const auto value = u32(Number("RC_STREAM_COPY_LANE_THREADS", "BB_STREAM_COPY_LANE_THREADS", 1)); return value; }
+    u32 GetStreamCopySpinRounds() { static const auto value = u32(Number("RC_STREAM_COPY_SPIN_ROUNDS", "BB_STREAM_COPY_SPIN_ROUNDS", 4)); return value; }
     bool IsTextureInvalidateFilter() { return true; }
     bool IsRtStateStamp() { return true; }
     bool IsPushVpMemo() { return true; }
@@ -199,6 +200,36 @@ public:
             }
             const u64 kib = env ? std::strtoull(env, nullptr, 10) : 4096;
             return std::bit_ceil(std::clamp<u64>(kib, 4, 16384)) * 1024;
+        }();
+        return value;
+    }
+    u64 GetStreamThreshold() {
+        static const auto value = [this] {
+            const char* env = std::getenv("RC_STREAM_THRESHOLD");
+            if (!env) {
+                env = std::getenv("BB_STREAM_THRESHOLD");
+            }
+            if (env) {
+                const u64 kib = std::strtoull(env, nullptr, 10);
+                return kib * 1024ull;
+            }
+            return 16ull * 1024ull;
+        }();
+        return value;
+    }
+    u32 GetStreamCopyMinBytes() {
+        static const auto value = [this] {
+            const char* env = std::getenv("RC_STREAM_COPY_MIN_BYTES");
+            if (!env) {
+                env = std::getenv("RC_STREAM_MIN_BYTES");
+            }
+            if (!env) {
+                env = std::getenv("BB_STREAM_COPY_MIN_BYTES");
+            }
+            if (env) {
+                return static_cast<u32>(std::strtoul(env, nullptr, 10));
+            }
+            return 192u;
         }();
         return value;
     }

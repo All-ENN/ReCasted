@@ -125,6 +125,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         runtime.SetUntrackedBuffer(&stream_buffer);
     }
     clean_sync_peek = EmulatorSettings.IsCleanSyncPeek();
+    stream_threshold = EmulatorSettings.GetStreamThreshold();
     readback_offload = EmulatorSettings.IsReadbackOffload();
     readback_window_size = EmulatorSettings.GetReadbackWindow();
     if (readback_window_size > 0) {
@@ -435,7 +436,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
     const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer);
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && !skip_stream_buffer && size <= STREAM_THRESHOLD &&
+    if (!is_written && !skip_stream_buffer && size <= stream_threshold &&
         !IsRegionGpuModified(device_addr, size)) {
         if (const auto lane_offset = StreamViaLane(device_addr, size)) {
             return {&stream_buffer, *lane_offset};
@@ -464,7 +465,7 @@ std::optional<u64> BufferCache::StreamViaLane(VAddr device_addr, u32 size) {
     // that reads it (see StreamCopyLane). Commit's flush would run before the workers write, so
     // non-coherent rings copy inline, and the lane has a single producer, the GPU thread.
     auto& lane = StreamCopyLane::Instance();
-    if (!lane.Enabled() || size < StreamCopyLane::kMinLaneBytes || !stream_buffer.is_coherent ||
+    if (!lane.Enabled() || size < lane.MinLaneBytes() || !stream_buffer.is_coherent ||
         !liverpool->OnGpuThread()) {
         return std::nullopt;
     }

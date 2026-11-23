@@ -49,10 +49,13 @@ StreamCopyLane& StreamCopyLane::Instance() {
     return lane;
 }
 
-void StreamCopyLane::Init(u32 num_workers, bool hardened, u32 idle_ticks) {
+void StreamCopyLane::Init(u32 num_workers, bool hardened, u32 idle_ticks, u32 min_lane_bytes,
+                          u32 spin_rounds) {
     if (num_workers == 0 || !threads_.empty()) {
         return;
     }
+    spin_rounds_ = spin_rounds;
+    min_lane_bytes_ = min_lane_bytes;
     num_workers = std::min<u32>(num_workers, kMaxWorkers);
     hardened_ = hardened;
     idle_ticks_ = CpuHasMwaitx() ? idle_ticks : 0;
@@ -186,7 +189,7 @@ void StreamCopyLane::WorkerLoop(u32 rank) {
         if (stop_.load(std::memory_order_relaxed)) {
             return;
         }
-        if (++idle_rounds < 512) {
+        if (++idle_rounds < spin_rounds_) {
             if (idle_ticks != 0) {
                 // Arm the monitor, then re-check the cursor: a publish that
                 // landed between the drain attempt and the arm is seen here
@@ -202,7 +205,7 @@ void StreamCopyLane::WorkerLoop(u32 rank) {
                 }
                 continue;
             }
-            for (int i = 0; i < 64; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 Common::CpuPause();
             }
             continue;

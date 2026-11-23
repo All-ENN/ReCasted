@@ -30,7 +30,7 @@ public:
     /// idle_ticks > 0 parks an idle worker in a timed MWAITX on the publish
     /// word for that many TSC ticks per round instead of the pause spin.
     /// Honoured only when the CPU reports MWAITX.
-    void Init(u32 num_workers, bool hardened, u32 idle_ticks = 0);
+    void Init(u32 num_workers, bool hardened, u32 idle_ticks = 0, u32 min_lane_bytes = kMinLaneBytes, u32 spin_rounds = 4);
 
     /// Safe mode: foreign-producer refusal, atomic barrier targets and the
     /// resolver push windows. Unsafe mode is byte-for-byte the original hot
@@ -50,6 +50,10 @@ public:
 
     /// Smallest copy worth handing to a worker; below this the inline copy wins.
     static constexpr u32 kMinLaneBytes = 192;
+
+    u32 MinLaneBytes() const {
+        return min_lane_bytes_;
+    }
 
     /// GPU command thread only. False = ring full; the caller copies inline.
     bool Push(const u8* src, u8* dst, u32 size);
@@ -108,6 +112,8 @@ private:
     std::atomic<bool> stop_{false};
     bool hardened_{true};
     u32 idle_ticks_{0};
+    u32 min_lane_bytes_{kMinLaneBytes};
+    u32 spin_rounds_{4};
 
     // Producer-owned (GPU command thread); plain because single-writer. The
     // alignas(64) on published_ keeps the worker-touched atomics off this line.

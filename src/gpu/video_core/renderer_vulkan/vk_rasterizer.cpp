@@ -190,9 +190,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         const u32 lane_threads = EmulatorSettings.GetStreamCopyLaneThreads();
         const u32 workers = lane_threads == 0 ? 2u : std::min(lane_threads, 4u);
         const u64 idle_ticks = EmulatorSettings.GetStreamCopyIdleUs() * tsc_hz_ / 1000000u;
+        const u32 min_bytes = EmulatorSettings.GetStreamCopyMinBytes();
+        const u32 spin_rounds = EmulatorSettings.GetStreamCopySpinRounds();
         VideoCore::StreamCopyLane::Instance().Init(
             workers, lane_mode >= 2,
-            static_cast<u32>(std::min<u64>(idle_ticks, std::numeric_limits<u32>::max())));
+            static_cast<u32>(std::min<u64>(idle_ticks, std::numeric_limits<u32>::max())),
+            min_bytes, spin_rounds);
         Core::MemoryManager::RegisterUnmapDrain(
             [] { VideoCore::StreamCopyLane::Instance().DrainRemote(); });
     }
@@ -1039,7 +1042,7 @@ void Rasterizer::OnSubmit() {
         std::fprintf(stderr,
             "[Perf] FRAME frame=%llu fps=%.1f wall=%llums (draws=%llu disp=%llu) per300f\n"
             "[Perf] VEH total=%llu (write=%llu read=%llu)%s%s per300f\n"
-            "[Perf] STREAM jobs=%llu bytes=%llu KB (inline_full=%llu unres=%llu) per300f\n"
+            "[Perf] STREAM jobs=%llu bytes=%llu KB (min_b=%u inline_full=%llu unres=%llu) per300f\n"
             "[Perf] WAITS finish=%llu/%llums dlimg=%llu/%llums dlbuf=%llu/%llums per300f\n"
             "[Perf] HLE_COPY sh:c52f5136 count=%llu (isolated=%llu) bytes=%llu KB per300f\n",
             static_cast<unsigned long long>(frame), fps, static_cast<unsigned long long>(wall_ms),
@@ -1051,6 +1054,7 @@ void Rasterizer::OnSubmit() {
             veh_rips_str.empty() ? "" : fmt::format(" top_rip:{}", veh_rips_str).c_str(),
             static_cast<unsigned long long>(lane_stats.jobs),
             static_cast<unsigned long long>(lane_stats.bytes / 1024),
+            VideoCore::StreamCopyLane::Instance().MinLaneBytes(),
             static_cast<unsigned long long>(lane_stats.inline_full),
             static_cast<unsigned long long>(lane_stats.inline_unresolved),
             static_cast<unsigned long long>(finish_cnt), static_cast<unsigned long long>(finish_ms),

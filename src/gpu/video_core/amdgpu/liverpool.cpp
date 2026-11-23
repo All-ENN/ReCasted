@@ -5,6 +5,7 @@
 #include <boost/preprocessor/stringize.hpp>
 
 #include "common/assert.h"
+#include "common/cpu_pause.h"
 #include "common/debug.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
@@ -315,6 +316,12 @@ Liverpool::~Liverpool() {
         submit_cv.notify_all();
     }
     process_thread.join();
+    for (auto& queue : mapped_queues) {
+        if (queue.active_task) {
+            queue.active_task.destroy();
+            queue.active_task = {};
+        }
+    }
 }
 
 void Liverpool::DrainCommands() {
@@ -363,29 +370,47 @@ void Liverpool::Process(std::stop_token stoken) {
         VideoCore::StartCapture();
 
         curr_qid = -1;
+        u32 yield_streak = 0;
 
         while (num_submits || num_commands) {
-            ProcessCommands();
+            bool made_progress = false;
+            if (num_commands.load(std::memory_order_relaxed)) {
+                DrainCommands();
+                made_progress = true;
+            }
 
-            curr_qid = (curr_qid + 1) % num_mapped_queues;
+            const u32 mapped_cnt = num_mapped_queues.load(std::memory_order_relaxed);
+            curr_qid = (curr_qid + 1) % mapped_cnt;
 
             auto& queue = mapped_queues[curr_qid];
 
-            Task::Handle task{};
-            {
+            if (!queue.active_task) {
+                if (queue.pending_submits.load(std::memory_order_relaxed) == 0) {
+                    if (++yield_streak >= mapped_cnt) {
+                        Common::CpuPause();
+                    }
+                    continue;
+                }
                 std::scoped_lock lock{queue.m_access};
                 if (queue.submits.empty()) {
                     continue;
                 }
-                task = queue.submits.front();
+                queue.active_task = queue.submits.front();
             }
+
+            auto task = queue.active_task;
             task.resume();
 
             if (task.done()) {
+                made_progress = true;
                 task.destroy();
 
-                std::scoped_lock lock{queue.m_access};
-                queue.submits.pop();
+                {
+                    std::scoped_lock lock{queue.m_access};
+                    queue.submits.pop();
+                }
+                queue.pending_submits.fetch_sub(1, std::memory_order_release);
+                queue.active_task = {};
 
                 // The only submit_cv waiters on this edge block until the
                 // queue drains (num_submits == 0); waking them per popped
@@ -394,6 +419,20 @@ void Liverpool::Process(std::stop_token stoken) {
                 if (--num_submits == 0) {
                     std::scoped_lock lock2{submit_mutex};
                     submit_cv.notify_all();
+                }
+            }
+
+            if (made_progress) {
+                yield_streak = 0;
+            } else {
+                if (++yield_streak >= mapped_cnt) {
+                    if (yield_streak < mapped_cnt * 32) {
+                        Common::CpuPause();
+                    } else {
+                        for (int i = 0; i < 4; ++i) {
+                            Common::CpuPause();
+                        }
+                    }
                 }
             }
         }
@@ -457,6 +496,12 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::WaitOnDeCounterDiff: {
             const auto diff = it_body[0];
+            for (int spin = 0; spin < 16; ++spin) {
+                if ((cblock.de_count - cblock.ce_count) < diff) {
+                    break;
+                }
+                Common::CpuPause();
+            }
             while ((cblock.de_count - cblock.ce_count) >= diff) {
                 YIELD_CE();
             }
@@ -1262,6 +1307,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             if (mem_semaphore->IsSignaling()) {
                 mem_semaphore->Signal();
             } else {
+                for (int spin = 0; spin < 16; ++spin) {
+                    if (mem_semaphore->Signaled()) {
+                        break;
+                    }
+                    Common::CpuPause();
+                }
                 while (!mem_semaphore->Signaled()) {
                     YIELD_GFX();
                 }
@@ -1274,6 +1325,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
+            for (int spin = 0; spin < 16; ++spin) {
+                if (rewind->Valid()) {
+                    break;
+                }
+                Common::CpuPause();
+            }
             while (!rewind->Valid()) {
                 YIELD_GFX();
             }
@@ -1287,12 +1344,22 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             // there are no other submits to yield to we can sleep the thread
             // instead and allow other tasks to run.
             const u64* wait_addr = wait_reg_mem->Address<u64*>();
-            if (vo_port->IsVoLabel(wait_addr) &&
-                num_submits == mapped_queues[GfxQueueId].submits.size()) {
-                vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
-                break;
+            const bool is_vo_label = vo_port && vo_port->IsVoLabel(wait_addr);
+
+            for (int spin = 0; spin < 16; ++spin) {
+                if (wait_reg_mem->Test(regs.reg_array)) {
+                    break;
+                }
+                Common::CpuPause();
             }
+
             while (!wait_reg_mem->Test(regs.reg_array)) {
+                if (is_vo_label &&
+                    (num_submits.load(std::memory_order_relaxed) <= 1) &&
+                    (num_commands.load(std::memory_order_relaxed) == 0)) {
+                    vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
+                    break;
+                }
                 YIELD_GFX();
             }
             break;
@@ -1551,6 +1618,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (mem_semaphore->IsSignaling()) {
                 mem_semaphore->Signal();
             } else {
+                for (int spin = 0; spin < 16; ++spin) {
+                    if (mem_semaphore->Signaled()) {
+                        break;
+                    }
+                    Common::CpuPause();
+                }
                 while (!mem_semaphore->Signaled()) {
                     YIELD_ASC(vqid);
                 }
@@ -1561,6 +1634,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::WaitRegMem: {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+            for (int spin = 0; spin < 16; ++spin) {
+                if (wait_reg_mem->Test(regs.reg_array)) {
+                    break;
+                }
+                Common::CpuPause();
+            }
             while (!wait_reg_mem->Test(regs.reg_array)) {
                 YIELD_ASC(vqid);
             }
@@ -1671,6 +1750,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         std::scoped_lock lock{queue.m_access};
         queue.submits.emplace(task.handle);
     }
+    queue.pending_submits.fetch_add(1, std::memory_order_release);
 
     std::scoped_lock lk{submit_mutex};
     ++num_submits;
@@ -1691,9 +1771,11 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
         std::scoped_lock lock{queue.m_access};
         queue.submits.emplace(task.handle);
     }
+    queue.pending_submits.fetch_add(1, std::memory_order_release);
 
     std::scoped_lock lk{submit_mutex};
-    num_mapped_queues = std::max(num_mapped_queues, gnm_vqid + 1);
+    num_mapped_queues.store(std::max(num_mapped_queues.load(std::memory_order_relaxed), gnm_vqid + 1),
+                            std::memory_order_release);
     ++num_submits;
     submit_cv.notify_one();
 }
