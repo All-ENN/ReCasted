@@ -6,8 +6,11 @@
 - **CUSA01047 v1.09 (USA)** — Status: Supported
 
 > [!WARNING]
-> **Official Release Notice:**  
-> The **only** official and verified source for ReCasted releases is the [GitLab Releases](https://gitlab.com/AndyALRLabs/ReCasted/-/releases) page. Any third-party launchers, repack sites, or external mirrors are unverified and untracked. Download and use them at your own risk.
+> **Official Sources & Release Notice:**  
+> - **Source Code:** Maintained and actively developed exclusively on [GitLab](https://gitlab.com/AndyALRLabs/ReCasted).  
+> - **Official Releases:** Distributed via [GitLab Releases](https://gitlab.com/AndyALRLabs/ReCasted/-/releases) and mirrored on GitHub at [All-ENN/ReCasted](https://github.com/All-ENN/ReCasted) ([GitHub Releases](https://github.com/All-ENN/ReCasted/releases)).  
+> 
+> Any other third-party launchers, repack sites, or external mirrors are unverified and untracked. Download and use them at your own risk.
 
 ReCasted is a minimal, lightweight High-Level Emulation (HLE) compatibility layer and native PC loader designed to execute *Ratchet & Clank (PS4)* directly on host x86-64 hardware without full-system emulation or virtualization overhead.
 
