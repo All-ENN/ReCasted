@@ -75,7 +75,7 @@ Patch payloads support variable substitution from parameters and arithmetic eval
 | `patches/dlc_bouncer.toml` | Bypasses PSN entitlement checks to unlock the pre-order bonus weapon "The Bouncer" in the Gadgetron vendor | Works across all regions (CUSA01073 & CUSA01047). |
 | `patches/debug_menu.toml` | Enables the internal developer debug menu | By Lance McDonald (manfightdragon). Works on CUSA01073 & CUSA01047. |
 | `patches/skinning_redzone_fix.toml` | Allocates stack frames in Luna Engine CPU skinning functions (modes 0–3) to prevent vertex explosions on Intel 11th+ Gen CPUs under Windows | CUSA01073 & CUSA01047.<br>**Incompatible with:** `skinning_redzone_fix_v2.toml`. |
-| `patches/skinning_redzone_fix_v2.toml` | Extended alternative to `skinning_redzone_fix.toml` with broader Red Zone stack protection (modes 0–3, 4-bone depth/shadow skinning, and bone matrix multiplication) | CUSA01073 & CUSA01047.<br>**Incompatible with:** `skinning_redzone_fix.toml`. |
+| `patches/skinning_redzone_fix_v2.toml` | Alternative to `skinning_redzone_fix.toml` with broader Red Zone protection on Intel 11th+ Gen CPUs under Windows 10 | CUSA01073 & CUSA01047.<br>**Incompatible with:** `skinning_redzone_fix.toml`. |
 
 ---
 

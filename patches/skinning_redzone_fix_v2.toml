@@ -1,7 +1,7 @@
 [meta]
 title = "Fix Intel 11+ Gen / Win10 CPU Skinning Vertex Glitch (Extended Red Zone Fix v2)"
 author = "ALR Labs"
-description = "Alternative to skinning_redzone_fix.toml with broader Red Zone stack frame protection on Intel 11th+ Gen CPUs under Windows 10/11. Covers CPU skinning modes 0-3 with normals plus 4-bone depth/shadow skinning (FUN_02792c60) and bone matrix multiplication (FUN_027945d0) to prevent vertex explosions, stretched geometry, and missing vertices."
+description = "Alternative to skinning_redzone_fix.toml with broader protection for Intel 11th+ Gen CPUs under Windows 10. Patches extra skinning and animation routines to stop vertex explosions, stretched geometry, and missing vertices if the standard fix is not enough."
 version = "1.1.0"
 builds = ["CUSA01073", "CUSA01047"]
 incompatible = ["skinning_redzone_fix.toml"]

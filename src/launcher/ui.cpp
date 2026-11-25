@@ -1323,7 +1323,7 @@ static void RenderIntelWarningBanner() {
 
     if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
     ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(235, 235, 235, 255));
-    ImGui::TextWrapped("If you have an 11th Gen or newer CPU, the game may not launch without the Red Zone patcher. If you encounter a crash on start, please enable \"Red Zone AOT Protection\" in Experimental settings below.");
+    ImGui::TextWrapped("If you have an 11th Gen or newer CPU, the game may crash on start or show vertex explosions without Red Zone protection. If you encounter crashes on start, enable \"Red Zone AOT Protection\" in Experimental settings below. If you see exploding vertices or stretched geometry, check the CPU Skinning Red Zone Fix patches in the \"Patches\" tab (use Extended v2 as an alternative for broader coverage).");
     ImGui::PopStyleColor();
     if (LauncherFonts::Regular) ImGui::PopFont();
 
