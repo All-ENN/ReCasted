@@ -488,6 +488,38 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
     const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
     const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer);
+    // For read-only buffers use device local stream buffer to reduce renderpass breaks.
+    // Check this before computing CleanArenaMemo buckets so the high-frequency stream path pays none of it.
+    if (!is_written && !skip_stream_buffer && size <= stream_threshold &&
+        !IsRegionGpuModified(device_addr, size)) {
+        if (stream_lane_enabled_ && size >= stream_lane_min_bytes_) {
+            if (const auto lane_offset = StreamViaLane(device_addr, size)) {
+                if (prof) [[unlikely]] {
+                    ++prof->obt_lane_cnt;
+                    prof->obt_lane_bytes += size;
+                    prof->obt_lane_ticks += Common::FencedRDTSC() - t0;
+                }
+                return {&stream_buffer, *lane_offset};
+            }
+        }
+        const u64 uniform_align = instance.UniformMinAlignment();
+        const u64 tick = scheduler.CurrentTick();
+        u8* data = nullptr;
+        u64 offset = 0;
+        if (stream_buffer.TryFastReserveCommitPow2(size, uniform_align, tick, data, offset)) {
+            memory->CopySparseMemory(device_addr, data, size);
+        } else {
+            std::tie(data, offset) = stream_buffer.Map(size, uniform_align);
+            memory->CopySparseMemory(device_addr, data, size);
+            stream_buffer.Commit();
+        }
+        if (prof) [[unlikely]] {
+            ++prof->obt_inl_cnt;
+            prof->obt_inl_bytes += size;
+            prof->obt_inl_ticks += Common::FencedRDTSC() - t0;
+        }
+        return {&stream_buffer, offset};
+    }
     u64 memo_b0 = 0;
     size_t memo_nb = 0;
     bool memo_super = false;
@@ -534,37 +566,6 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 }
             }
         }
-    }
-    // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && !skip_stream_buffer && size <= stream_threshold &&
-        !IsRegionGpuModified(device_addr, size)) {
-        if (stream_lane_enabled_ && size >= stream_lane_min_bytes_) {
-            if (const auto lane_offset = StreamViaLane(device_addr, size)) {
-                if (prof) [[unlikely]] {
-                    ++prof->obt_lane_cnt;
-                    prof->obt_lane_bytes += size;
-                    prof->obt_lane_ticks += Common::FencedRDTSC() - t0;
-                }
-                return {&stream_buffer, *lane_offset};
-            }
-        }
-        const u64 uniform_align = instance.UniformMinAlignment();
-        const u64 tick = scheduler.CurrentTick();
-        u8* data = nullptr;
-        u64 offset = 0;
-        if (stream_buffer.TryFastReserveCommitPow2(size, uniform_align, tick, data, offset)) {
-            memory->CopySparseMemory(device_addr, data, size);
-        } else {
-            std::tie(data, offset) = stream_buffer.Map(size, uniform_align);
-            memory->CopySparseMemory(device_addr, data, size);
-            stream_buffer.Commit();
-        }
-        if (prof) [[unlikely]] {
-            ++prof->obt_inl_cnt;
-            prof->obt_inl_bytes += size;
-            prof->obt_inl_ticks += Common::FencedRDTSC() - t0;
-        }
-        return {&stream_buffer, offset};
     }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;

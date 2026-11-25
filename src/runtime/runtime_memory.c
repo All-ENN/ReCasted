@@ -74,6 +74,21 @@ _Static_assert(sizeof(BatchEntry)==32,"PS4 batch map entry layout");
  * under the lock may write guest memory, and a GPU-tracked page then faults into
  * runtime_memory_gpu_protect on the same thread. Readers nest because glibc's
  * default rwlock prefers readers; a thread holding it exclusively skips relocking. */
+#ifdef _WIN32
+static SRWLOCK lock = SRWLOCK_INIT;
+static __thread unsigned exclusive_depth;
+static __thread unsigned read_depth;
+/* Odd while a writer holds the lock; readers' region caches are valid for one even value. */
+static uint64_t table_generation;
+static void write_lock(void) {
+    if (!exclusive_depth++) { AcquireSRWLockExclusive(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL); }
+}
+static void write_unlock(void) {
+    if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); ReleaseSRWLockExclusive(&lock); }
+}
+static void read_lock(void) { if (!exclusive_depth && !read_depth++) AcquireSRWLockShared(&lock); }
+static void read_unlock(void) { if (!exclusive_depth && !--read_depth) ReleaseSRWLockShared(&lock); }
+#else
 static pthread_rwlock_t lock=PTHREAD_RWLOCK_INITIALIZER;
 static __thread unsigned exclusive_depth;
 static __thread unsigned read_depth;
@@ -87,6 +102,7 @@ static void write_unlock(void) {
 }
 static void read_lock(void) { if (!exclusive_depth && !read_depth++) pthread_rwlock_rdlock(&lock); }
 static void read_unlock(void) { if (!exclusive_depth && !--read_depth) pthread_rwlock_unlock(&lock); }
+#endif
 void runtime_memory_copy_lock(void) { read_lock(); }
 void runtime_memory_copy_unlock(void) { read_unlock(); }
 static Block blocks[LIMIT];

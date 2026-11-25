@@ -825,17 +825,9 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
     image->backing_epoch = new_backing->state_epoch;
 }
 
-bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
-                               bool check_read_access, vk::PipelineStageFlags2 dst_stage,
-                               vk::AccessFlags2 dst_access) {
-    // The untracked buffer (stream_buffer) only ever reports reads from non-overlapping ring
-    // writes finalized at submission, so GPU-side hazards cannot occur on it.
-    if (size == 0 || handle == untracked_buffer) {
-        return false;
-    }
-    if (active_write_spans_ == 0 && (!check_read_access || active_read_resources_ == 0)) {
-        return false;
-    }
+bool Runtime::IsBufferAccessedSlow(const VideoCore::Buffer* handle, u64 offset, u64 size,
+                                   bool check_read_access, vk::PipelineStageFlags2 dst_stage,
+                                   vk::AccessFlags2 dst_access) {
     BufferBarriers* r = FindResource(handle);
     if (!r) {
         return false;

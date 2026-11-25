@@ -104,7 +104,15 @@ public:
 
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access, vk::PipelineStageFlags2 dst_stage,
-                          vk::AccessFlags2 dst_access);
+                          vk::AccessFlags2 dst_access) {
+        if (size == 0 || handle == untracked_buffer) {
+            return false;
+        }
+        if (active_write_spans_ == 0 && (!check_read_access || active_read_resources_ == 0)) {
+            return false;
+        }
+        return IsBufferAccessedSlow(handle, offset, size, check_read_access, dst_stage, dst_access);
+    }
 
     /// Barriers any unconsumed GPU buffer writes for shaders reading via BDA (uses_dma).
     bool BarrierPendingBufferWrites(vk::PipelineStageFlags2 dst_stage,
@@ -146,6 +154,9 @@ private:
     };
 
     BufferBarriers* FindResource(const VideoCore::Buffer* handle);
+    bool IsBufferAccessedSlow(const VideoCore::Buffer* handle, u64 offset, u64 size,
+                              bool check_read_access, vk::PipelineStageFlags2 dst_stage,
+                              vk::AccessFlags2 dst_access);
     void MakeCurrent(const VideoCore::Buffer* handle);
     void AddPendingBarrier(const PendingBufferBarrier& barrier);
     void ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_new_write,

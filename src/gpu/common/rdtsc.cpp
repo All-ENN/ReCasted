@@ -39,22 +39,25 @@ static u64 GetTimeNs() {
 }
 
 u64 EstimateRDTSCFrequency() {
-    // Discard the first result measuring the rdtsc.
-    FencedRDTSC();
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
-    FencedRDTSC();
+    static const u64 cached_freq = [] {
+        // Discard the first result measuring the rdtsc.
+        FencedRDTSC();
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        FencedRDTSC();
 
-    // Get the current time.
-    const auto start_time = GetTimeNs();
-    const u64 tsc_start = FencedRDTSC();
-    // Wait for 100 milliseconds.
-    std::this_thread::sleep_for(std::chrono::milliseconds{100});
-    const auto end_time = GetTimeNs();
-    const u64 tsc_end = FencedRDTSC();
-    // Calculate differences.
-    const u64 tsc_diff = tsc_end - tsc_start;
-    const u64 tsc_freq = MultiplyAndDivide64(tsc_diff, 1000000000ULL, end_time - start_time);
-    return RoundToNearest<100'000>(tsc_freq);
+        // Get the current time.
+        const auto start_time = GetTimeNs();
+        const u64 tsc_start = FencedRDTSC();
+        // Wait for 100 milliseconds.
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        const auto end_time = GetTimeNs();
+        const u64 tsc_end = FencedRDTSC();
+        // Calculate differences.
+        const u64 tsc_diff = tsc_end - tsc_start;
+        const u64 tsc_freq = MultiplyAndDivide64(tsc_diff, 1000000000ULL, end_time - start_time);
+        return RoundToNearest<100'000>(tsc_freq);
+    }();
+    return cached_freq;
 }
 
 } // namespace Common

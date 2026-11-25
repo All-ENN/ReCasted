@@ -87,11 +87,15 @@ public:
     }
 
     void WaitGpuIdle() noexcept {
-        std::unique_lock lk{submit_mutex};
-        idle_cv.wait(lk, [this] {
-            return (num_submits == 0 && num_commands == 0 && !is_processing) ||
-                   process_thread.get_stop_token().stop_requested();
-        });
+        idle_waiters_.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::unique_lock lk{submit_mutex};
+            idle_cv.wait(lk, [this] {
+                return (num_submits == 0 && num_commands == 0 && !is_processing) ||
+                       process_thread.get_stop_token().stop_requested();
+            });
+        }
+        idle_waiters_.fetch_sub(1, std::memory_order_release);
     }
 
     bool IsGpuIdle() const {
@@ -353,6 +357,7 @@ public:
 
 private:
     std::atomic<bool> submit_done{};
+    std::atomic<u32> idle_waiters_{0};
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::condition_variable idle_cv;

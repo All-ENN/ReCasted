@@ -348,25 +348,54 @@ void Liverpool::Process(std::stop_token stoken) {
 #endif
     // gpu_thread_core_reserve: own a physical core, strip it from every other thread, and keep
     // stripping, since Windows threads do not inherit their creator's affinity.
-    if (const u64 mask = Common::GetReservedCoreMask()) {
-        Common::SetCurrentThreadAffinityMask(mask);
+    const u64 reserved_mask = Common::GetReservedCoreMask();
+    if (reserved_mask) {
+        Common::SetCurrentThreadAffinityMask(reserved_mask);
         Common::ExcludeReservedCoresFromAllOtherThreads();
         Common::StartPeriodicAffinityRewalk();
     }
     VideoCore::RegionLock::default_spin_rounds = EmulatorSettings.GetTrackerLockSpinRounds();
     VideoCore::RegionLock::is_gpu_thread = true;
 
+    const u64 tsc_hz = Common::EstimateRDTSCFrequency();
+    const s64 spin_cfg_us = EmulatorSettings.GetCpIdleSpinUs();
+    const u64 spin_us = spin_cfg_us >= 0 ? static_cast<u64>(spin_cfg_us)
+                                         : (reserved_mask != 0 ? 2000ULL : 50ULL);
+    const u64 idle_spin_ticks = spin_us * tsc_hz / 1'000'000ULL;
+
     while (!stoken.stop_requested()) {
         {
             const u64 sleep_t0 = Common::FencedRDTSC();
-            std::unique_lock lk{submit_mutex};
-            is_processing = false;
-            idle_cv.notify_all();
-            Common::CondvarWait(submit_cv, lk, stoken,
-                                [this] { return num_commands || num_submits || submit_done; });
+            if (idle_spin_ticks > 0 && !submit_done.load(std::memory_order_acquire) &&
+                !num_commands.load(std::memory_order_acquire) &&
+                !num_submits.load(std::memory_order_acquire) &&
+                !idle_waiters_.load(std::memory_order_acquire)) {
+                while (!stoken.stop_requested() &&
+                       !submit_done.load(std::memory_order_acquire) &&
+                       !num_commands.load(std::memory_order_acquire) &&
+                       !num_submits.load(std::memory_order_acquire) &&
+                       !idle_waiters_.load(std::memory_order_acquire) &&
+                       (Common::FencedRDTSC() - sleep_t0) < idle_spin_ticks) {
+                    for (int i = 0; i < 8; ++i) {
+                        Common::CpuPause();
+                    }
+                }
+            }
+            if (stoken.stop_requested()) {
+                break;
+            }
+            if (!submit_done.load(std::memory_order_acquire) &&
+                !num_commands.load(std::memory_order_acquire) &&
+                !num_submits.load(std::memory_order_acquire)) {
+                std::unique_lock lk{submit_mutex};
+                is_processing = false;
+                idle_cv.notify_all();
+                Common::CondvarWait(submit_cv, lk, stoken,
+                                    [this] { return num_commands || num_submits || submit_done; });
+                is_processing = !stoken.stop_requested();
+            }
             VideoCore::g_perf_stats.cp_sleep_ticks.fetch_add(Common::FencedRDTSC() - sleep_t0,
                                                              std::memory_order_relaxed);
-            is_processing = !stoken.stop_requested();
         }
         if (stoken.stop_requested()) {
             break;

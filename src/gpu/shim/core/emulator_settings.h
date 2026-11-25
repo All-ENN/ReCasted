@@ -162,6 +162,7 @@ public:
     u32 GetStreamCopyIdleUs() { static const auto value = u32(Number("RC_STREAM_COPY_IDLE_US", "BB_STREAM_COPY_IDLE_US", 20)); return value; }
     u32 GetStreamCopyLaneThreads() { static const auto value = u32(Number("RC_STREAM_COPY_LANE_THREADS", "BB_STREAM_COPY_LANE_THREADS", 1)); return value; }
     u32 GetStreamCopySpinRounds() { static const auto value = u32(Number("RC_STREAM_COPY_SPIN_ROUNDS", "BB_STREAM_COPY_SPIN_ROUNDS", 4)); return value; }
+    s64 GetCpIdleSpinUs() { static const auto value = s64(Number("RC_CP_SPIN_US", "BB_CP_SPIN_US", -1)); return value; }
     bool IsTextureInvalidateFilter() { return true; }
     bool IsRtStateStamp() { return true; }
     bool IsPushVpMemo() { return true; }
@@ -178,6 +179,7 @@ public:
     bool IsImageFastState() { return true; }
     bool IsGuestCopyLockBatch() { return true; }
     bool IsSpecMruPermProbe() { static const auto value = Flag("RC_SPEC_MRU_PERM_PROBE", "BB_SPEC_MRU_PERM_PROBE", true); return value; }
+    bool IsClampAutoVtx() { static const auto value = Flag("RC_CLAMP_AUTO_VTX", "BB_CLAMP_AUTO_VTX", true); return value; }
     u64 GetReadbackWindow() {
         static const auto value = [] {
             const char* env = std::getenv("RC_READBACK_WINDOW");

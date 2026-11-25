@@ -110,6 +110,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     skipcache.RegisterInvalidate(&Rasterizer::BrInvalidateThunk, this);
     br_readback_gate_ = EmulatorSettings.IsReadbackLinearImagesEnabled();
     batch_copy_lock_ = EmulatorSettings.IsGuestCopyLockBatch();
+    clamp_auto_vtx_ = EmulatorSettings.IsClampAutoVtx();
     vertex_layout_memo_ = EmulatorSettings.IsVertexLayoutMemo();
     bind_prefetch_ = EmulatorSettings.IsBindLinePrefetch();
     bind_write_plan_ = std::min<u32>(EmulatorSettings.GetBindWritePlan(), 2u);
@@ -788,7 +789,18 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     cp_take(cp_prof_cur_.prep_rt_ticks);
 
-    BindVertexBuffers(pipeline);
+    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
+    const auto& fetch_shader = pipeline->GetFetchShader();
+    const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
+    u32 auto_vertex_limit = 0;
+    if (clamp_auto_vtx_ && !is_indexed && regs.num_instances.NumInstances() <= 1 &&
+        regs.num_indices > 0 && instance_offset == 0 && !fetch_shader.Empty()) {
+        const u64 limit64 = u64{vertex_offset} + u64{regs.num_indices};
+        if (limit64 <= std::numeric_limits<u32>::max()) {
+            auto_vertex_limit = static_cast<u32>(limit64);
+        }
+    }
+    BindVertexBuffers(pipeline, auto_vertex_limit);
     const u32 first_index = 0;
     if (is_indexed) {
         BindIndexBuffer(index_offset);
@@ -826,10 +838,6 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     glue_.pipeline = pipeline;
     glue_arms_ += glue_.armed;
     glue_hits_ += glue;
-
-    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
-    const auto& fetch_shader = pipeline->GetFetchShader();
-    const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
 
     const auto cmdbuf = scheduler.CommandBuffer();
     BindPipelineDedup(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
@@ -2160,19 +2168,31 @@ bool Rasterizer::ReadVertexLayout(const GraphicsPipeline* pipeline,
     const auto& regs = liverpool->regs;
     const u32 step0 = regs.vgt_instance_step_rate_0;
     const u32 step1 = regs.vgt_instance_step_rate_1;
-    VertexInputs<u64> keys;
-    if (const auto& fetch = pipeline->GetFetchShader(); !fetch.Empty()) {
+    const auto& fetch = pipeline->GetFetchShader();
+    const size_t num_attribs = fetch.Empty() ? 0 : fetch.attributes.size();
+    bool match = layout_valid_ && step0 == layout_step0_ && step1 == layout_step1_ &&
+                 layout_keys_.size() == num_attribs;
+    if (!match) {
+        layout_keys_.resize(num_attribs);
+    }
+    if (num_attribs != 0) {
         const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
-        for (const auto& attrib : fetch.attributes) {
+        for (size_t idx = 0; idx < num_attribs; ++idx) {
+            const auto& attrib = fetch.attributes[idx];
             const AmdGpu::Buffer& sharp = guest_buffers.emplace_back(attrib.GetSharp(vs_info));
-            keys.push_back((u64{attrib.GetStepRate()} << 48) |
-                           (u64{static_cast<u32>(sharp.GetDataFmt())} << 40) |
-                           (u64{static_cast<u32>(sharp.GetNumberFmt())} << 32) | sharp.GetStride());
+            const u64 k = (u64{attrib.GetStepRate()} << 48) |
+                          (u64{static_cast<u32>(sharp.GetDataFmt())} << 40) |
+                          (u64{static_cast<u32>(sharp.GetNumberFmt())} << 32) | sharp.GetStride();
+            if (match && layout_keys_[idx] != k) {
+                match = false;
+            }
+            if (!match) {
+                layout_keys_[idx] = k;
+            }
         }
     }
     ++vlayout_calls_;
-    if (layout_valid_ && step0 == layout_step0_ && step1 == layout_step1_ &&
-        std::ranges::equal(keys, layout_keys_)) {
+    if (match) {
         return true;
     }
     ++vlayout_builds_;
@@ -2182,7 +2202,6 @@ bool Rasterizer::ReadVertexLayout(const GraphicsPipeline* pipeline,
     pipeline->GetVertexInputs(
         layout_attributes_, layout_bindings_, divisors,
         std::span<const AmdGpu::Buffer>{guest_buffers.data(), guest_buffers.size()}, step0, step1);
-    layout_keys_ = keys;
     layout_step0_ = step0;
     layout_step1_ = step1;
     layout_valid_ = true;
@@ -2190,7 +2209,7 @@ bool Rasterizer::ReadVertexLayout(const GraphicsPipeline* pipeline,
     return false;
 }
 
-void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_vertex_limit) {
     const auto& regs = liverpool->regs;
     VertexInputs<AmdGpu::Buffer> guest_buffers;
     const bool is_dyn = instance.IsVertexInputDynamicState();
@@ -2255,10 +2274,41 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
         }
     };
 
+    bool can_clamp_auto = auto_vertex_limit > 0;
+    if (can_clamp_auto) {
+        const auto& fetch = pipeline->GetFetchShader();
+        if (fetch.Empty() || fetch.attributes.size() != guest_buffers.size()) {
+            can_clamp_auto = false;
+        } else {
+            for (const auto& attrib : fetch.attributes) {
+                if (attrib.GetStepRate() != Shader::Gcn::VertexAttribute::InstanceIdType::None) {
+                    can_clamp_auto = false;
+                    break;
+                }
+            }
+        }
+    }
+    const auto clamped_size = [&](const AmdGpu::Buffer& buffer) -> u32 {
+        u32 bsize = buffer.GetSize();
+        if (can_clamp_auto && bsize > 0) {
+            const u32 stride = buffer.GetStride();
+            if (stride > 0) {
+                const u32 bpp = AmdGpu::NumBitsPerBlock(buffer.GetDataFmt());
+                const u64 elem_bytes = bpp > 0 ? ((u64{bpp} + 7ULL) >> 3) : u64{stride};
+                const u64 need = (u64{auto_vertex_limit} - 1ULL) * u64{stride} +
+                                 std::max<u64>(elem_bytes, stride);
+                if (need < bsize) {
+                    bsize = static_cast<u32>(need);
+                }
+            }
+        }
+        return bsize;
+    };
+
     // Deduplicate subset intervals inline before sorting/merging in-place.
     VertexInputs<BufferRange> ranges{};
     for (const auto& buffer : guest_buffers) {
-        const u32 bsize = buffer.GetSize();
+        const u32 bsize = clamped_size(buffer);
         if (buffer.base_address == 0 || bsize == 0) {
             continue;
         }
@@ -2328,7 +2378,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
     VertexInputs<vk::DeviceSize> host_strides;
     size_t last_range = 0;
     for (const auto& buffer : guest_buffers) {
-        const u32 bsize = buffer.GetSize();
+        const u32 bsize = clamped_size(buffer);
         if (buffer.base_address != 0 && bsize > 0) {
             const BufferRange* found = nullptr;
             if (ranges.size() == 1) {
@@ -2775,7 +2825,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     // A hold already armed by the draw or the packet run makes this scope a
     // non-owner, so the flag is tested before constructing it.
     std::optional<Core::MemoryManager::GuestCopyScope> copy_scope;
-    if (batch_copy_lock_ && !Core::MemoryManager::tls_in_guest_copy_scope) {
+    if (batch_copy_lock_ && !run_copy_hold_ && !Core::MemoryManager::tls_in_guest_copy_scope) {
         copy_scope.emplace(memory);
     }
 

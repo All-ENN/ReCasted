@@ -162,7 +162,7 @@ private:
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
     bool BindResources(const Pipeline* pipeline);
 
-    void BindVertexBuffers(const GraphicsPipeline* pipeline);
+    void BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_vertex_limit = 0);
     void BindIndexBuffer(u32 index_offset = 0, bool is_indirect = false);
 
     void ResetBindings(bool is_compute);
@@ -218,7 +218,8 @@ private:
     }
     BeginRenderingCache br_cache_{};
     bool br_readback_gate_{}; // readbackLinearImages snapshot: cache off when set
-    bool batch_copy_lock_{};  // settings snapshot, read at draw rate
+    bool batch_copy_lock_{};
+    bool clamp_auto_vtx_{};  // settings snapshot, read at draw rate
     // Interval flush: a readback fence otherwise waits on the whole body
     // recorded since the last submit. Boot-latched; 0 = off.
     u32 flush_draw_interval_{};

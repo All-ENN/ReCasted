@@ -7,6 +7,10 @@
 #include <numeric>
 #include <utility>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "common/adaptive_mutex.h"
 #include "common/cpu_pause.h"
 #include "common/types.h"
@@ -16,7 +20,21 @@
 
 namespace VideoCore {
 
-#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#ifdef _WIN32
+struct WinSrwLock {
+    SRWLOCK inner_ = SRWLOCK_INIT;
+    void lock() noexcept {
+        AcquireSRWLockExclusive(&inner_);
+    }
+    bool try_lock() noexcept {
+        return TryAcquireSRWLockExclusive(&inner_) != 0;
+    }
+    void unlock() noexcept {
+        ReleaseSRWLockExclusive(&inner_);
+    }
+};
+using LockType = WinSrwLock;
+#elif defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP)
 using LockType = Common::AdaptiveMutex;
 #else
 using LockType = std::mutex;
