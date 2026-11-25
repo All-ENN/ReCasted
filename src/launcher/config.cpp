@@ -193,6 +193,7 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             const auto& ex = j["experimental"];
             if (ex.contains("occlude_all")) cfg.experimental.occlude_all = ex["occlude_all"].get<bool>();
             if (ex.contains("red_zone")) cfg.experimental.red_zone = ex["red_zone"].get<bool>();
+            if (ex.contains("sync_readbacks")) cfg.experimental.sync_readbacks = ex["sync_readbacks"].get<bool>();
         }
 
         if (j.contains("audio")) {
@@ -276,7 +277,8 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
 
         j["experimental"] = {
             {"occlude_all", experimental.occlude_all},
-            {"red_zone", experimental.red_zone}
+            {"red_zone", experimental.red_zone},
+            {"sync_readbacks", experimental.sync_readbacks}
         };
 
         j["language"] = language;

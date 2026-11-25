@@ -1067,6 +1067,9 @@ bool LauncherUI::LaunchGame() {
     if (config_.experimental.red_zone) {
         process_manager_.AppendLog("[" + t + "] [Environment] RC_RED_ZONE=1 (AOT Red Zone trampolines enabled for Intel 11th+ Gen)");
     }
+    if (config_.experimental.sync_readbacks) {
+        process_manager_.AppendLog("[" + t + "] [Environment] RC_READBACK_LINEAR_ASYNC=0 (Synchronous linear readbacks enabled)");
+    }
 
     // Execute game binary
     if (!process_manager_.Launch(config_, app_dir_, &err)) {
@@ -1593,6 +1596,12 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::TableSetColumnIndex(1);
         RenderSettingRowCheckbox("Red Zone AOT Protection", "Sets RC_RED_ZONE=1 (trampolines for Intel 11th+ Gen XSTATE crashes; keep disabled for max FPS)",
                                  "##RedZoneAot", &config_.experimental.red_zone, nullptr, &changed);
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        RenderSettingRowCheckbox("Synchronous Readbacks",
+                                 "Sets RC_READBACK_LINEAR_ASYNC=0 (may fix visual bugs, but heavily reduces performance)",
+                                 "##SyncReadbacks", &config_.experimental.sync_readbacks, nullptr, &changed);
         ImGui::EndTable();
     }
     ImGui::PopStyleVar();
@@ -1625,6 +1634,7 @@ bool LauncherUI::IsSettingActive(const std::string& key) const {
     if (key == "fullscreen") return config_.graphics.fullscreen;
     if (key == "occlude_all") return config_.experimental.occlude_all;
     if (key == "red_zone") return config_.experimental.red_zone;
+    if (key == "sync_readbacks") return config_.experimental.sync_readbacks;
     return false;
 }
 
@@ -1648,6 +1658,7 @@ std::string LauncherUI::GetSettingDisplayName(const std::string& key) const {
     if (key == "fullscreen") return "Fullscreen Mode";
     if (key == "occlude_all") return "Occlude All Lights";
     if (key == "red_zone") return "Red Zone AOT Protection";
+    if (key == "sync_readbacks") return "Synchronous Readbacks";
     return key;
 }
 
@@ -3207,6 +3218,12 @@ void LauncherUI::RenderManualEditTab() {
             config_.experimental.red_zone ? "Active (Intel 11th+ Gen)" : "Disabled (Default, Fast)",
             "Environment Variable", false,
             config_.experimental.red_zone ? "RC_RED_ZONE=1" : "(Default disabled: 0)");
+
+        // 14. Experimental Synchronous Linear Readbacks
+        Row("Synchronous Readbacks",
+            config_.experimental.sync_readbacks ? "Active (RC_READBACK_LINEAR_ASYNC=0)" : "Disabled (Default Async, Fast)",
+            "Environment Variable", false,
+            config_.experimental.sync_readbacks ? "RC_READBACK_LINEAR_ASYNC=0" : "(Default async: 1)");
 
         ImGui::EndTable();
     }

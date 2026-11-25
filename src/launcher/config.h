@@ -58,6 +58,7 @@ struct AudioConfig {
 struct ExperimentalConfig {
     bool occlude_all = false;                  // RC_OCCLUDE_ALL (freezes ZpassDone occlusion counter)
     bool red_zone = false;                     // RC_RED_ZONE (AOT Red Zone trampolines for Intel 11th+ Gen XSTATE)
+    bool sync_readbacks = false;               // RC_READBACK_LINEAR_ASYNC=0 (synchronous linear readbacks)
 };
 
 struct ManualOverrideConfig {
