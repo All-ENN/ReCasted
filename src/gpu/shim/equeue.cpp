@@ -21,6 +21,7 @@
 #include "core/libraries/kernel/posix_error.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
+#include "video_core/perf_stats.h"
 
 namespace Libraries::Kernel {
 
@@ -304,6 +305,7 @@ int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros)
             if (count > 0)
                 return count;
         }
+        VideoCore::g_perf_stats.equeue_small_yields.fetch_add(1, std::memory_order_relaxed);
         std::this_thread::yield();
     } while (curr_clock < wait_end_us);
 
@@ -489,6 +491,26 @@ void ReportEqueueWaits(double frames) {
     }
     std::printf("\n");
     equeue_wait_stats.clear();
+}
+
+std::string DrainEqueuePerfSummary() {
+    std::scoped_lock lk{equeue_wait_mutex};
+    if (equeue_wait_stats.empty()) {
+        return "none";
+    }
+    std::sort(equeue_wait_stats.begin(), equeue_wait_stats.end(),
+              [](const auto& a, const auto& b) { return a.ns > b.ns; });
+    std::string out;
+    const size_t n = std::min<std::size_t>(equeue_wait_stats.size(), 4);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& s = equeue_wait_stats[i];
+        if (!out.empty()) {
+            out += ";";
+        }
+        out += fmt::format("{}:{}/{}ms(ev={})", s.name, s.waits, s.ns / 1'000'000ULL, s.events);
+    }
+    equeue_wait_stats.clear();
+    return out;
 }
 
 int PS4_SYSV_ABI sceKernelWaitEqueue(OrbisKernelEqueue eq, OrbisKernelEvent* ev, int num, int* out,

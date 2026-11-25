@@ -6,6 +6,7 @@
 #include <xxhash.h>
 
 #include "common/alignment.h"
+#include "common/rdtsc.h"
 #include "common/scope_exit.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -17,6 +18,7 @@
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/buffer_cache/stream_copy_lane.h"
+#include "video_core/perf_stats.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -126,6 +128,11 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     }
     clean_sync_peek = EmulatorSettings.IsCleanSyncPeek();
     stream_threshold = EmulatorSettings.GetStreamThreshold();
+    const u64 uniform_align = instance.UniformMinAlignment();
+    ASSERT(uniform_align == 0 || (uniform_align & (uniform_align - 1)) == 0);
+    stream_lane_enabled_ =
+        EmulatorSettings.GetStreamCopyWorkers() != 0 && stream_buffer.is_coherent;
+    stream_lane_min_bytes_ = EmulatorSettings.GetStreamCopyMinBytes();
     readback_offload = EmulatorSettings.IsReadbackOffload();
     readback_window_size = EmulatorSettings.GetReadbackWindow();
     if (readback_window_size > 0) {
@@ -145,6 +152,18 @@ void BufferCache::TickFrame() {
 }
 
 void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
+    VAddr guard_addr = device_addr;
+    u64 guard_size = size;
+    if (size <= 8 && size > 0) {
+        const u64 window = EmulatorSettings.GetFaultWindow();
+        if (window > BYTES_PER_PAGE) {
+            const VAddr window_start = Common::AlignDown(device_addr, window);
+            const VAddr orig_end = device_addr + size;
+            guard_addr = std::min(device_addr, window_start);
+            guard_size = std::max(orig_end, window_start + window) - guard_addr;
+        }
+    }
+    CleanMutationGuard guard{clean_epochs_, guard_addr, guard_size};
     memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
         ReadMemory(device_addr, size, true, false, assume_locks);
     });
@@ -163,12 +182,17 @@ void BufferCache::ExtendWriteFault(VAddr device_addr) {
 }
 
 void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is_write) {
+    std::optional<CleanMutationGuard> guard;
+    if (is_write) {
+        guard.emplace(clean_epochs_, device_addr, size);
+    }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, is_write);
     gpu_modified_ranges.Subtract(device_addr, size);
 }
 
 void BufferCache::DropGpuModified(VAddr device_addr, u64 size) {
     const auto drop = [this, device_addr, size] {
+        CleanMutationGuard guard{clean_epochs_, device_addr, size};
         gpu_modified_ranges.Subtract(device_addr, size);
         memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
         memory_tracker->MarkRegionAsCpuModified(device_addr, size);
@@ -197,6 +221,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             });
 
             if (page_gpu_bytes == 0) {
+                CleanMutationGuard guard{clean_epochs_, page_begin, page_len};
                 memory_tracker->UnmarkRegionAsGpuModified(page_begin, page_len, false);
                 memory_tracker->MarkRegionAsCpuModified(device_addr, size);
                 return;
@@ -222,7 +247,11 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     if (assume_locks) {
         flush_request();
     } else {
+        g_perf_stats.dlbuf_sync_cnt.fetch_add(1, std::memory_order_relaxed);
+        const u64 t0 = Common::FencedRDTSC();
         liverpool->SendCommand<true>(std::move(flush_request));
+        g_perf_stats.dlbuf_sync_ticks.fetch_add(Common::FencedRDTSC() - t0,
+                                                std::memory_order_relaxed);
     }
 }
 
@@ -262,6 +291,10 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     const VAddr arena_base = arena->cpu_addr;
     const u64 total_size_bytes = CollectDownloads(arena, device_addr, size, copies);
     if (total_size_bytes == 0) {
+        std::optional<CleanMutationGuard> guard;
+        if (is_write) {
+            guard.emplace(clean_epochs_, device_addr, size);
+        }
         memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
@@ -284,9 +317,15 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                                     copy.size);
         }
         Skipcache::Framework::Instance().BumpMemGen();
-        memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
-        if (is_write) {
-            memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+        {
+            std::optional<CleanMutationGuard> guard;
+            if (is_write) {
+                guard.emplace(clean_epochs_, device_addr, size);
+            }
+            memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+            if (is_write) {
+                memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+            }
         }
 
         if (async) {
@@ -332,14 +371,25 @@ bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
     u32 attempts = 0;
     while (attempts < 2) {
         Readback job{.window = window};
+        const u64 s0 = Common::FencedRDTSC();
         liverpool->SendCommand<true>([this, &job] { RecordReadback(job); });
+        g_perf_stats.dlbuf_off_send_ticks.fetch_add(Common::FencedRDTSC() - s0,
+                                                    std::memory_order_relaxed);
         if (job.busy) {
+            g_perf_stats.dlbuf_off_busy_cnt.fetch_add(1, std::memory_order_relaxed);
+            const u64 w0 = Common::FencedRDTSC();
             std::unique_lock lk{readback_mutex};
             readback_cv.wait(lk, [&] { return !IsReadbackPending(window, win_size); });
+            g_perf_stats.dlbuf_off_wait_ticks.fetch_add(Common::FencedRDTSC() - w0,
+                                                        std::memory_order_relaxed);
         } else {
             ++attempts;
             if (!job.copies.empty()) {
+                g_perf_stats.dlbuf_off_cnt.fetch_add(1, std::memory_order_relaxed);
+                const u64 w0 = Common::FencedRDTSC();
                 scheduler.GetWorkSemaphore()->Wait(job.tick);
+                g_perf_stats.dlbuf_off_wait_ticks.fetch_add(Common::FencedRDTSC() - w0,
+                                                            std::memory_order_relaxed);
                 FinishReadback(job);
             } else {
                 memory_tracker->UnmarkRegionAsGpuModified(window, win_size, false);
@@ -348,6 +398,7 @@ bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
         bool resolved = true;
         if (is_write) {
             // Marks the range CPU modified if it is GPU clean.
+            CleanMutationGuard guard{clean_epochs_, device_addr, size};
             memory_tracker->InvalidateRegion(device_addr, size, [&resolved] { resolved = false; });
         } else {
             resolved = !memory_tracker->IsRegionGpuModified(device_addr, size);
@@ -385,7 +436,7 @@ void BufferCache::RecordReadback(Readback& job) {
     job.write_seq = memory_tracker->GpuWriteSeq(job.window, win_size);
     runtime.CopyBuffer(arena, job.staging.buffer, job.copies);
     job.tick = scheduler.CurrentTick();
-    scheduler.Flush();
+    scheduler.Flush(Vulkan::Scheduler::FlushReason::Readback);
     std::scoped_lock lk{readback_mutex};
     pending_readbacks.push_back(job.window);
 }
@@ -432,18 +483,87 @@ void BufferCache::MergeReadbackReturns() {
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         ObtainBufferFlags flags) {
+    CpFrameProfile* const prof = obtain_prof_;
+    const u64 t0 = prof ? Common::FencedRDTSC() : 0;
     const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
     const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
     const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer);
+    u64 memo_b0 = 0;
+    size_t memo_nb = 0;
+    bool memo_super = false;
+    if (size > 0) {
+        const u64 f0 = device_addr >> kCleanEpochShift;
+        const u64 f1 = (device_addr + size - 1) >> kCleanEpochShift;
+        if (f1 - f0 + 1 <= kCleanMemoMaxBuckets) {
+            memo_b0 = f0;
+            memo_nb = static_cast<size_t>(f1 - f0 + 1);
+        } else {
+            const u64 s0 = device_addr >> kCleanSuperShift;
+            const u64 s1 = (device_addr + size - 1) >> kCleanSuperShift;
+            if (s1 - s0 + 1 <= kCleanSuperMaxBuckets) {
+                memo_b0 = s0;
+                memo_nb = static_cast<size_t>(s1 - s0 + 1);
+                memo_super = true;
+            }
+        }
+    }
+    const bool allow_arena_memo =
+        !is_written && (skip_stream_buffer || size > stream_threshold) && memo_nb > 0;
+    const u32 req_texel_epoch =
+        (allow_arena_memo && is_texel_buffer)
+            ? texture_cache.ReadTexelAliasEpoch(memo_b0, memo_nb, memo_super)
+            : 0;
+    u64 arena_epoch = 0;
+    size_t memo_set = 0;
+    if (allow_arena_memo) {
+        arena_epoch = ReadCleanBucketEpoch(memo_b0, memo_nb, memo_super);
+        if (arena_epoch != 0) {
+            memo_set = ((device_addr >> 4) ^ (device_addr >> 16) ^ (device_addr >> 28) ^ size) &
+                       (kCleanArenaSets - 1);
+            const size_t base = memo_set * kCleanArenaWays;
+            for (size_t w = 0; w < kCleanArenaWays; ++w) {
+                const auto& e = clean_arena_memo_[base + w];
+                if (e.epoch == arena_epoch && e.texel_epoch == req_texel_epoch &&
+                    e.addr == device_addr && e.size == size) {
+                    if (prof) [[unlikely]] {
+                        ++prof->obt_arena_cnt;
+                        ++prof->obt_arena_hit;
+                        prof->obt_arena_ticks += Common::FencedRDTSC() - t0;
+                    }
+                    return {e.arena, e.offset};
+                }
+            }
+        }
+    }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && !skip_stream_buffer && size <= stream_threshold &&
         !IsRegionGpuModified(device_addr, size)) {
-        if (const auto lane_offset = StreamViaLane(device_addr, size)) {
-            return {&stream_buffer, *lane_offset};
+        if (stream_lane_enabled_ && size >= stream_lane_min_bytes_) {
+            if (const auto lane_offset = StreamViaLane(device_addr, size)) {
+                if (prof) [[unlikely]] {
+                    ++prof->obt_lane_cnt;
+                    prof->obt_lane_bytes += size;
+                    prof->obt_lane_ticks += Common::FencedRDTSC() - t0;
+                }
+                return {&stream_buffer, *lane_offset};
+            }
         }
-        const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
-        memory->CopySparseMemory(device_addr, data, size);
-        stream_buffer.Commit();
+        const u64 uniform_align = instance.UniformMinAlignment();
+        const u64 tick = scheduler.CurrentTick();
+        u8* data = nullptr;
+        u64 offset = 0;
+        if (stream_buffer.TryFastReserveCommitPow2(size, uniform_align, tick, data, offset)) {
+            memory->CopySparseMemory(device_addr, data, size);
+        } else {
+            std::tie(data, offset) = stream_buffer.Map(size, uniform_align);
+            memory->CopySparseMemory(device_addr, data, size);
+            stream_buffer.Commit();
+        }
+        if (prof) [[unlikely]] {
+            ++prof->obt_inl_cnt;
+            prof->obt_inl_bytes += size;
+            prof->obt_inl_ticks += Common::FencedRDTSC() - t0;
+        }
         return {&stream_buffer, offset};
     }
     const u64 first_block = device_addr >> block_shift;
@@ -453,11 +573,52 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     if (is_written) {
         texture_cache.MarkAsMaybeGpuDirty(device_addr, size);
     }
-    SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
+    u64 uploaded_bytes = 0;
+    const bool synced_from_image = SynchronizeMemory(arena, device_addr, size, is_written,
+                                                     is_texel_buffer, prof ? &uploaded_bytes : nullptr);
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
     }
-    return {arena, arena->Offset(device_addr)};
+    const u64 arena_offset = arena->Offset(device_addr);
+    const bool texel_clear =
+        !is_texel_buffer ||
+        (allow_arena_memo &&
+         req_texel_epoch == texture_cache.ReadTexelAliasEpoch(memo_b0, memo_nb, memo_super) &&
+         texture_cache.IsRangeClearOfImagesAndMeta(device_addr, size));
+    if (allow_arena_memo && arena_epoch != 0 && !synced_from_image && texel_clear &&
+        ReadCleanBucketEpoch(memo_b0, memo_nb, memo_super) == arena_epoch) {
+        const size_t way = (clean_arena_rr_[memo_set]++ & (kCleanArenaWays - 1));
+        clean_arena_memo_[memo_set * kCleanArenaWays + way] = CleanArenaEntry{
+            .addr = device_addr,
+            .epoch = arena_epoch,
+            .arena = arena,
+            .offset = arena_offset,
+            .size = size,
+            .texel_epoch = req_texel_epoch,
+        };
+    }
+    if (prof) [[unlikely]] {
+        ++prof->obt_arena_cnt;
+        if (uploaded_bytes == 0) {
+            ++prof->obt_arena_clean;
+            if (is_written) {
+                ++prof->obt_cln_wr;
+            } else if (!skip_stream_buffer && size <= stream_threshold) {
+                ++prof->obt_cln_small;
+            } else if (memo_nb == 0) {
+                ++prof->obt_cln_big;
+            } else if (is_texel_buffer && (synced_from_image || !texel_clear)) {
+                ++prof->obt_cln_tex;
+            } else {
+                ++prof->obt_cln_cold;
+            }
+        } else {
+            ++prof->obt_arena_sync_cnt;
+            prof->obt_arena_sync_bytes += uploaded_bytes;
+        }
+        prof->obt_arena_ticks += Common::FencedRDTSC() - t0;
+    }
+    return {arena, arena_offset};
 }
 
 std::optional<u64> BufferCache::StreamViaLane(VAddr device_addr, u32 size) {
@@ -643,6 +804,12 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     for (u32 page = 0; page < (last_size >> ARENA_PAGE_BITS); ++page) {
         address_space[base_page + page] = new_arena;
     }
+    for (auto& bucket : clean_epochs_.fine) {
+        bucket.epoch.fetch_add(1, std::memory_order_release);
+    }
+    for (auto& bucket : clean_epochs_.super) {
+        bucket.epoch.fetch_add(1, std::memory_order_release);
+    }
     return new_arena;
 }
 
@@ -736,7 +903,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 }
 
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
-                                    bool is_written, bool is_texel_buffer) {
+                                    bool is_written, bool is_texel_buffer, u64* uploaded_bytes) {
     boost::container::small_vector<vk::BufferCopy, 4> copies;
     size_t total_size_bytes{};
     // A read-only bind over pages without a CPU write uploads nothing and moves no page state.
@@ -788,6 +955,9 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
                                std::span{&copies[batch_start], copy_idx - batch_start});
             batch_start = copy_idx;
         }
+    }
+    if (uploaded_bytes) {
+        *uploaded_bytes = total_size_bytes;
     }
     if (is_texel_buffer && !is_written) {
         return SynchronizeMemoryFromImage(arena, device_addr, size);

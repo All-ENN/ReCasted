@@ -8,6 +8,7 @@
 #include "common/cpu_pause.h"
 #include "common/debug.h"
 #include "common/polyfill_thread.h"
+#include "common/rdtsc.h"
 #include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -19,6 +20,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/buffer_cache/region_manager.h"
 #include "video_core/buffer_cache/stream_copy_lane.h"
+#include "video_core/perf_stats.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -356,11 +358,14 @@ void Liverpool::Process(std::stop_token stoken) {
 
     while (!stoken.stop_requested()) {
         {
+            const u64 sleep_t0 = Common::FencedRDTSC();
             std::unique_lock lk{submit_mutex};
             is_processing = false;
             idle_cv.notify_all();
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
+            VideoCore::g_perf_stats.cp_sleep_ticks.fetch_add(Common::FencedRDTSC() - sleep_t0,
+                                                             std::memory_order_relaxed);
             is_processing = !stoken.stop_requested();
         }
         if (stoken.stop_requested()) {
@@ -369,8 +374,10 @@ void Liverpool::Process(std::stop_token stoken) {
 
         VideoCore::StartCapture();
 
+        const u64 active_t0 = Common::FencedRDTSC();
         curr_qid = -1;
         u32 yield_streak = 0;
+        u64 poll_spins = 0;
 
         while (num_submits || num_commands) {
             bool made_progress = false;
@@ -386,6 +393,11 @@ void Liverpool::Process(std::stop_token stoken) {
 
             if (!queue.active_task) {
                 if (queue.pending_submits.load(std::memory_order_relaxed) == 0) {
+                    ++poll_spins;
+                    if ((poll_spins & 255u) == 0) {
+                        VideoCore::g_perf_stats.cp_poll_spins.fetch_add(256,
+                                                                        std::memory_order_relaxed);
+                    }
                     if (++yield_streak >= mapped_cnt) {
                         Common::CpuPause();
                     }
@@ -425,6 +437,11 @@ void Liverpool::Process(std::stop_token stoken) {
             if (made_progress) {
                 yield_streak = 0;
             } else {
+                ++poll_spins;
+                if ((poll_spins & 255u) == 0) {
+                    VideoCore::g_perf_stats.cp_poll_spins.fetch_add(256,
+                                                                    std::memory_order_relaxed);
+                }
                 if (++yield_streak >= mapped_cnt) {
                     if (yield_streak < mapped_cnt * 32) {
                         Common::CpuPause();
@@ -437,6 +454,11 @@ void Liverpool::Process(std::stop_token stoken) {
             }
         }
 
+        if (poll_spins & 255u) {
+            VideoCore::g_perf_stats.cp_poll_spins.fetch_add(poll_spins & 255u,
+                                                            std::memory_order_relaxed);
+        }
+
         if (submit_done) {
             VideoCore::EndCapture();
             if (rasterizer) {
@@ -444,11 +466,13 @@ void Liverpool::Process(std::stop_token stoken) {
                 if (EmulatorSettings.IsSyncSubmit()) {
                     rasterizer->Finish();
                 } else {
-                    rasterizer->Flush();
+                    rasterizer->Flush(Vulkan::Scheduler::FlushReason::EndFrame);
                 }
             }
             submit_done = false;
         }
+        VideoCore::g_perf_stats.cp_active_ticks.fetch_add(Common::FencedRDTSC() - active_t0,
+                                                          std::memory_order_relaxed);
 
         if (num_submits.load(std::memory_order_relaxed) == 0) {
             VideoCore::StreamCopyLane::Instance().DrainProducer();
@@ -1353,14 +1377,29 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 Common::CpuPause();
             }
 
-            while (!wait_reg_mem->Test(regs.reg_array)) {
-                if (is_vo_label &&
-                    (num_submits.load(std::memory_order_relaxed) <= 1) &&
-                    (num_commands.load(std::memory_order_relaxed) == 0)) {
-                    vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
-                    break;
+            if (!wait_reg_mem->Test(regs.reg_array)) {
+                const u64 w0 = Common::FencedRDTSC();
+                bool slept_vo = false;
+                while (!wait_reg_mem->Test(regs.reg_array)) {
+                    if (is_vo_label &&
+                        (num_submits.load(std::memory_order_relaxed) <= 1) &&
+                        (num_commands.load(std::memory_order_relaxed) == 0)) {
+                        const u64 vo0 = Common::FencedRDTSC();
+                        vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
+                        VideoCore::g_perf_stats.cp_volabel_cnt.fetch_add(1,
+                                                                         std::memory_order_relaxed);
+                        VideoCore::g_perf_stats.cp_volabel_ticks.fetch_add(
+                            Common::FencedRDTSC() - vo0, std::memory_order_relaxed);
+                        slept_vo = true;
+                        break;
+                    }
+                    YIELD_GFX();
                 }
-                YIELD_GFX();
+                if (!slept_vo) {
+                    VideoCore::g_perf_stats.cp_wait_cnt.fetch_add(1, std::memory_order_relaxed);
+                    VideoCore::g_perf_stats.cp_wait_ticks.fetch_add(Common::FencedRDTSC() - w0,
+                                                                    std::memory_order_relaxed);
+                }
             }
             break;
         }

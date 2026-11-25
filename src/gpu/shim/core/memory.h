@@ -12,6 +12,8 @@
 extern "C" {
 int runtime_memory_direct_phys(uintptr_t address, uint64_t *phys, uintptr_t *end);
 void* runtime_memory_backing_pointer(uint64_t phys);
+void runtime_memory_copy_lock(void);
+void runtime_memory_copy_unlock(void);
 }
 
 namespace Vulkan { class Rasterizer; }
@@ -37,10 +39,23 @@ public:
 
     class GuestCopyScope {
     public:
-        explicit GuestCopyScope(MemoryManager*) {}
-        ~GuestCopyScope() {}
+        explicit GuestCopyScope(MemoryManager*) noexcept : was_active_{tls_in_guest_copy_scope} {
+            if (!was_active_) {
+                runtime_memory_copy_lock();
+                tls_in_guest_copy_scope = true;
+            }
+        }
+        ~GuestCopyScope() noexcept {
+            if (!was_active_) {
+                tls_in_guest_copy_scope = false;
+                runtime_memory_copy_unlock();
+            }
+        }
         GuestCopyScope(const GuestCopyScope&) = delete;
         GuestCopyScope& operator=(const GuestCopyScope&) = delete;
+
+    private:
+        bool was_active_{};
     };
 
     static inline thread_local bool tls_in_guest_copy_scope = false;
@@ -52,18 +67,26 @@ public:
 
     u32 ResolveBackingSpans(VAddr virtual_addr, u64 size, BackingSpan* out, u32 max_spans,
                             bool open_push_window) {
+        (void)open_push_window;
         if (!max_spans || !size) return 0;
-        uint64_t phys = 0;
-        uintptr_t end = 0;
-        if (runtime_memory_direct_phys(virtual_addr, &phys, &end)) {
-            void* ptr = runtime_memory_backing_pointer(phys);
-            if (ptr) {
-                u64 span_size = std::min<u64>(size, end - virtual_addr);
-                out[0] = BackingSpan{reinterpret_cast<const u8*>(ptr), span_size};
-                return 1;
+        u32 count = 0;
+        u64 rem = size;
+        VAddr at = virtual_addr;
+        while (rem > 0) {
+            if (count >= max_spans) return 0;
+            uint64_t phys = 0;
+            uintptr_t end = 0;
+            if (!runtime_memory_direct_phys(at, &phys, &end) || end <= at) {
+                return 0;
             }
+            void* ptr = runtime_memory_backing_pointer(phys);
+            if (!ptr) return 0;
+            const u64 span_size = std::min<u64>(rem, end - at);
+            out[count++] = BackingSpan{reinterpret_cast<const u8*>(ptr), span_size};
+            at += span_size;
+            rem -= span_size;
         }
-        return 0;
+        return count;
     }
 
     static inline void (*s_unmap_drain)() = nullptr;

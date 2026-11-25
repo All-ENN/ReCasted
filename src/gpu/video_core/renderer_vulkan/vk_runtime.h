@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <boost/container/small_vector.hpp>
 #include "common/interval_set.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
@@ -43,6 +45,19 @@ public:
     /// then leave it out.
     void SetUntrackedBuffer(const VideoCore::Buffer* buffer) {
         untracked_buffer = buffer;
+    }
+
+    const VideoCore::Buffer* GetUntrackedBuffer() const noexcept {
+        return untracked_buffer;
+    }
+
+    static constexpr size_t kTexelAliasShift = 18;
+    static constexpr size_t kTexelAliasBuckets = 1024;
+    static constexpr size_t kTexelSuperShift = 25;
+    static constexpr size_t kTexelSuperBuckets = 256;
+    void SetTexelAliasBuckets(std::atomic<u32>* buckets, std::atomic<u32>* super_buckets) noexcept {
+        texel_alias_buckets_ = buckets;
+        texel_super_buckets_ = super_buckets;
     }
 
     /// stream_barrier_skip telemetry: accesses of the untracked buffer left unrecorded.
@@ -88,33 +103,79 @@ public:
                       vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access);
 
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
-                          bool check_read_access = false);
+                          bool check_read_access, vk::PipelineStageFlags2 dst_stage,
+                          vk::AccessFlags2 dst_access);
+
+    /// Barriers any unconsumed GPU buffer writes for shaders reading via BDA (uses_dma).
+    bool BarrierPendingBufferWrites(vk::PipelineStageFlags2 dst_stage,
+                                    vk::AccessFlags2 dst_access);
 
     void FlushBarriers();
 
+    /// Flushes remaining barriers at command buffer submission boundary and resets per-cmdbuf state.
+    void FlushOnSubmit();
+
 private:
+    struct WriteSpan {
+        u64 start{};
+        u64 end{};
+        vk::PipelineStageFlags2 src_stage{};
+        vk::AccessFlags2 src_access{};
+        vk::PipelineStageFlags2 vis_stage{};
+        vk::AccessFlags2 vis_access{};
+    };
+
+    struct PendingBufferBarrier {
+        const VideoCore::Buffer* handle{};
+        u64 offset{};
+        u64 size{};
+        vk::PipelineStageFlags2 src_stage{};
+        vk::AccessFlags2 src_access{};
+        vk::PipelineStageFlags2 dst_stage{};
+        vk::AccessFlags2 dst_access{};
+        bool clears_write{};
+        bool clears_read{};
+    };
+
+    struct BufferBarriers {
+        const VideoCore::Buffer* handle{};
+        using AccessList = IntervalList<Interval>;
+        AccessList read_ranges;
+        vk::PipelineStageFlags2 read_stages{};
+        boost::container::small_vector<WriteSpan, 16> writes;
+    };
+
+    BufferBarriers* FindResource(const VideoCore::Buffer* handle);
     void MakeCurrent(const VideoCore::Buffer* handle);
+    void AddPendingBarrier(const PendingBufferBarrier& barrier);
+    void ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_new_write,
+                           vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);
+    void FinishImageGpuUpdate(VideoCore::Image* dst, VideoCore::ImageFlagBits add_flags,
+                              bool lock_mutex = false);
 
 private:
     const Instance& instance;
     Scheduler& scheduler;
     std::unique_ptr<VideoCore::BlitHelper> blit_helper;
     StagingBufferPool staging_pool;
-    struct BufferBarriers {
-        const VideoCore::Buffer* handle;
-        using AccessList = IntervalList<Interval>;
-        AccessList read_ranges;
-        AccessList write_ranges;
-    };
     BufferBarriers* resource{};
     std::vector<BufferBarriers> resources;
+    boost::container::small_vector<PendingBufferBarrier, 16> pending_buffer_barriers;
     VideoCore::Image::Barriers image_barriers;
-    vk::MemoryBarrier2 memory_barrier{};
+    bool pending_dma_active_{};
+    vk::PipelineStageFlags2 pending_dma_src_stage_{};
+    vk::AccessFlags2 pending_dma_src_access_{};
+    vk::PipelineStageFlags2 pending_dma_dst_stage_{};
+    vk::AccessFlags2 pending_dma_dst_access_{};
+    u64 active_write_spans_{};
+    u64 active_read_resources_{};
     bool covered_range_skip{};
     u64 barrier_adds{};
     u64 barrier_skips{};
     const VideoCore::Buffer* untracked_buffer{};
     u64 untracked_skips{};
+    std::atomic<u32>* texel_alias_buckets_{nullptr};
+    std::atomic<u32>* texel_super_buckets_{nullptr};
 };
 
 } // namespace Vulkan

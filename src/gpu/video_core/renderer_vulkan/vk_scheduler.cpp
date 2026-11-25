@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/rdtsc.h"
@@ -49,6 +50,12 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     EndRendering();
     is_rendering = true;
     render_state = new_state;
+
+    if (gpu_prof_active_) [[unlikely]] {
+        const u32 extra = (static_cast<u32>(render_state.width) << 16) |
+                          static_cast<u32>(render_state.height);
+        prof_active_rp_ = ProfOpenZone(GpuProfKind::RenderPass, 0, extra);
+    }
 
     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
     for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
@@ -103,6 +110,10 @@ void Scheduler::EndRendering() {
     }
     is_rendering = false;
     CommandBuffer().endRendering();
+    if (prof_active_rp_ != kInvalidProfZone) [[unlikely]] {
+        ProfCloseZone(prof_active_rp_);
+        prof_active_rp_ = kInvalidProfZone;
+    }
 }
 
 vk::CommandBuffer Scheduler::UploadCommandBuffer() {
@@ -118,21 +129,333 @@ vk::CommandBuffer Scheduler::UploadCommandBuffer() {
     return upload_cmdbuf;
 }
 
-void Scheduler::Flush(SubmitInfo& info) {
-    // When flushing, we only send data to the driver; no waiting is necessary.
-    SubmitExecution(info);
+void Scheduler::EnableTimestamps() {
+    if (ts_enabled_ || instance.GetTimestampValidBits() == 0 ||
+        instance.GetTimestampPeriod() <= 0.0f) {
+        return;
+    }
+    const vk::QueryPoolCreateInfo ci{
+        .queryType = vk::QueryType::eTimestamp,
+        .queryCount = kTsSlots * 2,
+    };
+    auto [res, pool] = instance.GetDevice().createQueryPoolUnique(ci);
+    if (res != vk::Result::eSuccess) {
+        LOG_WARNING(Render_Vulkan, "Failed to create timestamp query pool: {}",
+                    vk::to_string(res));
+        return;
+    }
+    ts_pool_ = std::move(pool);
+    ts_enabled_ = true;
+    const vk::QueryPoolCreateInfo prof_ci{
+        .queryType = vk::QueryType::eTimestamp,
+        .queryCount = kGpuProfQueries,
+    };
+    if (auto [pres, ppool] = instance.GetDevice().createQueryPoolUnique(prof_ci);
+        pres == vk::Result::eSuccess) {
+        prof_pool_ = std::move(ppool);
+        prof_zones_.reserve(1024);
+    }
+    if (!is_rendering && !sessions.empty()) {
+        BeginSessionTimestamp();
+    }
 }
 
-void Scheduler::Flush() {
+void Scheduler::DrainTimestamps() {
+    if (!ts_enabled_ || !ts_pool_) {
+        return;
+    }
+    const u32 valid_bits = instance.GetTimestampValidBits();
+    const u64 mask = valid_bits >= 64 ? ~0ULL : ((1ULL << valid_bits) - 1ULL);
+    const double period = static_cast<double>(instance.GetTimestampPeriod());
+    const vk::Device device = instance.GetDevice();
+    while (ts_head_ != ts_tail_) {
+        const u64 tick = ts_slots_[ts_head_].tick;
+        if (tick == 0 || !work_semaphore.IsFree(tick)) {
+            break;
+        }
+        std::array<u64, 2> stamps{};
+        const vk::Result res = device.getQueryPoolResults(
+            *ts_pool_, ts_head_ * 2, 2, sizeof(stamps), stamps.data(), sizeof(u64),
+            vk::QueryResultFlagBits::e64);
+        if (res == vk::Result::eNotReady) {
+            break;
+        }
+        if (res == vk::Result::eSuccess) {
+            const u64 delta = (stamps[1] - stamps[0]) & mask;
+            gpu_exec_ns_ += static_cast<u64>(static_cast<double>(delta) * period);
+            ++gpu_ts_ok_;
+        } else {
+            ++gpu_ts_drop_;
+        }
+        ts_slots_[ts_head_].tick = 0;
+        ts_head_ = (ts_head_ + 1) % kTsSlots;
+    }
+}
+
+void Scheduler::BeginSessionTimestamp() {
+    if (!ts_enabled_ || !ts_pool_ || active_ts_slot_ >= 0) {
+        return;
+    }
+    DrainTimestamps();
+    if ((ts_tail_ + 1) % kTsSlots == ts_head_) {
+        work_semaphore.Refresh();
+        DrainTimestamps();
+        if ((ts_tail_ + 1) % kTsSlots == ts_head_) {
+            ++gpu_ts_drop_;
+            return;
+        }
+    }
+    const u32 slot = ts_tail_;
+    ts_slots_[slot].tick = 0;
+    ts_tail_ = (ts_tail_ + 1) % kTsSlots;
+    active_ts_slot_ = static_cast<s32>(slot);
+    const vk::CommandBuffer cmdbuf = sessions.back().primary;
+    cmdbuf.resetQueryPool(*ts_pool_, slot * 2, 2);
+    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *ts_pool_, slot * 2);
+}
+
+Scheduler::PerfSnapshot Scheduler::DrainPerfStats() {
+    work_semaphore.Refresh();
+    DrainTimestamps();
+    PerfSnapshot out;
+    out.submits = std::exchange(submit_count_, 0);
+    out.flush_reasons = flush_reason_counts_;
+    flush_reason_counts_ = {};
+    out.submit_cpu_ticks = std::exchange(submit_cpu_ticks_, 0);
+    out.gpu_exec_ns = std::exchange(gpu_exec_ns_, 0);
+    out.gpu_ts_ok = std::exchange(gpu_ts_ok_, 0);
+    out.gpu_ts_drop = std::exchange(gpu_ts_drop_, 0);
+    return out;
+}
+
+void Scheduler::ProfStartFrame() {
+    if (!prof_pool_ || gpu_prof_active_ || gpu_prof_pending_ || sessions.empty()) {
+        return;
+    }
+    const vk::CommandBuffer cmdbuf = sessions.back().primary;
+    cmdbuf.resetQueryPool(*prof_pool_, 0, kGpuProfQueries);
+    prof_zones_.clear();
+    prof_next_q_ = 1;
+    prof_drops_ = 0;
+    prof_active_rp_ = kInvalidProfZone;
+    prof_frame_q_start_ = 0;
+    prof_frame_q_end_ = kGpuProfQueries - 1;
+    prof_end_tick_ = 0;
+    gpu_prof_active_ = true;
+    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *prof_pool_,
+                          prof_frame_q_start_);
+}
+
+void Scheduler::ProfEndFrame(u64 end_tick) {
+    if (!gpu_prof_active_) {
+        return;
+    }
+    EndRendering();
+    if (prof_pool_ && !sessions.empty()) {
+        sessions.back().primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+                                               *prof_pool_, prof_frame_q_end_);
+    }
+    gpu_prof_active_ = false;
+    gpu_prof_pending_ = true;
+    prof_end_tick_ = end_tick;
+}
+
+u32 Scheduler::ProfOpenZone(GpuProfKind kind, u64 hash, u32 extra) {
+    if (!gpu_prof_active_ || !prof_pool_ || sessions.empty()) {
+        return kInvalidProfZone;
+    }
+    if (prof_next_q_ + 2 > kGpuProfQueries - 1) {
+        ++prof_drops_;
+        return kInvalidProfZone;
+    }
+    const u32 q_start = prof_next_q_++;
+    const u32 idx = static_cast<u32>(prof_zones_.size());
+    prof_zones_.push_back(GpuProfZone{
+        .kind = kind,
+        .q_start = q_start,
+        .q_end = kInvalidProfZone,
+        .draws = 0,
+        .extra = extra,
+        .hash = hash,
+    });
+    sessions.back().primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *prof_pool_,
+                                           q_start);
+    return idx;
+}
+
+void Scheduler::ProfCloseZone(u32 zone_idx) {
+    if (zone_idx == kInvalidProfZone || zone_idx >= prof_zones_.size()) {
+        return;
+    }
+    auto& z = prof_zones_[zone_idx];
+    if (z.q_end != kInvalidProfZone || !prof_pool_ || sessions.empty()) {
+        return;
+    }
+    if (prof_next_q_ + 1 > kGpuProfQueries - 1) {
+        ++prof_drops_;
+        return;
+    }
+    const u32 q_end = prof_next_q_++;
+    z.q_end = q_end;
+    sessions.back().primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *prof_pool_,
+                                           q_end);
+}
+
+void Scheduler::ProfTagCurrentRenderPass(u64 ps_hash) {
+    if (!gpu_prof_active_ || prof_active_rp_ == kInvalidProfZone ||
+        prof_active_rp_ >= prof_zones_.size()) {
+        return;
+    }
+    auto& z = prof_zones_[prof_active_rp_];
+    if (z.draws == 0) {
+        z.hash = ps_hash;
+    }
+    ++z.draws;
+}
+
+bool Scheduler::TryCollectGpuProfile(GpuProfSummary& out) {
+    if (!gpu_prof_pending_ || !prof_pool_ || prof_end_tick_ == 0) {
+        return false;
+    }
+    if (!IsFree(prof_end_tick_)) {
+        return false;
+    }
+
+    const u32 n_zone_q = prof_next_q_;
+    std::array<u64, kGpuProfQueries> stamps{};
+    const vk::Device device = instance.GetDevice();
+    if (n_zone_q > 0) {
+        const vk::Result r1 = device.getQueryPoolResults(
+            *prof_pool_, 0, n_zone_q, n_zone_q * sizeof(u64), stamps.data(), sizeof(u64),
+            vk::QueryResultFlagBits::e64);
+        if (r1 == vk::Result::eNotReady) {
+            return false;
+        }
+        if (r1 != vk::Result::eSuccess) {
+            gpu_prof_pending_ = false;
+            return false;
+        }
+    }
+    u64 end_stamp = 0;
+    const vk::Result r2 = device.getQueryPoolResults(
+        *prof_pool_, prof_frame_q_end_, 1, sizeof(u64), &end_stamp, sizeof(u64),
+        vk::QueryResultFlagBits::e64);
+    if (r2 == vk::Result::eNotReady) {
+        return false;
+    }
+    if (r2 != vk::Result::eSuccess) {
+        gpu_prof_pending_ = false;
+        return false;
+    }
+    stamps[prof_frame_q_end_] = end_stamp;
+
+    const u32 valid_bits = instance.GetTimestampValidBits();
+    const u64 mask = valid_bits >= 64 ? ~0ULL : ((1ULL << valid_bits) - 1ULL);
+    const double ns_to_ms = static_cast<double>(instance.GetTimestampPeriod()) / 1'000'000.0;
+    const auto delta_ms = [&](u32 a, u32 b) -> double {
+        return static_cast<double>((stamps[b] - stamps[a]) & mask) * ns_to_ms;
+    };
+
+    out = {};
+    out.valid = true;
+    out.frame_ms = delta_ms(prof_frame_q_start_, prof_frame_q_end_);
+    out.drops = prof_drops_;
+
+    std::vector<GpuProfSummary::TopEntry> rp_agg;
+    std::vector<GpuProfSummary::TopEntry> cs_agg;
+    std::vector<GpuProfSummary::TopEntry> xfer_agg;
+    const auto add_agg = [](std::vector<GpuProfSummary::TopEntry>& vec, u64 hash, u32 w, u32 h,
+                            u32 draws, double ms) {
+        for (auto& e : vec) {
+            if (e.hash == hash && e.w == w && e.h == h) {
+                ++e.count;
+                e.draws += draws;
+                e.ms += ms;
+                return;
+            }
+        }
+        vec.push_back(GpuProfSummary::TopEntry{
+            .hash = hash,
+            .count = 1,
+            .draws = draws,
+            .w = w,
+            .h = h,
+            .ms = ms,
+        });
+    };
+
+    for (const auto& z : prof_zones_) {
+        if (z.q_start == kInvalidProfZone || z.q_end == kInvalidProfZone) {
+            continue;
+        }
+        const double ms = delta_ms(z.q_start, z.q_end);
+        switch (z.kind) {
+        case GpuProfKind::RenderPass: {
+            out.gfx_ms += ms;
+            ++out.rp_cnt;
+            const u32 w = z.extra >> 16;
+            const u32 h = z.extra & 0xFFFFu;
+            add_agg(rp_agg, z.hash, w, h, z.draws, ms);
+            break;
+        }
+        case GpuProfKind::Compute:
+            if (z.hash == 0xDE711EULL || z.hash == 0x711EULL) {
+                out.detile_ms += ms;
+                ++out.detile_cnt;
+            } else {
+                out.comp_ms += ms;
+                ++out.cs_cnt;
+                add_agg(cs_agg, z.hash, 0, 0, z.draws, ms);
+            }
+            break;
+        case GpuProfKind::Barrier:
+            out.bar_ms += ms;
+            ++out.bar_cnt;
+            break;
+        case GpuProfKind::Transfer: {
+            out.xfer_ms += ms;
+            ++out.xfer_cnt;
+            if (z.extra < out.xfer_sub_ms.size()) {
+                out.xfer_sub_ms[z.extra] += ms;
+                ++out.xfer_sub_cnt[z.extra];
+                out.xfer_sub_bytes[z.extra] += z.hash;
+            }
+            add_agg(xfer_agg, z.hash, z.extra, 0, 0, ms);
+            break;
+        }
+        }
+    }
+
+    auto copy_top = [](std::vector<GpuProfSummary::TopEntry>& agg,
+                       std::array<GpuProfSummary::TopEntry, 4>& dst) {
+        std::sort(agg.begin(), agg.end(), [](const auto& a, const auto& b) { return a.ms > b.ms; });
+        for (size_t i = 0; i < dst.size() && i < agg.size(); ++i) {
+            dst[i] = agg[i];
+        }
+    };
+    copy_top(rp_agg, out.top_rp);
+    copy_top(cs_agg, out.top_cs);
+    copy_top(xfer_agg, out.top_xfer);
+
+    gpu_prof_pending_ = false;
+    return true;
+}
+
+void Scheduler::Flush(SubmitInfo& info, FlushReason reason) {
+    // When flushing, we only send data to the driver; no waiting is necessary.
+    SubmitExecution(info, reason);
+}
+
+void Scheduler::Flush(FlushReason reason) {
     SubmitInfo info{};
-    Flush(info);
+    Flush(info, reason);
 }
 
 void Scheduler::Finish() {
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
     SubmitInfo info{};
-    SubmitExecution(info);
+    SubmitExecution(info, FlushReason::Finish);
     const u64 t0 = Common::FencedRDTSC();
     Wait(presubmit_tick);
     RecordWait(WaitSite::Finish, Common::FencedRDTSC() - t0);
@@ -154,7 +477,7 @@ void Scheduler::Wait(u64 tick) {
     if (tick >= work_semaphore.CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
         SubmitInfo info{};
-        Flush(info);
+        Flush(info, FlushReason::Wait);
     }
     work_semaphore.Wait(tick);
 }
@@ -205,6 +528,7 @@ void Scheduler::BeginSession() {
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
+    BeginSessionTimestamp();
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
@@ -231,10 +555,14 @@ void Scheduler::EndSession() {
     }
 
     EndRendering();
+    if (active_ts_slot_ >= 0 && ts_pool_) {
+        session.primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *ts_pool_,
+                                       static_cast<u32>(active_ts_slot_) * 2 + 1);
+    }
     Check(session.primary.end());
 }
 
-void Scheduler::SubmitExecution(SubmitInfo& info) {
+void Scheduler::SubmitExecution(SubmitInfo& info, FlushReason reason) {
     std::scoped_lock lk{submit_mutex};
     // Every submit of this scheduler runs on the GPU command thread, which is
     // where the hook's state lives.
@@ -301,7 +629,15 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     };
 
     ImGui::Core::TextureManager::Submit();
+    const u64 sub_t0 = Common::FencedRDTSC();
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    submit_cpu_ticks_ += Common::FencedRDTSC() - sub_t0;
+    ++submit_count_;
+    ++flush_reason_counts_[static_cast<size_t>(reason)];
+    if (active_ts_slot_ >= 0) {
+        ts_slots_[active_ts_slot_].tick = signal_value;
+        active_ts_slot_ = -1;
+    }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
     work_semaphore.Refresh();

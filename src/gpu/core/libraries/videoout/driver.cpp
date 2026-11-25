@@ -14,6 +14,7 @@
 #include "core/libraries/videoout/videoout_error.h"
 #include "imgui/renderer/imgui_core.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/perf_stats.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
@@ -252,6 +253,7 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
 }
 
 void VideoOutDriver::Flip(const Request& req) {
+    VideoCore::g_perf_stats.pres_flips.fetch_add(1, std::memory_order_relaxed);
     // Update HDR status before presenting.
     presenter->SetHDR(req.port->is_hdr);
 
@@ -365,6 +367,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
 }
 
 void VideoOutDriver::ServiceIdleFrame(bool port_open) {
+    VideoCore::g_perf_stats.pres_idle_frames.fetch_add(1, std::memory_order_relaxed);
     if (!port_open) {
         DrawBlankFrame();
     } else if (ImGui::Core::MustKeepDrawing()) {

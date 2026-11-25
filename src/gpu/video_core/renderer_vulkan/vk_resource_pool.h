@@ -117,6 +117,8 @@ public:
     /// GPU command thread: returns and resets the recycling census; live and
     /// pools are gauges.
     Stats DrainStats();
+    /// Independent telemetry reader for [Perf] so DumpDescHeapStats is undisturbed.
+    Stats DrainPerfStats();
 
 private:
     using DescSetBatch = boost::container::static_vector<vk::DescriptorSet, DescriptorSetBatch>;
@@ -148,6 +150,9 @@ private:
     u64 reused_{};
     u64 fresh_{};
     u64 live_{};
+    u64 perf_commits_{};
+    u64 perf_reused_{};
+    u64 perf_fresh_{};
 };
 
 } // namespace Vulkan

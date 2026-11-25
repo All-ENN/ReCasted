@@ -9,6 +9,7 @@
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/perf_stats.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/skipcache/skipcache.h"
@@ -86,7 +87,7 @@ public:
     void RegisterMemory(VAddr addr, u64 size);
     void UnmapMemory(VAddr addr, u64 size);
 
-    u64 Flush();
+    u64 Flush(Scheduler::FlushReason reason = Scheduler::FlushReason::Other);
     void Finish();
     void OnSubmit();
     void OnFence();
@@ -169,6 +170,7 @@ private:
     bool IsComputeMetaClear(const Pipeline* pipeline);
     bool IsComputeImageCopy(const Pipeline* pipeline);
     bool IsComputeImageClear(const Pipeline* pipeline);
+    bool TryClearImageZeroHLE(VAddr dst_addr, u64 write_bytes);
     /// The three compute shortcuts, out of the graphics bind path's lines.
     SHAD_NO_INLINE bool TakeComputeShortcut(const Pipeline* pipeline);
     /// Builds a pipeline's descriptor write plan from the list this bind just emitted.
@@ -409,6 +411,7 @@ private:
     u64 vertex_input_tick_{};
     u64 vertex_input_foreign_gen_{};
     bool vertex_input_valid_{};
+    bool vertex_input_from_layout_{};
     u64 vinput_calls_{};
     u64 vinput_sets_{};
 
@@ -433,7 +436,7 @@ private:
     // vertex_layout_memo: the layout last built, and its key. The layout is a function of each
     // attribute's format, stride and step-rate type plus the two step rates, whatever pipeline
     // carries the fetch shader.
-    void ReadVertexLayout(const GraphicsPipeline* pipeline,
+    bool ReadVertexLayout(const GraphicsPipeline* pipeline,
                           VertexInputs<AmdGpu::Buffer>& guest_buffers);
     VertexInputs<vk::VertexInputAttributeDescription2EXT> layout_attributes_;
     VertexInputs<vk::VertexInputBindingDescription2EXT> layout_bindings_;
@@ -596,6 +599,15 @@ private:
     u64 glue_dyn_miss_{};
     u64 glue_arms_{};
     u64 glue_div_{};
+    Scheduler::RenderScopeStats perf_rp_{};
+    std::array<Scheduler::WaitStat, static_cast<size_t>(Scheduler::WaitSite::Count)> perf_ws_{};
+    VideoCore::CpFrameProfile cp_prof_cur_{};
+    VideoCore::CpFrameProfile cp_prof_ready_{};
+    VideoCore::UpimgFrameProfile upimg_prof_ready_{};
+    Vulkan::Scheduler::GpuProfSummary gpu_prof_ready_{};
+    u64 cp_prof_start_tsc_{};
+    bool cp_prof_active_{false};
+    bool prof_armed_{true};
     bool needs_barrier{};
 };
 

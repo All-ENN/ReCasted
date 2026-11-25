@@ -203,6 +203,7 @@ private:
 
 EqueueInternal* GetEqueue(OrbisKernelEqueue eq);
 u64 PS4_SYSV_ABI sceKernelGetEventData(const OrbisKernelEvent* ev);
+std::string DrainEqueuePerfSummary();
 
 void RegisterEventQueue(Core::Loader::SymbolsResolver* sym);
 

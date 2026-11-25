@@ -1,6 +1,7 @@
 #include "rcgpu.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -37,6 +38,8 @@ int runtime_memory_write_backing(uintptr_t address, const void* data, uint64_t s
 void runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size);
 int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end, int* mapped);
+int runtime_memory_backing_region(uintptr_t address, uintptr_t* start, uintptr_t* end,
+                                  const unsigned char** backing_start, int* mapped);
 const uint64_t* runtime_memory_generation(void);
 void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write);
 typedef void (*RuntimeGpuRange)(uintptr_t address, uint64_t size);
@@ -70,24 +73,82 @@ struct RegionCache {
     u64 generation = 1;
     uintptr_t start = 0, end = 0;
 };
-thread_local RegionCache region_cache;
+struct BackingCache {
+    u64 generation = 1;
+    uintptr_t start = 0, end = 0;
+    const u8* backing_start = nullptr;
+    bool mapped = false;
+};
+// Single TLS block reduces __emutls_get_address lookups on Win32 while keeping the two
+// 8-slot caches isolated so streaming buffer reads never evict mapped V#/index regions.
+struct TlsRegionCache {
+    std::array<RegionCache, 8> mapped{};
+    u32 mapped_next = 0;
+    u32 backing_next = 0;
+    std::array<BackingCache, 8> backing{};
+};
+thread_local TlsRegionCache tls_region_cache;
 
 bool CachedMapped(VAddr address, u64 size) {
     static const uint64_t* const generation_ptr = runtime_memory_generation();
     if (!generation_ptr) return false;
     const u64 generation = __atomic_load_n(generation_ptr, __ATOMIC_ACQUIRE);
     if (generation & 1) return false;
-    auto& cache = region_cache;
-    if (cache.generation == generation && address >= cache.start && address + size <= cache.end) {
-        return true;
+    auto& tls = tls_region_cache;
+    for (const auto& c : tls.mapped) {
+        if (c.generation == generation && address >= c.start && address + size <= c.end) {
+            return true;
+        }
     }
     uintptr_t start = 0, end = 0;
     int mapped = 0;
     if (!runtime_memory_region(address, &start, &end, &mapped) || !mapped) {
         return false;
     }
-    cache = {generation, start, end};
+    const u64 post_gen = __atomic_load_n(generation_ptr, __ATOMIC_ACQUIRE);
+    if (post_gen == generation) {
+        tls.mapped[tls.mapped_next++ & 7u] = {generation, start, end};
+    }
     return address + size <= end;
+}
+
+bool CachedBackingCopy(VAddr source, u8* dest, u64 size) {
+    static const uint64_t* const generation_ptr = runtime_memory_generation();
+    if (!generation_ptr) return false;
+    const u64 generation = __atomic_load_n(generation_ptr, __ATOMIC_ACQUIRE);
+    if (generation & 1) return false;
+    auto& tls = tls_region_cache;
+    for (const auto& c : tls.backing) {
+        if (c.generation == generation && source >= c.start && source + size <= c.end) {
+            if (c.mapped) {
+                std::memcpy(dest, c.backing_start + (source - c.start), size);
+            } else {
+                std::memset(dest, 0, size);
+            }
+            return true;
+        }
+    }
+    uintptr_t start = 0, end = 0;
+    const unsigned char* backing_start = nullptr;
+    int mapped = 0;
+    if (!runtime_memory_backing_region(source, &start, &end, &backing_start, &mapped) ||
+        end <= start) {
+        return false;
+    }
+    const u64 post_gen = __atomic_load_n(generation_ptr, __ATOMIC_ACQUIRE);
+    if (post_gen != generation) {
+        return false;
+    }
+    tls.backing[tls.backing_next++ & 7u] = {generation, start, end, backing_start, mapped != 0};
+    if (source + size > end) {
+        return false;
+    }
+    if (mapped) {
+        std::memcpy(dest, backing_start + (source - start), size);
+    } else {
+        std::memset(dest, 0, size);
+    }
+    return true;
 }
 } // namespace
 
@@ -157,6 +218,9 @@ void MemoryManager::CopySparseMemory(VAddr source, u8* dest, u64 size) {
     // Reading guest virtual addresses directly risks faults against GPU page tracking (PROT_NONE)
     // or race conditions with concurrent munmap during scene transitions.
     if (source >= 0x10'0000'0000ULL) {
+        if (CachedBackingCopy(source, dest, size)) {
+            return;
+        }
         runtime_memory_read_backing(source, dest, size);
         return;
     }

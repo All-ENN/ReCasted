@@ -186,6 +186,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     if (recycle) {
         return CommitRecycled(set_layout);
     }
+    ++perf_commits_;
     const u64 set_key = std::bit_cast<u64>(set_layout);
     const auto [it, _] = descriptor_sets.try_emplace(set_key);
 
@@ -193,6 +194,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     if (!it->second.empty()) {
         const auto desc_set = it->second.back();
         it.value().pop_back();
+        ++perf_reused_;
         return desc_set;
     }
 
@@ -201,6 +203,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     // Attempt to allocate the descriptor set batch.
     auto result = AllocateBatch(set_layout, desc_sets);
     if (result == vk::Result::eSuccess) {
+        perf_fresh_ += DescriptorSetBatch;
         const auto desc_set = desc_sets.back();
         desc_sets.pop_back();
         it.value() = std::move(desc_sets);
@@ -227,6 +230,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     result = AllocateBatch(set_layout, desc_sets);
     ASSERT_MSG(result == vk::Result::eSuccess,
                "Unexpected error during descriptor set allocation {}", vk::to_string(result));
+    perf_fresh_ += DescriptorSetBatch;
 
     // We've changed pool so also reset descriptor batch cache.
     descriptor_sets.clear();
@@ -250,6 +254,7 @@ vk::Result DescriptorHeap::AllocateBatch(vk::DescriptorSetLayout set_layout, Des
 vk::DescriptorSet DescriptorHeap::CommitRecycled(vk::DescriptorSetLayout set_layout) {
     auto& ring = recycled[std::bit_cast<u64>(set_layout)];
     ++commits_;
+    ++perf_commits_;
     if (ring.empty() || ring.front().tick > work_semaphore->KnownGpuTick()) {
         // Nothing retired: a fresh batch goes to the front with tick 0 so it
         // is consumed before any set still in flight.
@@ -271,6 +276,7 @@ vk::DescriptorSet DescriptorHeap::CommitRecycled(vk::DescriptorSetLayout set_lay
             ring.push_front(RecycledSet{set, 0});
         }
         fresh_ += DescriptorSetBatch;
+        perf_fresh_ += DescriptorSetBatch;
         live_ += DescriptorSetBatch;
         if (live_ > 16384 && !warned_) {
             warned_ = true;
@@ -278,6 +284,7 @@ vk::DescriptorSet DescriptorHeap::CommitRecycled(vk::DescriptorSetLayout set_lay
         }
     } else {
         ++reused_;
+        ++perf_reused_;
     }
     const vk::DescriptorSet set = ring.front().set;
     ring.pop_front();
@@ -295,6 +302,12 @@ void DescriptorHeap::Forget(vk::DescriptorSetLayout set_layout) {
 DescriptorHeap::Stats DescriptorHeap::DrainStats() {
     const Stats out{commits_, reused_, fresh_, live_, full_pools.size() + 1};
     commits_ = reused_ = fresh_ = 0;
+    return out;
+}
+
+DescriptorHeap::Stats DescriptorHeap::DrainPerfStats() {
+    const Stats out{perf_commits_, perf_reused_, perf_fresh_, live_, full_pools.size() + 1};
+    perf_commits_ = perf_reused_ = perf_fresh_ = 0;
     return out;
 }
 

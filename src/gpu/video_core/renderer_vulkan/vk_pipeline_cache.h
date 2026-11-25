@@ -242,6 +242,9 @@ public:
     [[nodiscard]] u32 GetNewPipelinesCount() const {
         return num_new_pipelines;
     }
+    DescriptorHeap& GetDescriptorHeap() noexcept {
+        return desc_heap;
+    }
 
 private:
     bool RefreshGraphicsKey();

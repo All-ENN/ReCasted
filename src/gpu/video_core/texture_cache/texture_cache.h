@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 #include <boost/container/small_vector.hpp>
 #include <queue>
 #include <tsl/robin_map.h>
@@ -22,6 +24,7 @@
 #include "common/multi_level_page_table.h"
 #include "common/slot_vector.h"
 #include "shader_recompiler/resource.h"
+#include "video_core/perf_stats.h"
 #include "video_core/skipcache/skipcache.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
@@ -199,7 +202,8 @@ public:
     void InvalidateMemory(VAddr addr, size_t size);
 
     /// Marks an image as dirty if it exists at the provided address.
-    void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
+    void InvalidateMemoryFromGPU(VAddr address, size_t max_size, u64 writer_hash = 0,
+                                 u8 writer_kind = 0);
 
     /// Marks all images as maybe GPU dirty within the provided range.
     void MarkAsMaybeGpuDirty(VAddr addr, size_t size);
@@ -234,13 +238,13 @@ public:
     /// UpdateImage with the adaptive dedup skip cache in front. Only sampled
     /// texture bindings and render-target reuse go through here; storage
     /// images keep the full path.
-    void MaybeUpdateImage(ImageId image_id);
+    void MaybeUpdateImage(ImageId image_id, RefreshSite site = RefreshSite::Tex);
 
     /// Links the stencil plane of a depth surface to its depth image.
     void AssociateStencil(ImageId depth_id, const ImageInfo& depth_info);
 
     /// Updates image contents if it was modified by CPU.
-    void UpdateImage(ImageId image_id);
+    void UpdateImage(ImageId image_id, RefreshSite site = RefreshSite::Other);
 
     /// Resolves overlap between existing cache image and pending merged image
     [[nodiscard]] std::tuple<ImageId, int, int> ResolveOverlap(const ImageInfo& info,
@@ -256,7 +260,77 @@ public:
     [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
 
     /// Reuploads image contents.
-    void RefreshImage(Image& image);
+    void RefreshImage(Image& image, RefreshSite site = RefreshSite::Other);
+
+    static constexpr size_t kTexelAliasShift = 18;
+    static constexpr size_t kTexelAliasBuckets = 1024;
+    static constexpr size_t kTexelSuperShift = 25;
+    static constexpr size_t kTexelSuperBuckets = 256;
+
+    /// Per-bucket epoch over image/meta alias transitions (`false -> true` HasGpuValidData).
+    /// Matches BufferCache's fine (256 KB) and super (32 MB) buckets; never returns 0.
+    u32 ReadTexelAliasEpoch(u64 b0, size_t nb, bool use_super) const noexcept {
+        const auto* arr = use_super ? texel_super_buckets_.data() : texel_alias_buckets_.data();
+        const size_t mask = (use_super ? kTexelSuperBuckets : kTexelAliasBuckets) - 1;
+        u32 sum = 0;
+        for (size_t i = 0; i < nb; ++i) {
+            sum += arr[(b0 + i) & mask].load(std::memory_order_acquire);
+        }
+        return sum == 0 ? 1u : sum;
+    }
+
+    /// True iff no active tracked metadata or GPU-valid image matches `addr`, matching
+    /// SynchronizeMemoryFromImage's lookup exactly.
+    bool HasValidImageAtAddress(VAddr addr) {
+        const auto it = page_table.find(addr >> Traits::PAGE_BITS);
+        if (it == nullptr) {
+            return false;
+        }
+        const u32 key = u32(addr >> 8);
+        for (const auto& entry : it->entries) {
+            if (entry.key == key && slot_images[entry.id].HasGpuValidData()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool IsRangeClearOfImagesAndMeta(VAddr addr, size_t size) {
+        return size > 0 && !GetMetaInfo(addr) && !HasValidImageAtAddress(addr);
+    }
+
+    /// Track CPU reads and writes for image
+    void TrackImage(ImageId image_id);
+
+    void BeginUpimgProfile() noexcept {
+        upimg_prof_cur_ = {};
+        upimg_inv_tags_.clear();
+        upimg_trace_agg_.clear();
+        upimg_prof_created_.store(0, std::memory_order_relaxed);
+        upimg_prof_freed_.store(0, std::memory_order_relaxed);
+        upimg_prof_inv_gpu_.store(0, std::memory_order_relaxed);
+        upimg_prof_inv_cpu_.store(0, std::memory_order_relaxed);
+        upimg_prof_active_.store(true, std::memory_order_release);
+    }
+
+    void EndUpimgProfile(UpimgFrameProfile& out) noexcept {
+        upimg_prof_active_.store(false, std::memory_order_relaxed);
+        upimg_prof_cur_.images_created = upimg_prof_created_.load(std::memory_order_relaxed);
+        upimg_prof_cur_.images_freed = upimg_prof_freed_.load(std::memory_order_relaxed);
+        upimg_prof_cur_.inv_gpu_hits = upimg_prof_inv_gpu_.load(std::memory_order_relaxed);
+        upimg_prof_cur_.inv_cpu_hits = upimg_prof_inv_cpu_.load(std::memory_order_relaxed);
+        std::sort(upimg_trace_agg_.begin(), upimg_trace_agg_.end(),
+                  [](const UpimgFrameProfile::TopItem& a, const UpimgFrameProfile::TopItem& b) {
+                      return static_cast<u64>(a.size) * a.count >
+                             static_cast<u64>(b.size) * b.count;
+                  });
+        for (size_t i = 0; i < std::size(upimg_prof_cur_.top) && i < upimg_trace_agg_.size();
+             ++i) {
+            upimg_prof_cur_.top[i] = upimg_trace_agg_[i];
+        }
+        upimg_prof_cur_.valid = true;
+        out = upimg_prof_cur_;
+    }
 
     /// Retrieves the sampler that matches the provided S# descriptor.
     [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
@@ -506,9 +580,6 @@ private:
     /// One pass over the side array for `count` ranges; `count == 1` is the single-range walk.
     void MemoRangeWalk(const MemoRange* ranges, u32 count);
 
-    /// Track CPU reads and writes for image
-    void TrackImage(ImageId image_id);
-
     /// Stop tracking CPU reads and writes for image
     void UntrackImage(ImageId image_id);
     void UntrackImageHead(ImageId image_id);
@@ -559,8 +630,8 @@ private:
         update_fast_ += image_update_direct;
         return true;
     }
-    void UpdateImage(Image& image, ImageId image_id);
-    void UpdateImageSlow(ImageId image_id, u64 now_tick);
+    void UpdateImage(Image& image, ImageId image_id, RefreshSite site = RefreshSite::Other);
+    void UpdateImageSlow(ImageId image_id, u64 now_tick, RefreshSite site = RefreshSite::Other);
 
     /// Overlap resolution, validation, and creation for FindImage when no
     /// accepted perfect match exists.
@@ -969,6 +1040,42 @@ private:
         if (findimg_range_inval) {
             BumpImgMemoGen();
         }
+    }
+
+    struct UpimgInvTag {
+        ImageId id{};
+        u64 writer_hash{0};
+        u32 write_size{0};
+        u8 writer_kind{0};
+    };
+    std::atomic<bool> upimg_prof_active_{false};
+    std::atomic<u32> upimg_prof_created_{0};
+    std::atomic<u32> upimg_prof_freed_{0};
+    std::atomic<u32> upimg_prof_inv_gpu_{0};
+    std::atomic<u32> upimg_prof_inv_cpu_{0};
+    std::vector<UpimgInvTag> upimg_inv_tags_{};
+    std::vector<UpimgFrameProfile::TopItem> upimg_trace_agg_{};
+    UpimgFrameProfile upimg_prof_cur_{};
+    std::array<std::atomic<u32>, kTexelAliasBuckets> texel_alias_buckets_{};
+    std::array<std::atomic<u32>, kTexelSuperBuckets> texel_super_buckets_{};
+
+    template <size_t NumBuckets>
+    static void BumpAliasSpan(std::array<std::atomic<u32>, NumBuckets>& buckets, VAddr addr,
+                              u64 size, size_t shift) noexcept {
+        const u64 b0 = addr >> shift;
+        const u64 b1 = (addr + size - 1) >> shift;
+        const size_t n = std::min<u64>(b1 - b0 + 1, NumBuckets);
+        for (size_t i = 0; i < n; ++i) {
+            buckets[(b0 + i) & (NumBuckets - 1)].fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    void BumpTexelBuckets(VAddr addr, u64 size) noexcept {
+        if (addr == 0 || size == 0) {
+            return;
+        }
+        BumpAliasSpan(texel_alias_buckets_, addr, size, kTexelAliasShift);
+        BumpAliasSpan(texel_super_buckets_, addr, size, kTexelSuperShift);
     }
 };
 DECLARE_ENUM_FLAG_OPERATORS(TextureCache::DownloadMemoryFlags)

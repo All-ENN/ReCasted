@@ -369,6 +369,7 @@ bool Instance::CreateDevice() {
         const u32 index = static_cast<u32>(i);
         if (family_properties[i].queueFlags & vk::QueueFlagBits::eGraphics) {
             queue_family_index = index;
+            timestamp_valid_bits = family_properties[i].timestampValidBits;
             graphics_queue_found = true;
         }
     }
