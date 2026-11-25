@@ -94,6 +94,37 @@ public:
         bool was_active_{};
     };
 
+    class PauseGuestCopyScope {
+    public:
+        explicit PauseGuestCopyScope() noexcept : on_gpu_{OnGpuThreadFast()} {
+            if (on_gpu_) [[likely]] {
+                was_active_ = gpu_in_guest_copy_scope_;
+                if (was_active_) {
+                    gpu_in_guest_copy_scope_ = false;
+                    runtime_memory_copy_unlock();
+                }
+            } else {
+                was_active_ = SuspendTlsGuestCopyScope();
+            }
+        }
+        ~PauseGuestCopyScope() noexcept {
+            if (was_active_) {
+                if (on_gpu_) [[likely]] {
+                    runtime_memory_copy_lock();
+                    gpu_in_guest_copy_scope_ = true;
+                } else {
+                    ResumeTlsGuestCopyScope();
+                }
+            }
+        }
+        PauseGuestCopyScope(const PauseGuestCopyScope&) = delete;
+        PauseGuestCopyScope& operator=(const PauseGuestCopyScope&) = delete;
+
+    private:
+        bool on_gpu_{};
+        bool was_active_{};
+    };
+
     [[gnu::noinline]] static bool ReadTlsGuestCopyScope() noexcept {
         return tls_in_guest_copy_scope;
     }
@@ -108,6 +139,18 @@ public:
     [[gnu::noinline]] static void LeaveTlsGuestCopyScope() noexcept {
         tls_in_guest_copy_scope = false;
         runtime_memory_copy_unlock();
+    }
+    [[gnu::noinline]] static bool SuspendTlsGuestCopyScope() noexcept {
+        const bool was = tls_in_guest_copy_scope;
+        if (was) {
+            tls_in_guest_copy_scope = false;
+            runtime_memory_copy_unlock();
+        }
+        return was;
+    }
+    [[gnu::noinline]] static void ResumeTlsGuestCopyScope() noexcept {
+        runtime_memory_copy_lock();
+        tls_in_guest_copy_scope = true;
     }
 
 #if defined(_WIN32) && defined(__x86_64__)

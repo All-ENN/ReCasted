@@ -158,12 +158,16 @@ public:
                 ++num_commands;
                 submit_cv.notify_one();
             }
+            WakeVoWaiter();
             sem.acquire();
         } else {
-            std::scoped_lock lk{submit_mutex};
-            command_queue.emplace(std::move(func));
-            ++num_commands;
-            submit_cv.notify_one();
+            {
+                std::scoped_lock lk{submit_mutex};
+                command_queue.emplace(std::move(func));
+                ++num_commands;
+                submit_cv.notify_one();
+            }
+            WakeVoWaiter();
         }
     }
 
@@ -286,6 +290,7 @@ private:
 
     /// Draw-rate callers poll this with an empty queue in steady state; the
     /// inline gate spares them the call.
+    void WakeVoWaiter() noexcept;
     void ProcessCommands() {
         if (num_commands.load(std::memory_order_relaxed)) {
             DrainCommands();
@@ -358,6 +363,7 @@ public:
 private:
     std::atomic<bool> submit_done{};
     std::atomic<u32> idle_waiters_{0};
+    std::atomic<bool> waiting_vo_label_{false};
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::condition_variable idle_cv;

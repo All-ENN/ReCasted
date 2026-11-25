@@ -526,8 +526,9 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
         if (stream_buffer.TryFastReserveCommitPow2(size, uniform_align, tick, data, offset)) {
             copy_src(data);
         } else {
+            Core::MemoryManager::PauseGuestCopyScope pause;
             std::tie(data, offset) = stream_buffer.Map(size, uniform_align);
-            copy_src(data);
+            memory->CopySparseMemory(device_addr, data, size);
             stream_buffer.Commit();
         }
         if (prof) [[unlikely]] {
@@ -584,6 +585,7 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             }
         }
     }
+    Core::MemoryManager::PauseGuestCopyScope pause;
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);

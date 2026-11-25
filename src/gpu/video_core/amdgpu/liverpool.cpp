@@ -317,12 +317,19 @@ Liverpool::~Liverpool() {
         idle_cv.notify_all();
         submit_cv.notify_all();
     }
+    WakeVoWaiter();
     process_thread.join();
     for (auto& queue : mapped_queues) {
         if (queue.active_task) {
             queue.active_task.destroy();
             queue.active_task = {};
         }
+    }
+}
+
+void Liverpool::WakeVoWaiter() noexcept {
+    if (waiting_vo_label_.load(std::memory_order_seq_cst) && vo_port) {
+        vo_port->SignalVoLabel();
     }
 }
 
@@ -417,7 +424,7 @@ void Liverpool::Process(std::stop_token stoken) {
                 made_progress = true;
             }
 
-            const u32 mapped_cnt = num_mapped_queues.load(std::memory_order_relaxed);
+            const u32 mapped_cnt = num_mapped_queues.load(std::memory_order_acquire);
             curr_qid = (curr_qid + 1) % mapped_cnt;
 
             auto& queue = mapped_queues[curr_qid];
@@ -1416,13 +1423,23 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         (num_submits.load(std::memory_order_relaxed) <= 1) &&
                         (num_commands.load(std::memory_order_relaxed) == 0)) {
                         const u64 vo0 = Common::FencedRDTSC();
-                        vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
+                        waiting_vo_label_.store(true, std::memory_order_seq_cst);
+                        vo_port->WaitVoLabel([&] {
+                            return wait_reg_mem->Test(regs.reg_array) ||
+                                   num_commands.load(std::memory_order_acquire) != 0 ||
+                                   num_submits.load(std::memory_order_acquire) > 1 ||
+                                   process_thread.get_stop_token().stop_requested();
+                        });
+                        waiting_vo_label_.store(false, std::memory_order_release);
                         VideoCore::g_perf_stats.cp_volabel_cnt.fetch_add(1,
                                                                          std::memory_order_relaxed);
                         VideoCore::g_perf_stats.cp_volabel_ticks.fetch_add(
                             Common::FencedRDTSC() - vo0, std::memory_order_relaxed);
-                        slept_vo = true;
-                        break;
+                        if (wait_reg_mem->Test(regs.reg_array) ||
+                            process_thread.get_stop_token().stop_requested()) {
+                            slept_vo = true;
+                            break;
+                        }
                     }
                     YIELD_GFX();
                 }
@@ -1822,9 +1839,12 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     }
     queue.pending_submits.fetch_add(1, std::memory_order_release);
 
-    std::scoped_lock lk{submit_mutex};
-    ++num_submits;
-    submit_cv.notify_one();
+    {
+        std::scoped_lock lk{submit_mutex};
+        ++num_submits;
+        submit_cv.notify_one();
+    }
+    WakeVoWaiter();
 }
 
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
@@ -1843,11 +1863,14 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     }
     queue.pending_submits.fetch_add(1, std::memory_order_release);
 
-    std::scoped_lock lk{submit_mutex};
-    num_mapped_queues.store(std::max(num_mapped_queues.load(std::memory_order_relaxed), gnm_vqid + 1),
-                            std::memory_order_release);
-    ++num_submits;
-    submit_cv.notify_one();
+    {
+        std::scoped_lock lk{submit_mutex};
+        num_mapped_queues.store(std::max(num_mapped_queues.load(std::memory_order_relaxed), gnm_vqid + 1),
+                                std::memory_order_release);
+        ++num_submits;
+        submit_cv.notify_one();
+    }
+    WakeVoWaiter();
 }
 
 } // namespace AmdGpu

@@ -424,25 +424,85 @@ static void drop_range(uintptr_t start, uintptr_t end) {
     }
     vma_erase(i,n);
 }
-/* Places a host mapping; with MAP_FIXED it replaces what the guest had there. */
+typedef struct { uintptr_t start; uint64_t size; } UnmapHookRange;
+/* Notifies hook_unmap outside write_lock() for VMAs overlapping the target VA or direct
+ * physical range so GPU callbacks never block on read_lock()/GPU locks under write_lock().
+ * Caller must hold write_lock() with exclusive_depth == 1; returns with write_lock() held:
+ * 0 if nothing needed notification (lock was never dropped), 1 if unlocked without concurrent
+ * writers, or 2 if table_generation changed while unlocked. */
+static int flush_unmap_outside_write_lock(int by_phys, uint64_t range_start, uint64_t range_size) {
+    if (!hook_unmap || !range_size) return 0;
+    int dropped = 0;
+    int foreign_write = 0;
+    for (;;) {
+        UnmapHookRange stack_buf[64];
+        UnmapHookRange *items = stack_buf;
+        size_t cap = 64, n = 0;
+        if (!by_phys) {
+            uintptr_t address = (uintptr_t)range_start;
+            uintptr_t end = range_size > UINTPTR_MAX - address ? UINTPTR_MAX : address + (uintptr_t)range_size;
+            for (size_t i = vma_index(address); i < vma_count && vmas[i].start < end; ++i) {
+                if (vmas[i].kind != KIND_RESERVED) {
+                    uintptr_t a = vmas[i].start > address ? vmas[i].start : address;
+                    uintptr_t b = vmas[i].end < end ? vmas[i].end : end;
+                    if (n == cap) {
+                        size_t next_cap = cap * 2;
+                        UnmapHookRange *next = items == stack_buf
+                            ? malloc(next_cap * sizeof(*next))
+                            : realloc(items, next_cap * sizeof(*next));
+                        if (!next) { fputs("Out of memory (unmap hooks)\n", stderr); exit(1); }
+                        if (items == stack_buf) memcpy(next, stack_buf, n * sizeof(*next));
+                        items = next; cap = next_cap;
+                    }
+                    items[n++] = (UnmapHookRange){a, b - a};
+                }
+            }
+        } else {
+            uint64_t phys_end = range_size > UINT64_MAX - range_start ? UINT64_MAX : range_start + range_size;
+            for (size_t i = 0; i < vma_count; ++i) {
+                Vma v = vmas[i];
+                uint64_t length = v.end - v.start;
+                if (v.kind == KIND_DIRECT && v.phys < phys_end && range_start < v.phys + length) {
+                    uint64_t a = v.phys > range_start ? v.phys : range_start;
+                    uint64_t b = v.phys + length < phys_end ? v.phys + length : phys_end;
+                    if (n == cap) {
+                        size_t next_cap = cap * 2;
+                        UnmapHookRange *next = items == stack_buf
+                            ? malloc(next_cap * sizeof(*next))
+                            : realloc(items, next_cap * sizeof(*next));
+                        if (!next) { fputs("Out of memory (unmap hooks)\n", stderr); exit(1); }
+                        if (items == stack_buf) memcpy(next, stack_buf, n * sizeof(*next));
+                        items = next; cap = next_cap;
+                    }
+                    items[n++] = (UnmapHookRange){v.start + (a - v.phys), b - a};
+                }
+            }
+        }
+        if (!n) {
+            if (items != stack_buf) free(items);
+            return foreign_write ? 2 : dropped;
+        }
+        dropped = 1;
+        uint64_t expected_gen = __atomic_load_n(&table_generation, __ATOMIC_ACQUIRE);
+        write_unlock();
+        for (size_t i = 0; i < n; ++i) hook_unmap(items[i].start, items[i].size);
+        if (items != stack_buf) free(items);
+        write_lock();
+        if (__atomic_load_n(&table_generation, __ATOMIC_ACQUIRE) == expected_gen + 2) {
+            return foreign_write ? 2 : 1;
+        }
+        foreign_write = 1;
+    }
+}
+/* Places a host mapping; with MAP_FIXED it replaces what the guest had there.
+ * Callers must notify hook_unmap for any overwritten non-reserved VMAs before holding
+ * the final write_lock() section (via flush_unmap_outside_write_lock). */
 static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t alignment,
                      int kind, int type, uint64_t phys) {
     uintptr_t address=(uintptr_t)*inout;
     if (flags & MAP_FIXED_FLAG) {
         if (!address || address%PAGE) return INVALID;
         if ((flags & MAP_NO_OVERWRITE) && overlaps(address,address+size,1)) return NO_MEMORY;
-        /* When replacing an existing mapping via MAP_FIXED, notify the GPU to unmap
-         * all overlapping non-reserved VMAs first so zombie textures and GPU-modified
-         * buffers are discarded before host memory is altered. */
-        if (hook_unmap) {
-            for (size_t i=vma_index(address); i<vma_count && vmas[i].start<address+size; ++i) {
-                if (vmas[i].kind!=KIND_RESERVED) {
-                    uintptr_t a=vmas[i].start>address ? vmas[i].start : address;
-                    uintptr_t b=vmas[i].end<address+size ? vmas[i].end : address+size;
-                    hook_unmap(a, b-a);
-                }
-            }
-        }
     } else {
         if (kind==KIND_FLEXIBLE && (!address || address<FLEX_BASE)) address=FLEX_BASE;
         address=find_free(address,size,alignment);
@@ -522,6 +582,13 @@ static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, in
     }
     void *requested = out ? *out : NULL;
     write_lock();
+    uint64_t eff_align = alignment ? alignment : PAGE;
+    if ((flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE) && out && *out &&
+        !((uintptr_t)*out % PAGE) && size && !(size % PAGE) && physical >= 0 &&
+        !((uint64_t)physical % PAGE) && valid_alignment(eff_align) && !(prot & ~0x37) &&
+        direct_range_allocated((uint64_t)physical, size)) {
+        flush_unmap_outside_write_lock(0, (uintptr_t)*out, size);
+    }
     int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
     write_unlock();
     flush_hooks();
@@ -567,13 +634,14 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
     if (!size) return 0;
     write_lock();
     if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
+    flush_unmap_outside_write_lock(1, start, size);
+    if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
     /* Mappings of released physical pages disappear with them. */
     for (size_t i=0; i<vma_count;) {
         Vma v=vmas[i];
         uint64_t length=v.end-v.start;
         if (v.kind==KIND_DIRECT && v.phys<start+size && start<v.phys+length) {
             uint64_t a=v.phys>start ? v.phys : start, b=v.phys+length<start+size ? v.phys+length : start+size;
-            if (hook_unmap) hook_unmap(v.start+(a-v.phys), b-a);
             size_t before=pending_count;
             unmap_locked(v.start+(a-v.phys),b-a);
             pending_count=before;
@@ -616,6 +684,11 @@ static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags
     }
     void *requested = inout ? *inout : NULL;
     write_lock();
+    if ((flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE) && inout && *inout &&
+        !((uintptr_t)*inout % PAGE) && size && !(size % PAGE) && !(prot & ~0x37) &&
+        flexible_bytes + size <= FLEXIBLE_SIZE) {
+        flush_unmap_outside_write_lock(0, (uintptr_t)*inout, size);
+    }
     int32_t result=map_flexible_locked(inout,size,prot,flags);
     write_unlock();
     flush_hooks();
@@ -725,6 +798,17 @@ static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, in
     }
     int32_t result=0; int done=0;
     write_lock();
+    if (hook_unmap && (flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE)) {
+        for (int i = 0; i < count; ++i) {
+            if ((entries[i].operation == 0 || entries[i].operation == 3) &&
+                entries[i].start && !((uintptr_t)entries[i].start % PAGE) && entries[i].length) {
+                if (flush_unmap_outside_write_lock(0, (uintptr_t)entries[i].start,
+                                                   align_up(entries[i].length, PAGE)) == 2) {
+                    i = -1;
+                }
+            }
+        }
+    }
     for (; done<count; ++done) {
         BatchEntry *e=&entries[done];
         switch (e->operation) {

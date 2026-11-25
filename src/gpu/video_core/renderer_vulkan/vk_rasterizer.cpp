@@ -731,17 +731,6 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     }
 
-    // One shared-lock hold covers every guest copy of the whole draw setup;
-    // the per-function scopes inside become TLS-flag no-ops. Placed after the
-    // filter and pipeline resolution so filtered draws pay nothing and a
-    // pipeline compile never holds the memory map open.
-    std::optional<Core::MemoryManager::GuestCopyScope> copy_scope;
-    if (segment_copy_hold_ && in_packet_run_) {
-        ArmCopyHold();
-    } else if (batch_copy_lock_) {
-        copy_scope.emplace(Core::Memory::Instance());
-    }
-
     // draw_glue_memo entry term. The returns above leave a stale arm up
     // soundly: the certificate is a state compare, and FilterDrawSlow's
     // clears and resolves only move generations that are re-read live here.
@@ -804,11 +793,19 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
             auto_vertex_limit = static_cast<u32>(limit64);
         }
     }
-    BindVertexBuffers(pipeline, auto_vertex_limit);
-    const u32 first_index = 0;
-    if (is_indexed) {
-        BindIndexBuffer(index_offset);
+    // Vertex + index binding only touches ClampRangeAndResolve / stream fast copy;
+    // ObtainBufferImpl pauses GuestCopyScope on any slow path so read_lock stays a leaf lock.
+    {
+        std::optional<Core::MemoryManager::GuestCopyScope> vtx_copy_scope;
+        if (batch_copy_lock_ && !Core::MemoryManager::InGuestCopyScope()) {
+            vtx_copy_scope.emplace(memory);
+        }
+        BindVertexBuffers(pipeline, auto_vertex_limit);
+        if (is_indexed) {
+            BindIndexBuffer(index_offset);
+        }
     }
+    const u32 first_index = 0;
     cp_take(cp_prof_cur_.vtx_idx_ticks);
 
     if (needs_barrier) {
@@ -857,8 +854,6 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 
     ResetBindings(false);
     if (flush_draw_interval_ != 0) {
-        // The flush submits; it must not run under the guest-copy shared lock.
-        copy_scope.reset();
         MaybeIntervalFlush(false);
     }
     cp_take(cp_prof_cur_.dyn_draw_ticks);
@@ -980,14 +975,6 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return;
     }
 
-    // One shared-lock hold for the whole setup; placement rationale: see Draw.
-    std::optional<Core::MemoryManager::GuestCopyScope> copy_scope;
-    if (segment_copy_hold_ && in_packet_run_) {
-        ArmCopyHold();
-    } else if (batch_copy_lock_) {
-        copy_scope.emplace(Core::Memory::Instance());
-    }
-
     // Its UpdateDynamicState can refill the memo with another is_indexed and
     // pipeline, so the glue is disarmed rather than re-certified here.
     glue_.armed = false;
@@ -997,9 +984,15 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     }
     const RenderState& state = BeginRendering(pipeline);
 
-    BindVertexBuffers(pipeline);
-    if (is_indexed) {
-        BindIndexBuffer(0, true);
+    {
+        std::optional<Core::MemoryManager::GuestCopyScope> vtx_copy_scope;
+        if (batch_copy_lock_ && !Core::MemoryManager::InGuestCopyScope()) {
+            vtx_copy_scope.emplace(memory);
+        }
+        BindVertexBuffers(pipeline);
+        if (is_indexed) {
+            BindIndexBuffer(0, true);
+        }
     }
 
     const auto size = stride * max_count;
@@ -1088,14 +1081,6 @@ void Rasterizer::DispatchDirect() {
         return;
     }
 
-    // One shared-lock hold for the whole setup; placement rationale: see Draw.
-    std::optional<Core::MemoryManager::GuestCopyScope> copy_scope;
-    if (segment_copy_hold_ && in_packet_run_) {
-        ArmCopyHold();
-    } else if (batch_copy_lock_) {
-        copy_scope.emplace(Core::Memory::Instance());
-    }
-
     if (!BindResources(pipeline)) {
         if (cp_prof) [[unlikely]] {
             cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
@@ -1123,7 +1108,6 @@ void Rasterizer::DispatchDirect() {
 
     ResetBindings(true);
     if (flush_draw_interval_ != 0) {
-        copy_scope.reset();
         MaybeIntervalFlush(false);
     }
     if (cp_prof) [[unlikely]] {
@@ -1150,10 +1134,6 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         }
         return;
     }
-    if (segment_copy_hold_ && in_packet_run_) {
-        ArmCopyHold();
-    }
-
     if (!BindResources(pipeline)) {
         if (cp_prof) [[unlikely]] {
             cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
@@ -2845,13 +2825,9 @@ static_assert(Shader::NUM_IMAGES + Shader::NUM_BUFFERS / 2 + 2 * Shader::MaxStag
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data) {
-    // One shared-lock hold covers this stage's guest copies; see GuestCopyScope.
-    // A hold already armed by the draw or the packet run makes this scope a
-    // non-owner, so the flag is tested before constructing it.
+    // One shared-lock hold covers read-only guest V# resolution/stream copies in this stage;
+    // armed lazily on the first read-only non-special V# so Flatbuf-only stages pay no lock.
     std::optional<Core::MemoryManager::GuestCopyScope> copy_scope;
-    if (batch_copy_lock_ && !run_copy_hold_ && !Core::MemoryManager::InGuestCopyScope()) {
-        copy_scope.emplace(memory);
-    }
 
     const u32 stage_binds = static_cast<u32>(stage.buffers.size());
     ++bindscratch_calls_;
@@ -2956,6 +2932,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     if (desc.is_written) {
                         ++cp_prof_cur_.bbuf_written;
                     }
+                }
+                if (!desc.is_written && batch_copy_lock_ && !copy_scope &&
+                    !Core::MemoryManager::InGuestCopyScope()) {
+                    copy_scope.emplace(memory);
                 }
                 const void* resolved_backing = nullptr;
                 const u64 size = CpMeasure(cp_prof, cp_prof_cur_.bbuf_clamp_ticks, [&] {

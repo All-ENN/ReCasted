@@ -138,7 +138,7 @@ public:
     bool IsTextureViewMemo() { static const auto value = Flag("RC_TEXTURE_VIEW_MEMO", nullptr, true); return value; }
     bool IsDescDeltaInplace() { return true; }
     bool IsBindLinePrefetch() { return true; }
-    bool IsGuestCopyHoldSegment() { return true; }
+    bool IsGuestCopyHoldSegment() { return false; }
     bool IsFindimgTrustGen() { static const auto value = Flag("RC_FINDIMG_TRUST_GEN", nullptr, true); return value; }
     bool IsFindimgRangeInvalidate() { return true; }
     bool IsSpecFpSlotInplace() { return true; }
