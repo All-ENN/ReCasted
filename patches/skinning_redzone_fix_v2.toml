@@ -1,0 +1,439 @@
+[meta]
+title = "Fix Intel 11+ Gen / Win10 CPU Skinning Vertex Glitch (Extended Red Zone Fix v2)"
+author = "ALR Labs"
+description = "Alternative to skinning_redzone_fix.toml with broader Red Zone stack frame protection on Intel 11th+ Gen CPUs under Windows 10/11. Covers CPU skinning modes 0-3 with normals plus 4-bone depth/shadow skinning (FUN_02792c60) and bone matrix multiplication (FUN_027945d0) to prevent vertex explosions, stretched geometry, and missing vertices."
+version = "1.1.0"
+builds = ["CUSA01073", "CUSA01047"]
+incompatible = ["skinning_redzone_fix.toml"]
+
+# ==============================================================================
+# skinning_mode0_stack_alloc
+# Allocates 64-byte stack frame (SUB RSP, 0x40) before loop and stores reciprocal/scale floats above RSP.
+# address = 0x2793d0d
+# ==============================================================================
+[[patch]]
+name = "skinning_mode0_stack_alloc"
+pattern = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 F0 C5 F9 6E C2 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 E0"
+offset = 0
+expect = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 F0 C5 F9 6E C2 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 E0"
+write  = "C5 F2 5E D0 C5 F9 70 D2 00 C5 F9 70 C0 00 48 83 EC 40 C5 F8 29 54 24 30 C5 F8 29 44 24 20 90 90 90 90 90"
+
+# ==============================================================================
+# skinning_mode0_loop_read1
+# Reads reciprocal scale factor from [RSP + 0x30] instead of [RSP - 0x10].
+# address = 0x2793d56
+# ==============================================================================
+[[patch]]
+name = "skinning_mode0_loop_read1"
+pattern = "C5 F8 5B ED C5 D0 59 6C 24 F0"
+offset = 4
+expect = "C5 D0 59 6C 24 F0"
+write  = "C5 D0 59 6C 24 30"
+
+# ==============================================================================
+# skinning_mode0_loop_read2
+# Reads scale factor from [RSP + 0x20] instead of [RSP - 0x20].
+# address = 0x2793e24
+# ==============================================================================
+[[patch]]
+name = "skinning_mode0_loop_read2"
+pattern = "C4 C1 58 58 E1 C5 D8 59 5C 24 E0"
+offset = 5
+expect = "C5 D8 59 5C 24 E0"
+write  = "C5 D8 59 5C 24 20"
+
+# ==============================================================================
+# skinning_mode0_loop_exit
+# Redirects exit jump to mode 0 epilogue at 0x027940d4.
+# address = 0x2793e8f
+# ==============================================================================
+[[patch]]
+name = "skinning_mode0_loop_exit"
+pattern = "FF CB 0F 85 A1 FE FF FF E9 20 02 00 00"
+offset = 8
+expect = "E9 20 02 00 00"
+write  = "E9 40 02 00 00"
+
+# ==============================================================================
+# skinning_mode0_epilogue
+# Epilogue at 0x027940d4: restores stack (ADD RSP, 0x40), pops RBX, and returns.
+# address = 0x27940d4
+# ==============================================================================
+[[patch]]
+name = "skinning_mode0_epilogue"
+pattern = "41 89 D8 5B E9 8C EB FF FF 90 90 90 90 90 90 90 90 90 90 90 90"
+offset = 9
+expect = "90 90 90 90 90 90 90 90 90 90 90 90"
+write  = "48 83 C4 40 5B C3 90 90 90 90 90 90"
+
+# ==============================================================================
+# skinning_mode1_stack_alloc
+# Allocates 72-byte stack frame (SUB RSP, 0x48) before loop and stores reciprocal/scale floats above RSP.
+# address = 0x279226c
+# ==============================================================================
+[[patch]]
+name = "skinning_mode1_stack_alloc"
+pattern = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 E8 C4 C1 79 6E C2 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 D8"
+offset = 0
+expect = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 E8 C4 C1 79 6E C2 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 D8"
+write  = "C5 F2 5E D0 C5 F9 70 D2 00 C5 F9 70 C0 00 48 83 EC 48 C5 F8 29 54 24 30 C5 F8 29 44 24 20 90 90 90 90 90 90"
+
+# ==============================================================================
+# skinning_mode1_loop_read1
+# Reads reciprocal scale factor from [RSP + 0x30] instead of [RSP - 0x18].
+# address = 0x279230f
+# ==============================================================================
+[[patch]]
+name = "skinning_mode1_loop_read1"
+pattern = "C5 79 70 D2 FF C5 F8 59 44 24 E8"
+offset = 5
+expect = "C5 F8 59 44 24 E8"
+write  = "C5 F8 59 44 24 30"
+
+# ==============================================================================
+# skinning_mode1_loop_read2
+# Reads scale factor from [RSP + 0x20] instead of [RSP - 0x28].
+# address = 0x279237c
+# ==============================================================================
+[[patch]]
+name = "skinning_mode1_loop_read2"
+pattern = "C5 B0 58 C0 C5 F8 59 44 24 D8"
+offset = 4
+expect = "C5 F8 59 44 24 D8"
+write  = "C5 F8 59 44 24 20"
+
+# ==============================================================================
+# skinning_mode1_epilogue
+# Epilogue at 0x02792448: restores stack (ADD RSP, 0x48) and returns.
+# address = 0x2792448
+# ==============================================================================
+[[patch]]
+name = "skinning_mode1_epilogue"
+pattern = "FF C8 0F 85 48 FE FF FF C3 90 90 90 90 90 90 90"
+offset = 8
+expect = "C3 90 90 90 90 90 90 90"
+write  = "48 83 C4 48 C3 90 90 90"
+
+# ==============================================================================
+# skinning_mode2_stack_alloc
+# Allocates 72-byte stack frame (SUB RSP, 0x48) before loop and stores reciprocal/scale floats above RSP.
+# address = 0x2792484
+# ==============================================================================
+[[patch]]
+name = "skinning_mode2_stack_alloc"
+pattern = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 E8 C5 F9 6E C0 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 D8"
+offset = 0
+expect = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 E8 C5 F9 6E C0 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 D8"
+write  = "C5 F2 5E D0 C5 F9 70 D2 00 C5 F9 70 C0 00 48 83 EC 48 C5 F8 29 54 24 30 C5 F8 29 44 24 20 90 90 90 90 90"
+
+# ==============================================================================
+# skinning_mode2_loop_read1
+# Reads reciprocal scale factor from [RSP + 0x30] instead of [RSP - 0x18].
+# address = 0x27925ce
+# ==============================================================================
+[[patch]]
+name = "skinning_mode2_loop_read1"
+pattern = "C5 F8 5B ED C5 D0 59 6C 24 E8"
+offset = 4
+expect = "C5 D0 59 6C 24 E8"
+write  = "C5 D0 59 6C 24 30"
+
+# ==============================================================================
+# skinning_mode2_loop_read2
+# Reads scale factor from [RSP + 0x20] instead of [RSP - 0x28].
+# address = 0x2792673
+# ==============================================================================
+[[patch]]
+name = "skinning_mode2_loop_read2"
+pattern = "C5 F8 10 25 ?? ?? ?? ?? C5 E0 59 5C 24 D8"
+offset = 8
+expect = "C5 E0 59 5C 24 D8"
+write  = "C5 E0 59 5C 24 20"
+
+# ==============================================================================
+# skinning_mode2_loop_exit
+# Redirects exit jump to mode 2 epilogue at 0x027928a5.
+# address = 0x27926fb
+# ==============================================================================
+[[patch]]
+name = "skinning_mode2_loop_exit"
+pattern = "41 FF C8 0F 85 B5 FD FF FF 5B 41 5E C3 90"
+offset = 9
+expect = "5B 41 5E C3 90"
+write  = "E9 A5 01 00 00"
+
+# ==============================================================================
+# skinning_mode2_epilogue
+# Epilogue at 0x027928a5: restores stack (ADD RSP, 0x48), pops registers, and returns.
+# address = 0x27928a5
+# ==============================================================================
+[[patch]]
+name = "skinning_mode2_epilogue"
+pattern = "41 FF C8 0F 85 AF FE FF FF 5B 41 5E C3 90 90 90 90 90 90 90 90 90 90 90"
+offset = 13
+expect = "90 90 90 90 90 90 90 90 90 90 90"
+write  = "48 83 C4 48 5B 41 5E C3 90 90 90"
+
+# ==============================================================================
+# skinning_mode3_stack_alloc
+# Allocates 64-byte stack frame (SUB RSP, 0x40) before loop and stores reciprocal/scale floats above RSP.
+# address = 0x27928de
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_stack_alloc"
+pattern = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 F0 C5 F9 6E C3 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 E0"
+offset = 0
+expect = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 F0 C5 F9 6E C3 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 E0"
+write  = "C5 F2 5E D0 C5 F9 70 D2 00 C5 F9 70 C0 00 48 83 EC 40 C5 F8 29 54 24 30 C5 F8 29 44 24 20 90 90 90 90 90"
+
+# ==============================================================================
+# skinning_mode3_loop_read1
+# Reads reciprocal scale factor from [RSP + 0x30] instead of [RSP - 0x10].
+# address = 0x2792add
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_loop_read1"
+pattern = "C5 F8 5B C9 C5 70 59 74 24 F0"
+offset = 4
+expect = "C5 70 59 74 24 F0"
+write  = "C5 70 59 74 24 30"
+
+# ==============================================================================
+# skinning_mode3_loop_read2
+# Reads scale factor from [RSP + 0x20] instead of [RSP - 0x20].
+# address = 0x2792bb1
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_loop_read2"
+pattern = "C5 B8 58 C9 C5 F0 59 4C 24 E0"
+offset = 4
+expect = "C5 F0 59 4C 24 E0"
+write  = "C5 F0 59 4C 24 20"
+
+# ==============================================================================
+# skinning_mode3_epilogue
+# Epilogue at 0x02792c51: restores stack (ADD RSP, 0x48 instead of ADD RSP, 8), pops registers, and returns.
+# address = 0x2792c51
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_epilogue"
+pattern = "41 FF C8 0F 85 BF FC FF FF 48 83 C4 08 5B 41 5E C3"
+offset = 9
+expect = "48 83 C4 08"
+write  = "48 83 C4 48"
+
+# ==============================================================================
+# skinning_mode3_pos_stack_alloc
+# Allocates 72-byte stack frame (SUB RSP, 0x48) before loop in FUN_02792c60 and stores reciprocal/scale floats above RSP.
+# address = 0x2792c96
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_stack_alloc"
+pattern = "C5 F8 5B C9 C5 F8 29 4C 24 B8 C4 E3 79 04 C0 00 C5 F8 29 44 24 C8 0F 1F 40"
+offset = 0
+expect = "C5 F8 5B C9 C5 F8 29 4C 24 B8 C4 E3 79 04 C0 00 C5 F8 29 44 24 C8 0F 1F 40 00"
+write  = "C5 F8 5B C9 48 83 EC 48 C5 F8 29 0C 24 C5 F9 70 C0 00 C5 F8 29 44 24 10 90 90"
+
+# ==============================================================================
+# skinning_mode3_pos_loop_temp1
+# Stores temporary bone accumulator to [RSP + 0x20] instead of [RSP - 0x28].
+# address = 0x2792d53
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_loop_temp1"
+pattern = "20 C5 F8 29 54 24 D8"
+offset = 1
+expect = "C5 F8 29 54 24 D8"
+write  = "C5 F8 29 54 24 20"
+
+# ==============================================================================
+# skinning_mode3_pos_loop_temp2
+# Stores temporary bone accumulator to [RSP + 0x30] instead of [RSP - 0x18].
+# address = 0x2792d6d
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_loop_temp2"
+pattern = "30 C5 F8 29 54 24 E8"
+offset = 1
+expect = "C5 F8 29 54 24 E8"
+write  = "C5 F8 29 54 24 30"
+
+# ==============================================================================
+# skinning_mode3_pos_loop_read1
+# Reads temporary bone accumulator from [RSP + 0x30] instead of [RSP - 0x18].
+# address = 0x2792db1
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_loop_read1"
+pattern = "C5 E8 58 4C 24 E8"
+offset = 0
+expect = "C5 E8 58 4C 24 E8"
+write  = "C5 E8 58 4C 24 30"
+
+# ==============================================================================
+# skinning_mode3_pos_loop_read2
+# Reads temporary bone accumulator from [RSP + 0x20] instead of [RSP - 0x28].
+# address = 0x2792de7
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_loop_read2"
+pattern = "C5 10 58 5C 24 D8"
+offset = 0
+expect = "C5 10 58 5C 24 D8"
+write  = "C5 10 58 5C 24 20"
+
+# ==============================================================================
+# skinning_mode3_pos_loop_temp3
+# Stores temporary accumulator to [RSP + 0x30] instead of [RSP - 0x18].
+# address = 0x2792e02
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_loop_temp3"
+pattern = "D2 C5 F8 29 4C 24 E8"
+offset = 1
+expect = "C5 F8 29 4C 24 E8"
+write  = "C5 F8 29 4C 24 30"
+
+# ==============================================================================
+# skinning_mode3_pos_loop_read3
+# Reads temporary accumulator from [RSP + 0x30] instead of [RSP - 0x18].
+# address = 0x2792e34
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_loop_read3"
+pattern = "C5 78 58 5C 24 E8"
+offset = 0
+expect = "C5 78 58 5C 24 E8"
+write  = "C5 78 58 5C 24 30"
+
+# ==============================================================================
+# skinning_mode3_pos_loop_scale1
+# Reads reciprocal scale factor from [RSP + 0x10] instead of [RSP - 0x38].
+# address = 0x2792eaa
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_loop_scale1"
+pattern = "C5 D8 59 64 24 C8"
+offset = 0
+expect = "C5 D8 59 64 24 C8"
+write  = "C5 D8 59 64 24 10"
+
+# ==============================================================================
+# skinning_mode3_pos_loop_scale2
+# Reads scale factor from [RSP + 0x00] instead of [RSP - 0x48].
+# address = 0x2792efe
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_loop_scale2"
+pattern = "C5 F8 59 44 24 B8"
+offset = 0
+expect = "C5 F8 59 44 24 B8"
+write  = "C5 F8 59 44 24 00"
+
+# ==============================================================================
+# skinning_mode3_pos_exit
+# Redirects early return when vertex count is 0 to skip ADD RSP in epilogue.
+# address = 0x2792c77
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_exit"
+pattern = "0F 84 A6 02 00 00 C5 FA"
+offset = 0
+expect = "0F 84 A6 02 00 00"
+write  = "0F 84 AA 02 00 00"
+
+# ==============================================================================
+# skinning_mode3_pos_epilogue
+# Epilogue at 0x02792f23: restores stack (ADD RSP, 0x48), pops registers, and returns.
+# address = 0x2792f23
+# ==============================================================================
+[[patch]]
+name = "skinning_mode3_pos_epilogue"
+pattern = "FF 5B 41 5C 41 5E 41 5F C3 90 90 90 90 90"
+offset = 1
+expect = "5B 41 5C 41 5E 41 5F C3 90 90 90 90 90"
+write  = "48 83 C4 48 5B 41 5C 41 5E 41 5F C3 90"
+
+# ==============================================================================
+# mat_mult_stack_alloc
+# Allocates 56-byte stack frame (SUB RSP, 0x38) in FUN_027945d0.
+# address = 0x27945eb
+# ==============================================================================
+[[patch]]
+name = "mat_mult_stack_alloc"
+pattern = "C5 D0 57 ED C4 41 08 57 F6 C4 41 00 57 FF C4 41 18 57 E4 66 90"
+offset = 0
+expect = "C5 D0 57 ED C4 41 08 57 F6 C4 41 00 57 FF C4 41 18 57 E4 66 90"
+write  = "48 83 EC 38 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90"
+
+# ==============================================================================
+# mat_mult_temp1
+# Stores bone matrix row accumulator to [RSP + 0x20] instead of [RSP - 0x18].
+# address = 0x2794605
+# ==============================================================================
+[[patch]]
+name = "mat_mult_temp1"
+pattern = "20 C5 F8 29 6C 24 E8"
+offset = 1
+expect = "C5 F8 29 6C 24 E8"
+write  = "C5 F8 29 6C 24 20"
+
+# ==============================================================================
+# mat_mult_temp2
+# Stores bone matrix row accumulator to [RSP + 0x10] instead of [RSP - 0x28].
+# address = 0x2794676
+# ==============================================================================
+[[patch]]
+name = "mat_mult_temp2"
+pattern = "C5 F8 29 44 24 D8 C4"
+offset = 0
+expect = "C5 F8 29 44 24 D8"
+write  = "C5 F8 29 44 24 10"
+
+# ==============================================================================
+# mat_mult_read1
+# Reads bone matrix row accumulator from [RSP + 0x10] instead of [RSP - 0x28].
+# address = 0x27946e3
+# ==============================================================================
+[[patch]]
+name = "mat_mult_read1"
+pattern = "C5 E0 58 5C 24 D8"
+offset = 0
+expect = "C5 E0 58 5C 24 D8"
+write  = "C5 E0 58 5C 24 10"
+
+# ==============================================================================
+# mat_mult_temp3
+# Reads bone matrix row accumulator from [RSP + 0x20] instead of [RSP - 0x18].
+# address = 0x2794709
+# ==============================================================================
+[[patch]]
+name = "mat_mult_temp3"
+pattern = "FF C5 F8 28 6C 24 E8"
+offset = 1
+expect = "C5 F8 28 6C 24 E8"
+write  = "C5 F8 28 6C 24 20"
+
+# ==============================================================================
+# mat_mult_early_exit
+# Redirects early return when bone count is 0 to dedicated return in cushion.
+# address = 0x27945e5
+# ==============================================================================
+[[patch]]
+name = "mat_mult_early_exit"
+pattern = "C4 41 18 57 E4 85 C9 0F 84 97 01 00 00"
+offset = 7
+expect = "0F 84 97 01 00 00"
+write  = "0F 84 C0 01 00 00"
+
+# ==============================================================================
+# mat_mult_epilogue
+# Epilogue at 0x027947a6: restores stack (ADD RSP, 0x38), returns, and provides early return stub.
+# address = 0x27947a6
+# ==============================================================================
+[[patch]]
+name = "mat_mult_epilogue"
+pattern = "C3 90 90 90 90 90 90 90 90 90 C7 05 06"
+offset = 0
+expect = "C3 90 90 90 90 90 90 90 90 90"
+write  = "48 83 C4 38 C3 30 C0 C3 90 90"

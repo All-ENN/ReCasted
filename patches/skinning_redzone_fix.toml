@@ -1,0 +1,185 @@
+[meta]
+title = "Fix Intel 11+ Gen / Win10 CPU Skinning Vertex Glitch (Red Zone Fix)"
+author = "ALR Labs"
+description = "Eliminates vertex explosion and stretched geometry on Intel 11th+ Gen CPUs under Windows 10 by properly allocating stack frames in Luna Engine CPU skinning functions instead of relying on System V AMD64 Red Zone."
+version = "1.0.1"
+builds = ["CUSA01073", "CUSA01047"]
+incompatible = ["skinning_redzone_fix_v2.toml"]
+
+# ==============================================================================
+# MODE 0: 1-BONE SKINNING WITH NORMALS (FUN_02793c90)
+# ==============================================================================
+
+[[patch]]
+name = "skinning_mode0_stack_alloc"
+# Allocates 64-byte stack frame (SUB RSP, 0x40) before loop and stores reciprocal/scale floats above RSP.
+# address = 0x02793d0d
+pattern = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 F0 C5 F9 6E C2 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 E0"
+offset = 0
+expect = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 F0 C5 F9 6E C2 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 E0"
+write  = "C5 F2 5E D0 C5 F9 70 D2 00 C5 F9 70 C0 00 48 83 EC 40 C5 F8 29 54 24 30 C5 F8 29 44 24 20 90 90 90 90 90"
+
+[[patch]]
+name = "skinning_mode0_loop_read1"
+# Reads reciprocal scale factor from [RSP + 0x30] instead of [RSP - 0x10].
+# address = 0x02793d56
+pattern = "C5 F8 5B ED C5 D0 59 6C 24 F0"
+offset = 4
+expect = "C5 D0 59 6C 24 F0"
+write  = "C5 D0 59 6C 24 30"
+
+[[patch]]
+name = "skinning_mode0_loop_read2"
+# Reads scale factor from [RSP + 0x20] instead of [RSP - 0x20].
+# address = 0x02793e24
+pattern = "C4 C1 58 58 E1 C5 D8 59 5C 24 E0"
+offset = 5
+expect = "C5 D8 59 5C 24 E0"
+write  = "C5 D8 59 5C 24 20"
+
+[[patch]]
+name = "skinning_mode0_loop_exit"
+# Redirects exit jump to mode 0 epilogue at 0x027940d4.
+# address = 0x02793e8f
+pattern = "FF CB 0F 85 A1 FE FF FF E9 20 02 00 00"
+offset = 8
+expect = "E9 20 02 00 00"
+write  = "E9 40 02 00 00"
+
+[[patch]]
+name = "skinning_mode0_epilogue"
+# Epilogue at 0x027940d4: restores stack (ADD RSP, 0x40), pops RBX, and returns.
+# address = 0x027940d4
+pattern = "41 89 D8 5B E9 8C EB FF FF 90 90 90 90 90 90 90 90 90 90 90 90"
+offset = 9
+expect = "90 90 90 90 90 90 90 90 90 90 90 90"
+write  = "48 83 C4 40 5B C3 90 90 90 90 90 90"
+
+# ==============================================================================
+# MODE 1: 2-BONE SKINNING WITH NORMALS (FUN_02792220)
+# ==============================================================================
+
+[[patch]]
+name = "skinning_mode1_stack_alloc"
+# Allocates 72-byte stack frame (SUB RSP, 0x48) before loop and stores reciprocal/scale floats above RSP.
+# address = 0x0279226c
+pattern = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 E8 C4 C1 79 6E C2 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 D8"
+offset = 0
+expect = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 E8 C4 C1 79 6E C2 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 D8"
+write  = "C5 F2 5E D0 C5 F9 70 D2 00 C5 F9 70 C0 00 48 83 EC 48 C5 F8 29 54 24 30 C5 F8 29 44 24 20 90 90 90 90 90 90"
+
+[[patch]]
+name = "skinning_mode1_loop_read1"
+# Reads reciprocal scale factor from [RSP + 0x30] instead of [RSP - 0x18].
+# address = 0x0279230f
+pattern = "C5 79 70 D2 FF C5 F8 59 44 24 E8"
+offset = 5
+expect = "C5 F8 59 44 24 E8"
+write  = "C5 F8 59 44 24 30"
+
+[[patch]]
+name = "skinning_mode1_loop_read2"
+# Reads scale factor from [RSP + 0x20] instead of [RSP - 0x28].
+# address = 0x0279237c
+pattern = "C5 B0 58 C0 C5 F8 59 44 24 D8"
+offset = 4
+expect = "C5 F8 59 44 24 D8"
+write  = "C5 F8 59 44 24 20"
+
+[[patch]]
+name = "skinning_mode1_epilogue"
+# Epilogue at 0x02792448: restores stack (ADD RSP, 0x48) and returns.
+# address = 0x02792448
+pattern = "FF C8 0F 85 48 FE FF FF C3 90 90 90 90 90 90 90"
+offset = 8
+expect = "C3 90 90 90 90 90 90 90"
+write  = "48 83 C4 48 C3 90 90 90"
+
+# ==============================================================================
+# MODE 2: 3-BONE SKINNING WITH NORMALS (FUN_02792450)
+# ==============================================================================
+
+[[patch]]
+name = "skinning_mode2_stack_alloc"
+# Allocates 72-byte stack frame (SUB RSP, 0x48) before loop and stores reciprocal/scale floats above RSP.
+# address = 0x02792484
+pattern = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 E8 C5 F9 6E C0 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 D8"
+offset = 0
+expect = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 E8 C5 F9 6E C0 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 D8"
+write  = "C5 F2 5E D0 C5 F9 70 D2 00 C5 F9 70 C0 00 48 83 EC 48 C5 F8 29 54 24 30 C5 F8 29 44 24 20 90 90 90 90 90"
+
+[[patch]]
+name = "skinning_mode2_loop_read1"
+# Reads reciprocal scale factor from [RSP + 0x30] instead of [RSP - 0x18].
+# address = 0x027925ce
+pattern = "C5 F8 5B ED C5 D0 59 6C 24 E8"
+offset = 4
+expect = "C5 D0 59 6C 24 E8"
+write  = "C5 D0 59 6C 24 30"
+
+[[patch]]
+name = "skinning_mode2_loop_read2"
+# Reads scale factor from [RSP + 0x20] instead of [RSP - 0x28].
+# address = 0x02792673
+pattern = "C5 F8 10 25 ?? ?? ?? ?? C5 E0 59 5C 24 D8"
+offset = 8
+expect = "C5 E0 59 5C 24 D8"
+write  = "C5 E0 59 5C 24 20"
+
+[[patch]]
+name = "skinning_mode2_loop_exit"
+# Redirects exit jump to mode 2 epilogue at 0x027928a5.
+# address = 0x027926fb
+pattern = "41 FF C8 0F 85 B5 FD FF FF 5B 41 5E C3 90"
+offset = 9
+expect = "5B 41 5E C3 90"
+write  = "E9 A5 01 00 00"
+
+[[patch]]
+name = "skinning_mode2_epilogue"
+# Epilogue at 0x027928a5: restores stack (ADD RSP, 0x48), pops registers, and returns.
+# address = 0x027928a5
+pattern = "41 FF C8 0F 85 AF FE FF FF 5B 41 5E C3 90 90 90 90 90 90 90 90 90 90 90"
+offset = 13
+expect = "90 90 90 90 90 90 90 90 90 90 90"
+write  = "48 83 C4 48 5B 41 5E C3 90 90 90"
+
+# ==============================================================================
+# MODE 3: 4-BONE SKINNING WITH NORMALS (FUN_027928b0)
+# ==============================================================================
+
+[[patch]]
+name = "skinning_mode3_stack_alloc"
+# Allocates 64-byte stack frame (SUB RSP, 0x40) before loop and stores reciprocal/scale floats above RSP.
+# address = 0x027928de
+pattern = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 F0 C5 F9 6E C3 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 E0"
+offset = 0
+expect = "C5 F2 5E C0 C4 E3 79 04 C0 00 C5 F8 29 44 24 F0 C5 F9 6E C3 C5 F9 70 C0 00 C5 F8 5B C0 C5 F8 29 44 24 E0"
+write  = "C5 F2 5E D0 C5 F9 70 D2 00 C5 F9 70 C0 00 48 83 EC 40 C5 F8 29 54 24 30 C5 F8 29 44 24 20 90 90 90 90 90"
+
+[[patch]]
+name = "skinning_mode3_loop_read1"
+# Reads reciprocal scale factor from [RSP + 0x30] instead of [RSP - 0x10].
+# address = 0x02792add
+pattern = "C5 F8 5B C9 C5 70 59 74 24 F0"
+offset = 4
+expect = "C5 70 59 74 24 F0"
+write  = "C5 70 59 74 24 30"
+
+[[patch]]
+name = "skinning_mode3_loop_read2"
+# Reads scale factor from [RSP + 0x20] instead of [RSP - 0x20].
+# address = 0x02792bb1
+pattern = "C5 B8 58 C9 C5 F0 59 4C 24 E0"
+offset = 4
+expect = "C5 F0 59 4C 24 E0"
+write  = "C5 F0 59 4C 24 20"
+
+[[patch]]
+name = "skinning_mode3_epilogue"
+# Epilogue at 0x02792c51: restores stack (ADD RSP, 0x48 instead of ADD RSP, 8), pops registers, and returns.
+# address = 0x02792c51
+pattern = "41 FF C8 0F 85 BF FC FF FF 48 83 C4 08 5B 41 5E C3"
+offset = 9
+expect = "48 83 C4 08"
+write  = "48 83 C4 48"

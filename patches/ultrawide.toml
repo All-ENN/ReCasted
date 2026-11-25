@@ -5,7 +5,7 @@ description = "Removes pillarboxing, unlocks the gameplay aspect ratio clamp, an
 version = "1.0.0"
 builds = ["CUSA01073", "CUSA01047"]
 requires = ["unlock_alloc_limits"]
-incompatible = ["resolution.toml"]
+incompatible = ["resolution.toml", "neo_mode"]
 
 [param.resolution]
 type = "preset"

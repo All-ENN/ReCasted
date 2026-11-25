@@ -70,10 +70,12 @@ Patch payloads support variable substitution from parameters and arithmetic eval
 | Patch File | Description | Options & Requirements |
 |---|---|---|
 | `patches/fps_target.toml` | Framerate scale unlock (native 60 FPS is configured in Settings) | 90 FPS, 120 FPS, 144 FPS, 240 FPS.<br>**Requires:** Disable VBLANK (`disable_vblank`). |
-| `patches/ultrawide.toml` | 21:9 ultrawide with pillarbox/letterbox bypass, aspect ratio clamp bypass, and G-Buffer resolution unlock | 2560x1080, 3440x1440, 3840x1440.<br>**Requires:** Unlock Allocation Limits (`unlock_alloc_limits`).<br>**Incompatible with:** `resolution.toml`. |
-| `patches/resolution.toml` | Custom swapchain resolution override for 1440p and 4K displays (native 1080p is default game resolution) | 1440p (2K), 4K.<br>**Requires:** Unlock Allocation Limits (`unlock_alloc_limits`).<br>**Incompatible with:** `ultrawide.toml`. |
+| `patches/ultrawide.toml` | 21:9 ultrawide with pillarbox/letterbox bypass, aspect ratio clamp bypass, and G-Buffer resolution unlock | 2560x1080, 3440x1440, 3840x1440.<br>**Requires:** Unlock Allocation Limits (`unlock_alloc_limits`).<br>**Incompatible with:** `resolution.toml`, PS4 Pro / Neo Mode (`neo_mode`). |
+| `patches/resolution.toml` | Custom swapchain resolution override for 1440p and 4K displays (native 1080p is default game resolution) | 1440p (2K), 4K.<br>**Requires:** Unlock Allocation Limits (`unlock_alloc_limits`).<br>**Incompatible with:** `ultrawide.toml`, PS4 Pro / Neo Mode (`neo_mode`). |
 | `patches/dlc_bouncer.toml` | Bypasses PSN entitlement checks to unlock the pre-order bonus weapon "The Bouncer" in the Gadgetron vendor | Works across all regions (CUSA01073 & CUSA01047). |
 | `patches/debug_menu.toml` | Enables the internal developer debug menu | By Lance McDonald (manfightdragon). Works on CUSA01073 & CUSA01047. |
+| `patches/skinning_redzone_fix.toml` | Allocates stack frames in Luna Engine CPU skinning functions (modes 0–3) to prevent vertex explosions on Intel 11th+ Gen CPUs under Windows | CUSA01073 & CUSA01047.<br>**Incompatible with:** `skinning_redzone_fix_v2.toml`. |
+| `patches/skinning_redzone_fix_v2.toml` | Extended alternative to `skinning_redzone_fix.toml` with broader Red Zone stack protection (modes 0–3, 4-bone depth/shadow skinning, and bone matrix multiplication) | CUSA01073 & CUSA01047.<br>**Incompatible with:** `skinning_redzone_fix.toml`. |
 
 ---
 
