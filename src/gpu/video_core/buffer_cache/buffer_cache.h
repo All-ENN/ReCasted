@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -38,6 +40,7 @@ namespace VideoCore {
 class TextureCache;
 class MemoryTracker;
 class PageManager;
+struct CpFrameProfile;
 
 enum class ObtainBufferFlags {
     None = 0,
@@ -54,7 +57,7 @@ class BufferCache {
     static constexpr u64 ARENA_PAGE_SIZE = u64{1} << ARENA_PAGE_BITS;
     static constexpr u64 NUM_ARENA_PAGES = u64{1} << (ADDRESS_SPACE_BITS - ARENA_PAGE_BITS);
     static constexpr u64 MIN_BLOCK_SIZE = 16_KB;
-    static constexpr u64 STREAM_THRESHOLD = 16_KB;
+    static constexpr u64 DEFAULT_STREAM_THRESHOLD = 16_KB;
 
 public:
     explicit BufferCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
@@ -116,6 +119,11 @@ public:
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(
         VAddr device_addr, u32 size, ObtainBufferFlags flags = ObtainBufferFlags::None);
 
+    /// Variant of ObtainBuffer that consumes a pre-resolved backing pointer for stream copies.
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferResolved(
+        VAddr device_addr, u32 size, const void* resolved_backing,
+        ObtainBufferFlags flags = ObtainBufferFlags::None);
+
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
 
@@ -143,6 +151,12 @@ public:
     };
     FastPathStats DrainFastPathStats() {
         return std::exchange(fast_stats, {});
+    }
+    [[nodiscard]] const FastPathStats& PeekFastPathStats() const noexcept {
+        return fast_stats;
+    }
+    void SetObtainProfile(CpFrameProfile* prof) noexcept {
+        obtain_prof_ = prof;
     }
 
 private:
@@ -194,13 +208,126 @@ private:
     void MergeReadbackReturns();
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
-                           bool is_texel_buffer);
+                           bool is_texel_buffer, u64* uploaded_bytes = nullptr);
 
     bool SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size);
 
     /// Streams a read-only range through the copy lane. Returns the stream buffer offset, or
     /// nullopt when the range must be copied inline.
     std::optional<u64> StreamViaLane(VAddr device_addr, u32 size);
+
+    std::pair<const Buffer*, u64> ObtainBufferImpl(VAddr device_addr, u32 size,
+                                                   const void* resolved_backing,
+                                                   ObtainBufferFlags flags);
+
+    struct CleanArenaEntry {
+        VAddr addr{0};
+        u64 epoch{0};
+        const Buffer* arena{nullptr};
+        u64 offset{0};
+        u32 size{0};
+        u32 texel_epoch{0};
+    };
+    static constexpr size_t kCleanEpochShift = 18; // 256 KB granularity (matches RC_FAULT_WINDOW)
+    static constexpr size_t kCleanEpochBuckets = 1024;
+    static constexpr size_t kCleanMemoMaxBuckets = 16; // memoize fine ranges up to 4 MB
+    static constexpr size_t kCleanSuperShift = 25;     // 32 MB granularity for large V# pools
+    static constexpr size_t kCleanSuperBuckets = 256;
+    static constexpr size_t kCleanSuperMaxBuckets = 129; // covers all u32 sizes up to 4 GB
+    static constexpr size_t kCleanArenaSets = 2048;
+    static constexpr size_t kCleanArenaWays = 4;
+    struct CleanEpochBucket {
+        // Low 16 bits hold active_writers; high 48 bits hold the mutation epoch.
+        std::atomic<u64> state{u64{2} << 16};
+    };
+    struct CleanEpochState {
+        std::array<CleanEpochBucket, kCleanEpochBuckets> fine{};
+        std::array<CleanEpochBucket, kCleanSuperBuckets> super{};
+    };
+    std::array<CleanArenaEntry, kCleanArenaSets * kCleanArenaWays> clean_arena_memo_{};
+    u8 clean_arena_rr_[kCleanArenaSets]{};
+    CleanEpochState clean_epochs_{};
+
+    static constexpr size_t CleanBucketIndex(VAddr addr) noexcept {
+        return (addr >> kCleanEpochShift) & (kCleanEpochBuckets - 1);
+    }
+
+    static u64 ReadBucketSpanEpoch(const CleanEpochBucket* buckets, size_t num_buckets, u64 b0,
+                                   size_t nb) noexcept {
+        const size_t mask = num_buckets - 1;
+        if (nb == 1) [[likely]] {
+            const u64 s = buckets[b0 & mask].state.load(std::memory_order_acquire);
+            return (s & 0xFFFFULL) == 0 ? (s >> 16) : 0;
+        }
+        u64 sum = 0;
+        for (size_t i = 0; i < nb; ++i) {
+            const u64 s = buckets[(b0 + i) & mask].state.load(std::memory_order_acquire);
+            if ((s & 0xFFFFULL) != 0) {
+                return 0;
+            }
+            sum += (s >> 16);
+        }
+        for (size_t i = 0; i < nb; ++i) {
+            if ((buckets[(b0 + i) & mask].state.load(std::memory_order_acquire) & 0xFFFFULL) != 0) {
+                return 0;
+            }
+        }
+        return sum;
+    }
+
+    u64 ReadCleanBucketEpoch(u64 b0, size_t nb, bool use_super) const noexcept {
+        return use_super ? ReadBucketSpanEpoch(clean_epochs_.super.data(), kCleanSuperBuckets, b0, nb)
+                         : ReadBucketSpanEpoch(clean_epochs_.fine.data(), kCleanEpochBuckets, b0, nb);
+    }
+
+    struct CleanMutationGuard {
+        template <size_t NumBuckets>
+        struct Span {
+            size_t first{0};
+            size_t count{0};
+            void Begin(std::array<CleanEpochBucket, NumBuckets>& buckets, VAddr addr, u64 size,
+                       size_t shift) noexcept {
+                const u64 b0 = addr >> shift;
+                const u64 b1 = (addr + size - 1) >> shift;
+                const u64 n = b1 - b0 + 1;
+                if (n >= NumBuckets) {
+                    first = 0;
+                    count = NumBuckets;
+                } else {
+                    first = static_cast<size_t>(b0) & (NumBuckets - 1);
+                    count = static_cast<size_t>(n);
+                }
+                for (size_t i = 0; i < count; ++i) {
+                    auto& bucket = buckets[(first + i) & (NumBuckets - 1)];
+                    bucket.state.fetch_add((u64{1} << 16) + 1ULL, std::memory_order_acq_rel);
+                }
+            }
+            void End(std::array<CleanEpochBucket, NumBuckets>& buckets) noexcept {
+                for (size_t i = 0; i < count; ++i) {
+                    auto& bucket = buckets[(first + i) & (NumBuckets - 1)];
+                    bucket.state.fetch_add((u64{1} << 16) - 1ULL, std::memory_order_release);
+                }
+            }
+        };
+
+        CleanEpochState& state;
+        Span<kCleanEpochBuckets> fine_span{};
+        Span<kCleanSuperBuckets> super_span{};
+
+        CleanMutationGuard(CleanEpochState& s, VAddr addr, u64 size) noexcept : state{s} {
+            if (size == 0) {
+                return;
+            }
+            fine_span.Begin(state.fine, addr, size, kCleanEpochShift);
+            super_span.Begin(state.super, addr, size, kCleanSuperShift);
+        }
+        ~CleanMutationGuard() noexcept {
+            fine_span.End(state.fine);
+            super_span.End(state.super);
+        }
+    };
+
+    CpFrameProfile* obtain_prof_{nullptr};
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
@@ -212,6 +339,9 @@ private:
     std::unique_ptr<MemoryTracker> memory_tracker;
 
     StreamBuffer stream_buffer;
+    u64 stream_threshold{DEFAULT_STREAM_THRESHOLD};
+    u32 stream_lane_min_bytes_{0};
+    bool stream_lane_enabled_{false};
     Buffer gds_buffer;
     std::unique_ptr<Buffer> null_index_buffer;
     RangeSet gpu_modified_ranges;

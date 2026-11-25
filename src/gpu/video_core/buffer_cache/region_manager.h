@@ -3,9 +3,14 @@
 
 #pragma once
 
+#include <atomic>
 #include <bit>
 #include <numeric>
 #include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "common/adaptive_mutex.h"
 #include "common/cpu_pause.h"
@@ -16,7 +21,21 @@
 
 namespace VideoCore {
 
-#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#ifdef _WIN32
+struct WinSrwLock {
+    SRWLOCK inner_ = SRWLOCK_INIT;
+    void lock() noexcept {
+        AcquireSRWLockExclusive(&inner_);
+    }
+    bool try_lock() noexcept {
+        return TryAcquireSRWLockExclusive(&inner_) != 0;
+    }
+    void unlock() noexcept {
+        ReleaseSRWLockExclusive(&inner_);
+    }
+};
+using LockType = WinSrwLock;
+#elif defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP)
 using LockType = Common::AdaptiveMutex;
 #else
 using LockType = std::mutex;
@@ -43,7 +62,7 @@ public:
         if (inner_.try_lock()) {
             return;
         }
-        const bool is_gpu = is_gpu_thread;
+        const bool is_gpu = IsGpuThread();
         if (is_gpu) ++contended_;
         for (u32 r = 0; r < rounds; ++r) {
             for (int p = 0; p < SPINS_PER_ROUND; ++p) {
@@ -79,11 +98,34 @@ public:
                      std::exchange(blocked_, u64{0}), std::exchange(rounds_used_, u64{0})};
     }
 
+    static void SetGpuThread() noexcept {
+#if defined(_WIN32) && defined(__x86_64__)
+        uintptr_t teb;
+        __asm__("movq %%gs:0x30, %0" : "=r"(teb));
+        gpu_thread_token_.store(teb, std::memory_order_relaxed);
+#else
+        is_gpu_thread = true;
+#endif
+    }
+
+    static bool IsGpuThread() noexcept {
+#if defined(_WIN32) && defined(__x86_64__)
+        const uintptr_t tok = gpu_thread_token_.load(std::memory_order_relaxed);
+        uintptr_t teb;
+        __asm__("movq %%gs:0x30, %0" : "=r"(teb));
+        return tok != 0 && teb == tok;
+#else
+        return is_gpu_thread;
+#endif
+    }
+
     static inline u32 default_spin_rounds{32};
     static inline thread_local bool is_gpu_thread{false};
 
 private:
     static constexpr int SPINS_PER_ROUND = 16;
+
+    static inline std::atomic<uintptr_t> gpu_thread_token_{0};
 
     static inline u64 contended_{};
     static inline u64 spun_{};
@@ -239,6 +281,9 @@ public:
     template <Type type>
     bool IsRegionModified(u64 offset, u64 size) noexcept {
         const auto& state = GetRegionBits<type>();
+        if (state.set_summary == 0) [[likely]] {
+            return false;
+        }
         const auto [start_word, start_page, end_word, end_page] = GetBounds(offset, size);
         const auto [start_mask, end_mask] = GetMasks(start_page, end_page);
         if (start_word == end_word) [[likely]] {

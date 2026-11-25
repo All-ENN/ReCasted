@@ -19,6 +19,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/perf_stats.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -76,6 +77,18 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
       // The side array exists only under the setting: with it off nothing is
       // allocated and no populate ever stores a range.
       memo_range_(findimg_range_inval ? find_image_memo_.size() : 0) {
+
+    static_assert(kTexelAliasShift == Vulkan::Runtime::kTexelAliasShift);
+    static_assert(kTexelAliasBuckets == Vulkan::Runtime::kTexelAliasBuckets);
+    static_assert(kTexelSuperShift == Vulkan::Runtime::kTexelSuperShift);
+    static_assert(kTexelSuperBuckets == Vulkan::Runtime::kTexelSuperBuckets);
+    for (auto& bucket : texel_alias_buckets_) {
+        bucket.store(2, std::memory_order_relaxed);
+    }
+    for (auto& bucket : texel_super_buckets_) {
+        bucket.store(2, std::memory_order_relaxed);
+    }
+    runtime.SetTexelAliasBuckets(texel_alias_buckets_.data(), texel_super_buckets_.data());
 
     invalidate_cover_ = std::make_unique<std::atomic<u64>[]>(CoverWords);
     addr_filter_.resize(slot_images.MaxIndexCapacity());
@@ -348,13 +361,19 @@ bool TextureCache::DownloadImageMemoryAsync(ImageId image_id) {
         .imageExtent = {image.info.size.width, image.info.size.height, image.info.size.depth},
     };
     runtime.DownloadImage(&image, staging.get(), std::span{&image_download, 1});
+    g_perf_stats.dlimg_async_cnt.fetch_add(1, std::memory_order_relaxed);
+    g_perf_stats.dlimg_async_bytes.fetch_add(download_size, std::memory_order_relaxed);
     scheduler.DeferPriorityOperation([this, staging = std::move(staging),
                                       device_addr = image.info.guest_address,
                                       download_size]() mutable {
+        const u64 t0 = Common::FencedRDTSC();
         staging->Invalidate(0, download_size);
         Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(device_addr),
                                                   staging->mapped_data.data(), download_size);
         Skipcache::Framework::Instance().BumpMemGen();
+        g_perf_stats.dlimg_bg_cnt.fetch_add(1, std::memory_order_relaxed);
+        g_perf_stats.dlimg_bg_ticks.fetch_add(Common::FencedRDTSC() - t0,
+                                              std::memory_order_relaxed);
         constexpr size_t MaxPooledBuffers = 8;
         constexpr u64 MaxPooledSize = 16_MB;
         std::scoped_lock lk{async_staging_mutex};
@@ -413,6 +432,9 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
             image.flags |= ImageFlagBits::CpuDirty;
             image.MarkFastStateDirty();
             UntrackImage(image_id);
+            if (upimg_prof_active_.load(std::memory_order_relaxed)) [[unlikely]] {
+                upimg_prof_inv_cpu_.fetch_add(1, std::memory_order_relaxed);
+            }
         } else if (pages_end < image_end) {
             // This page access may or may not modify the image.
             // We should not mark it as dirty now. If it really was modified
@@ -432,8 +454,10 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     }
 }
 
-void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
+void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, u64 writer_hash,
+                                           u8 writer_kind) {
     bool marked = false;
+    const bool record_prof = upimg_prof_active_.load(std::memory_order_relaxed);
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
         // Only consider images that match base address.
         // TODO: Maybe also consider subresources
@@ -444,11 +468,35 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
         image.flags |= ImageFlagBits::GpuDirty;
         image.MarkFastStateDirty();
         marked = true;
+        if (record_prof) [[unlikely]] {
+            const u32 wsz = static_cast<u32>(std::min<size_t>(max_size, 0xFFFFFFFFu));
+            bool found = false;
+            for (auto& tag : upimg_inv_tags_) {
+                if (tag.id == image_id) {
+                    tag.writer_hash = writer_hash;
+                    tag.write_size = wsz;
+                    tag.writer_kind = writer_kind;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                upimg_inv_tags_.push_back(UpimgInvTag{
+                    .id = image_id,
+                    .writer_hash = writer_hash,
+                    .write_size = wsz,
+                    .writer_kind = writer_kind,
+                });
+            }
+        }
     });
     // Every written storage buffer binding lands here; with no image marked
     // nothing the dirty generation guards has changed.
     if (marked) {
         Skipcache::Framework::Instance().BumpImgDirtyGen();
+        if (record_prof) [[unlikely]] {
+            upimg_prof_inv_gpu_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1383,9 +1431,9 @@ vk::ImageView TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc)
     if (desc.type == BindingType::Storage) {
         FindTextureStorage(image, image_id);
     } else if (image_update_direct) {
-        UpdateImage(image, image_id);
+        UpdateImage(image, image_id, RefreshSite::Tex);
     } else {
-        MaybeUpdateImage(image_id);
+        MaybeUpdateImage(image_id, RefreshSite::Tex);
     }
     // The update above can switch the backing, so the memoized handle is
     // taken only while its backing is the live one. A recorded handle is a
@@ -1399,13 +1447,17 @@ vk::ImageView TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc)
 }
 
 void TextureCache::FindTextureStorage(Image& image, ImageId image_id) {
+    const bool was_valid = image.HasGpuValidData();
     image.flags |= ImageFlagBits::GpuModified;
+    if (!was_valid && image.HasGpuValidData()) {
+        BumpTexelBuckets(image.info.guest_address, image.info.guest_size);
+    }
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
         image.info.guest_address != 0) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
     }
-    UpdateImage(image, image_id);
+    UpdateImage(image, image_id, RefreshSite::Stor);
     PhotoReadback::Track(image, image_id);
 }
 
@@ -1441,6 +1493,7 @@ void TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
     const auto it = surface_metas.find(address);
     if (it == surface_metas.end()) {
         surface_metas.emplace(address, info);
+        BumpTexelBuckets(address, 1);
         return;
     }
 
@@ -1450,6 +1503,7 @@ void TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
             VideoCore::Skipcache::Framework::Instance().BumpMetaGen();
         }
         registered = info;
+        BumpTexelBuckets(address, 1);
         return;
     }
 
@@ -1468,13 +1522,17 @@ void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     const ImageInfo& rt_info = desc.Info();
     Image& image = slot_images[image_id];
+    const bool was_valid = image.HasGpuValidData();
     image.flags |= ImageFlagBits::GpuModified;
+    if (!was_valid && image.HasGpuValidData()) {
+        BumpTexelBuckets(image.info.guest_address, image.info.guest_size);
+    }
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
     }
     image.usage.render_target = 1u;
-    UpdateImage(image, image_id);
+    UpdateImage(image, image_id, RefreshSite::RT);
     PhotoReadback::Track(image, image_id);
 
     // Register meta data for this color buffer
@@ -1512,9 +1570,13 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
 ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc) {
     const ImageInfo& dsc_info = desc.Info();
     Image& image = slot_images[image_id];
+    const bool was_valid = image.HasGpuValidData();
     image.flags |= ImageFlagBits::GpuModified;
+    if (!was_valid && image.HasGpuValidData()) {
+        BumpTexelBuckets(image.info.guest_address, image.info.guest_size);
+    }
     image.usage.depth_target = 1u;
-    UpdateImage(image, image_id);
+    UpdateImage(image, image_id, RefreshSite::DB);
 
     // Register meta data for this depth buffer
     const VAddr htile_addr = dsc_info.meta_info.htile_addr;
@@ -1540,14 +1602,14 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
 // The fast tier runs per image binding per draw; every path that dirties
 // or untracks an image marks the fast state, so a clean read proves the full
 // pass a no-op. The image_fast_state toggle latched at construction gates it.
-void TextureCache::UpdateImage(Image& image, ImageId image_id) {
+void TextureCache::UpdateImage(Image& image, ImageId image_id, RefreshSite site) {
     const u64 now_tick = scheduler.CurrentTick();
     if (!image_fast_state || !UpdateImageFast(image, now_tick)) {
-        UpdateImageSlow(image_id, now_tick);
+        UpdateImageSlow(image_id, now_tick, site);
     }
 }
 
-void TextureCache::UpdateImage(ImageId image_id) {
+void TextureCache::UpdateImage(ImageId image_id, RefreshSite site) {
     const u64 now_tick = scheduler.CurrentTick();
     // Every caller has already dereferenced this id: Presenter::PrepareFrame
     // passes a FindImage result, and MaybeUpdateImage's callers (FindTexture,
@@ -1555,15 +1617,15 @@ void TextureCache::UpdateImage(ImageId image_id) {
     if (image_fast_state && UpdateImageFast(slot_images[image_id], now_tick)) {
         return;
     }
-    UpdateImageSlow(image_id, now_tick);
+    UpdateImageSlow(image_id, now_tick, site);
 }
 
-void TextureCache::UpdateImageSlow(ImageId image_id, u64 now_tick) {
+void TextureCache::UpdateImageSlow(ImageId image_id, u64 now_tick, RefreshSite site) {
     Image& image = slot_images[image_id];
     if (!image_fast_state) {
         TouchImage(image);
         TrackImage(image_id);
-        RefreshImage(image);
+        RefreshImage(image, site);
         return;
     }
     // Verify tier: the check and the restamp hold the image mutex, which the fault
@@ -1587,7 +1649,7 @@ void TextureCache::UpdateImageSlow(ImageId image_id, u64 now_tick) {
     update_full_ += image_update_direct;
     TrackImage(image_id);
     TouchImage(image);
-    RefreshImage(image);
+    RefreshImage(image, site);
     image.tick_accessed_last = now_tick;
     image.gc_tick_accessed_last = gc_tick;
     std::scoped_lock lk{image.mutex};
@@ -1596,13 +1658,13 @@ void TextureCache::UpdateImageSlow(ImageId image_id, u64 now_tick) {
     }
 }
 
-void TextureCache::MaybeUpdateImage(ImageId image_id) {
+void TextureCache::MaybeUpdateImage(ImageId image_id, RefreshSite site) {
     using namespace VideoCore::Skipcache;
     auto& sc = Framework::Instance();
     constexpr auto kCache = CacheId::UpdateImageDedup;
     // The bool first: ShouldProbe advances the Learning burst counters.
     if (image_update_direct || !sc.Active() || !sc.ShouldProbe(kCache)) {
-        UpdateImage(image_id);
+        UpdateImage(image_id, site);
         return;
     }
     auto& ctr = sc.Counters(kCache);
@@ -1619,7 +1681,7 @@ void TextureCache::MaybeUpdateImage(ImageId image_id) {
     if (!would_hit) {
         ++ctr.miss_key;
         const u64 m0 = timed ? sc.Now() : 0;
-        UpdateImage(image_id);
+        UpdateImage(image_id, site);
         if (timed) {
             ctr.miss_ns += sc.CorrectSample(sc.Now() - m0);
             ++ctr.miss_samples;
@@ -1633,13 +1695,13 @@ void TextureCache::MaybeUpdateImage(ImageId image_id) {
     }
     if (sc.GetState(kCache) == State::Learning) {
         // Observe-only: instruments never change behavior.
-        UpdateImage(image_id);
+        UpdateImage(image_id, site);
         return;
     }
     // Predict-then-execute. Premise (read-only whitelist): the dirty flags a
     // redundant UpdateImage would find must be clear.
     const bool premise_clean = False(slot_images[image_id].flags & ImageFlagBits::Dirty);
-    UpdateImage(image_id); // authoritative path, exactly once
+    UpdateImage(image_id, site); // authoritative path, exactly once
     if (premise_clean) {
         sc.RecordVerifyClean(kCache);
     } else {
@@ -1682,7 +1744,7 @@ void TextureCache::AssociateStencil(ImageId depth_id, const ImageInfo& depth_inf
     stencil_image.AssociateDepth(depth_id, slot_images[depth_id].image_uid);
 }
 
-void TextureCache::RefreshImage(Image& image) {
+void TextureCache::RefreshImage(Image& image, RefreshSite site) {
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
         return;
     }
@@ -1736,17 +1798,95 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     if (image_copies.empty()) {
+        const bool was_valid = image.HasGpuValidData();
         image.flags &= ~ImageFlagBits::Dirty;
+        if (!was_valid && image.HasGpuValidData()) {
+            BumpTexelBuckets(image.info.guest_address, image.info.guest_size);
+        }
         return;
     }
 
     scheduler.EndRendering();
+
+    const bool record_prof = upimg_prof_active_.load(std::memory_order_relaxed);
+    const ImageFlagBits pre_flags = record_prof ? image.flags : ImageFlagBits::Empty;
 
     const auto [in_buffer, in_offset] =
         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
     for (auto& copy : image_copies) {
         copy.bufferOffset += offset;
+    }
+
+    if (record_prof) [[unlikely]] {
+        const u8 cause = ((pre_flags & ImageFlagBits::Dirty) == ImageFlagBits::Dirty) ? 0
+                         : True(pre_flags & ImageFlagBits::GpuDirty)                  ? 2
+                         : True(pre_flags & ImageFlagBits::CpuDirty)                  ? 1
+                                                                                      : 3;
+        const u8 use = image.usage.render_target  ? 1
+                       : image.usage.depth_target ? 2
+                       : image.usage.storage      ? 3
+                                                  : 0;
+        const u8 site_u8 = static_cast<u8>(site);
+        const u8 tiled = image.info.props.is_tiled ? 1 : 0;
+        const u8 gmod = True(pre_flags & ImageFlagBits::GpuModified) ? 1 : 0;
+        const u8 gpubuf = in_buffer->mem_type == MemoryType::Sparse ? 1 : 0;
+        const u32 sz = image.info.guest_size;
+        auto& p = upimg_prof_cur_;
+        ++p.count;
+        p.total_bytes += sz;
+        ++p.cause_cnt[cause];
+        p.cause_bytes[cause] += sz;
+        ++p.use_cnt[use];
+        if (site_u8 < std::size(p.site_cnt)) {
+            ++p.site_cnt[site_u8];
+        }
+        p.gmod_cnt += gmod;
+        p.tiled_cnt += tiled;
+        p.gpubuf_cnt += gpubuf;
+
+        u64 writer_hash = 0;
+        u32 write_size = 0;
+        u8 writer_kind = 0;
+        if (cause == 2) {
+            const ImageId image_id = slot_images.GetSlotId(image);
+            for (const auto& tag : upimg_inv_tags_) {
+                if (tag.id == image_id) {
+                    writer_hash = tag.writer_hash;
+                    write_size = tag.write_size;
+                    writer_kind = tag.writer_kind;
+                    break;
+                }
+            }
+        }
+        const u16 w = static_cast<u16>(std::min<u32>(image.info.size.width, 0xFFFFu));
+        const u16 h = static_cast<u16>(std::min<u32>(image.info.size.height, 0xFFFFu));
+        bool merged = false;
+        for (auto& e : upimg_trace_agg_) {
+            if (e.addr == image.info.guest_address && e.size == sz && e.cause == cause &&
+                e.site == site_u8 && e.writer_kind == writer_kind && e.writer_hash == writer_hash) {
+                ++e.count;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            upimg_trace_agg_.push_back(UpimgFrameProfile::TopItem{
+                .addr = image.info.guest_address,
+                .writer_hash = writer_hash,
+                .size = sz,
+                .write_size = write_size,
+                .count = 1,
+                .w = w,
+                .h = h,
+                .cause = cause,
+                .site = site_u8,
+                .writer_kind = writer_kind,
+                .tiled = tiled,
+                .gmod = gmod,
+                .gpubuf = gpubuf,
+            });
+        }
     }
 
     runtime.UploadImage(&image, buffer, image_copies);
@@ -1934,7 +2074,11 @@ void TextureCache::RegisterImage(ImageId image_id) {
     if (findimg_range_inval) {
         InvalidateMemoForImage(info);
     }
+    BumpTexelBuckets(info.guest_address, info.guest_size);
     Skipcache::Framework::Instance().BumpTexGen();
+    if (upimg_prof_active_.load(std::memory_order_relaxed)) [[unlikely]] {
+        upimg_prof_created_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void TextureCache::UnregisterImage(ImageId image_id) {
@@ -2283,6 +2427,9 @@ u32 TextureCache::MemoVictim(const FindImageMemoEntry* set, u32 ways) const {
 void TextureCache::FreeImage(ImageId image_id) {
     if (!image_id) {
         return;
+    }
+    if (upimg_prof_active_.load(std::memory_order_relaxed)) [[unlikely]] {
+        upimg_prof_freed_.fetch_add(1, std::memory_order_relaxed);
     }
     Image& image = slot_images[image_id];
     if (False(image.flags & ImageFlagBits::Registered)) {

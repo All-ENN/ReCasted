@@ -5,11 +5,13 @@
 #include "common/elf_info.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
+#include "common/rdtsc.h"
 #include "common/singleton.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/perf_stats.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
@@ -312,6 +314,7 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
 
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
+    const u64 prep_t0 = Common::FencedRDTSC();
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
     texture_cache.UpdateImage(image_id);
@@ -382,7 +385,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = draw_scheduler.CurrentTick();
     SubmitInfo info{};
-    draw_scheduler.Flush(info);
+    draw_scheduler.Flush(info, Scheduler::FlushReason::Present);
+    VideoCore::g_perf_stats.pres_prep_ticks.fetch_add(Common::FencedRDTSC() - prep_t0,
+                                                      std::memory_order_relaxed);
     return frame;
 }
 
@@ -494,15 +499,20 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
     }
 
+    const u64 acq_t0 = Common::FencedRDTSC();
     if (!swapchain.AcquireNextImage()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
         if (!swapchain.AcquireNextImage()) {
+            VideoCore::g_perf_stats.pres_acq_ticks.fetch_add(Common::FencedRDTSC() - acq_t0,
+                                                             std::memory_order_relaxed);
             // User resizes the window too fast and GPU can't keep up. Skip this frame.
             LOG_WARNING(Render_Vulkan, "Skipping frame!");
             free_frame();
             return;
         }
     }
+    VideoCore::g_perf_stats.pres_acq_ticks.fetch_add(Common::FencedRDTSC() - acq_t0,
+                                                     std::memory_order_relaxed);
 
     // Reset fence for queue submission. Do it here instead of GetRenderFrame() because we may
     // skip frame because of slow swapchain recreation. If a frame skip occurs, we skip signal
@@ -625,12 +635,22 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     info.AddSignal(frame->present_done);
-    scheduler.Flush(info);
+    const u64 sub_t0 = Common::FencedRDTSC();
+    scheduler.Flush(info, Scheduler::FlushReason::Present);
+    VideoCore::g_perf_stats.pres_submit_ticks.fetch_add(Common::FencedRDTSC() - sub_t0,
+                                                        std::memory_order_relaxed);
 
     // Present to swapchain.
     {
-        std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        if (!swapchain.Present()) {
+        const u64 lock_t0 = Common::FencedRDTSC();
+        std::unique_lock submit_lock{Scheduler::submit_mutex};
+        VideoCore::g_perf_stats.pres_lock_ticks.fetch_add(Common::FencedRDTSC() - lock_t0,
+                                                          std::memory_order_relaxed);
+        const u64 khr_t0 = Common::FencedRDTSC();
+        const bool ok = swapchain.Present();
+        VideoCore::g_perf_stats.pres_khr_ticks.fetch_add(Common::FencedRDTSC() - khr_t0,
+                                                         std::memory_order_relaxed);
+        if (!ok) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }
     }
@@ -643,6 +663,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
 Frame* Presenter::GetRenderFrame() {
     // Wait for free presentation frames
+    const u64 gf_t0 = Common::FencedRDTSC();
     Frame* frame;
     {
         std::unique_lock lock{free_mutex};
@@ -671,6 +692,8 @@ Frame* Presenter::GetRenderFrame() {
             continue;
         }
     }
+    VideoCore::g_perf_stats.pres_getframe_ticks.fetch_add(Common::FencedRDTSC() - gf_t0,
+                                                          std::memory_order_relaxed);
 
     if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
         frame->is_hdr != swapchain.GetHDR()) {

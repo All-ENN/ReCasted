@@ -190,7 +190,9 @@ static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
 }
 static ABI size_t guest_strlen(const char *text) { return strlen(text); }
 static ABI __attribute__((noreturn)) void guest_libc_exit(int status) {
-    printf("Runtime: guest requested exit(%d)\n", status);
+    printf("Runtime: guest requested exit(%d) from thread '%s' (caller %p)\n",
+           status, runtime_thread_name() ? runtime_thread_name() : "main",
+           __builtin_return_address(0));
     runtime_finalize(NULL);
     runtime_report();
     exit(status);

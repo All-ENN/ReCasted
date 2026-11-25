@@ -13,6 +13,11 @@ typedef rc_jmp_buf sigjmp_buf;
 /* Restarts the game (in-game settings menu, render resolution change). */
 void runtime_restart(void);
 #endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Recovery point for speculative guest memory reads on this thread (probe.c fault handler). */
 extern __thread sigjmp_buf *runtime_fault_recover;
 void runtime_set_fault_recover(sigjmp_buf *buf);
@@ -97,6 +102,8 @@ void runtime_thread_keys_cleanup(void);
 /* Guest-visible errno values are FreeBSD's. */
 int32_t runtime_guest_errno(int host_errno);
 void *runtime_low_map(size_t size, int prot);
+void *runtime_memory_alloc_flexible_page(size_t size);
+int runtime_texture_is_isolated_occlusion(uintptr_t addr);
 /* Windows: reserves the PS4 user address range as a placeholder (no-op elsewhere). */
 void runtime_memory_reserve(void);
 uintptr_t runtime_ajm_resolve(const char *name);
@@ -111,4 +118,9 @@ void runtime_savedata_configure(const char *title);
 uintptr_t runtime_savedata_resolve(const char *name);
 void runtime_savedata_report(void);
 void runtime_thread_attach_host(const char *name);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif

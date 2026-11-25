@@ -345,6 +345,16 @@ public:
         return properties.limits.nonCoherentAtomSize;
     }
 
+    /// Returns nanoseconds per GPU timestamp tick.
+    float GetTimestampPeriod() const {
+        return properties.limits.timestampPeriod;
+    }
+
+    /// Returns valid bit count for timestamps on the graphics queue family (0 if unsupported).
+    u32 GetTimestampValidBits() const {
+        return timestamp_valid_bits;
+    }
+
     /// Returns the subgroup size of the selected physical device.
     u32 SubgroupSize() const {
         return vk11_props.subgroupSize;
@@ -522,6 +532,7 @@ private:
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
     TracyVkCtx profiler_context{};
     u32 queue_family_index{0};
+    u32 timestamp_valid_bits{0};
     bool custom_border_color{};
     bool fragment_shader_barycentric{};
     bool amd_shader_explicit_vertex_parameter{};

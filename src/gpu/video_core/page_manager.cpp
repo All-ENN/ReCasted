@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <mutex>
 #include <utility>
+#include <boost/container/small_vector.hpp>
 #include "common/adaptive_mutex.h"
 #include "common/assert.h"
 #include "common/debug.h"
@@ -16,6 +17,7 @@
 #include "core/memory.h"
 #include "core/signals.h"
 #include "video_core/page_manager.h"
+#include "video_core/veh_tracker.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 #ifndef _WIN64
@@ -94,9 +96,26 @@ struct PageManager::Impl {
     };
 
     static constexpr size_t ADDRESS_BITS = 40;
+    static constexpr size_t kPageLockShift = 6; // 256 KiB (64 x 4 KiB pages per lock)
     static constexpr size_t NUM_ADDRESS_PAGES = 1ULL << (40 - PM_PAGE_BITS);
     static constexpr size_t NUM_ADDRESS_LOCKS = NUM_ADDRESS_PAGES / NUM_REGION_PAGES;
     inline static Vulkan::Rasterizer* rasterizer;
+
+#ifdef _WIN64
+    struct PageLockType {
+        SRWLOCK inner_ = SRWLOCK_INIT;
+        void lock() noexcept {
+            AcquireSRWLockExclusive(&inner_);
+        }
+        void unlock() noexcept {
+            ReleaseSRWLockExclusive(&inner_);
+        }
+    };
+#elif defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP)
+    using PageLockType = Common::AdaptiveMutex;
+#else
+    using PageLockType = std::mutex;
+#endif
 
     Impl() = default;
     virtual ~Impl() = default;
@@ -125,7 +144,7 @@ struct PageManager::Impl {
         // table pools are not thread safe.
         std::scoped_lock lk{reserve_mutex};
         cached_pages.reserve(start_page, end_page);
-        locks.reserve(start_page, end_page);
+        locks.reserve(start_page >> kPageLockShift, end_page >> kPageLockShift);
     }
 
     void UpdatePageWatchers(VAddr addr, u64 size, PageOp write_op) {
@@ -136,6 +155,8 @@ struct PageManager::Impl {
         u64 range_begin = page_start;
         u64 range_pages = 0;
         u64 potential_pages = 0;
+        boost::container::small_vector<PageLockType*, 32> acquired_locks;
+        PageLockType* prev_lock = nullptr;
 
         const auto release_pending = [&] {
             if (range_pages > 0) {
@@ -161,7 +182,12 @@ struct PageManager::Impl {
                 continue;
             }
 
-            locks[page].lock();
+            PageLockType* page_lock = &locks[page >> kPageLockShift];
+            if (page_lock != prev_lock) {
+                page_lock->lock();
+                acquired_locks.push_back(page_lock);
+                prev_lock = page_lock;
+            }
 
             const auto old_perms = state->Perms();
             if (page == page_start) {
@@ -193,10 +219,8 @@ struct PageManager::Impl {
         // Add pending (un)protect action
         release_pending();
 
-        for (u64 page = page_start; page != page_end; ++page) {
-            if (auto* lock = locks.find(page)) {
-                lock->unlock();
-            }
+        for (PageLockType* page_lock : acquired_locks) {
+            page_lock->unlock();
         }
     }
 
@@ -211,6 +235,8 @@ struct PageManager::Impl {
         u64 range_begin = base_page + page_start;
         u64 range_pages = 0;
         u64 potential_pages = 0;
+        boost::container::small_vector<PageLockType*, 32> acquired_locks;
+        PageLockType* prev_lock = nullptr;
 
         const auto release_pending = [&] {
             if (range_pages > 0) {
@@ -221,12 +247,18 @@ struct PageManager::Impl {
         };
 
         for (u64 page = page_start; page != page_end; ++page) {
-            PageState* state = cached_pages.find(base_page + page);
+            const u64 full_page = base_page + page;
+            PageState* state = cached_pages.find(full_page);
             if (!state) {
                 continue;
             }
 
-            locks[base_page + page].lock();
+            PageLockType* page_lock = &locks[full_page >> kPageLockShift];
+            if (page_lock != prev_lock) {
+                page_lock->lock();
+                acquired_locks.push_back(page_lock);
+                prev_lock = page_lock;
+            }
 
             const auto old_perms = state->Perms();
             if (page == page_start) {
@@ -251,7 +283,7 @@ struct PageManager::Impl {
             if (new_perms != old_perms) {
                 if (range_pages == 0) {
                     // Start a new potential range
-                    range_begin = base_page + page;
+                    range_begin = full_page;
                     potential_pages = 1;
                 }
                 // Extend current rango up to potential range
@@ -262,10 +294,8 @@ struct PageManager::Impl {
         // Add pending (un)protect action
         release_pending();
 
-        for (u64 page = page_start; page != page_end; ++page) {
-            if (auto* lock = locks.find(base_page + page)) {
-                lock->unlock();
-            }
+        for (PageLockType* page_lock : acquired_locks) {
+            page_lock->unlock();
         }
     }
 
@@ -278,14 +308,10 @@ struct PageManager::Impl {
     };
     Common::MultiLevelPageTable<PageTraits> cached_pages;
     struct MutexTraits {
-#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
-        using Entry = Common::AdaptiveMutex;
-#else
-        using Entry = std::mutex;
-#endif
+        using Entry = PageLockType;
         static constexpr size_t ADDRESS_SPACE_BITS = ADDRESS_BITS;
         static constexpr size_t L1_BITS = 16;
-        static constexpr size_t PAGE_BITS = PM_PAGE_BITS;
+        static constexpr size_t PAGE_BITS = PM_PAGE_BITS + kPageLockShift;
         static constexpr bool NULL_CHECK = false;
     };
     Common::MultiLevelPageTable<MutexTraits> locks;
@@ -455,10 +481,17 @@ struct SignalImpl : public PageManager::Impl {
 
     static bool GuestFaultSignalHandler(void* context, void* fault_address) {
         const auto addr = reinterpret_cast<VAddr>(fault_address);
+        const bool is_write = Common::IsWriteError(context);
+        static const bool perf_log = EmulatorSettings.IsPerfLog();
+        if (perf_log) [[unlikely]] {
+            const auto rip = reinterpret_cast<uintptr_t>(Common::GetRip(context));
+            g_veh_tracker.Record(addr, rip, is_write);
+        }
+
         const auto size = std::min<u64>(8, PageManager::GetNextPageAddr(addr) - addr);
         const auto is_gpu_thread =
             std::this_thread::get_id() == rasterizer->GetGpuCommandProcessorThread();
-        if (Common::IsWriteError(context)) {
+        if (is_write) {
             return rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
         } else {
             return rasterizer->ReadMemory(addr, size, is_gpu_thread);

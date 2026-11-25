@@ -74,8 +74,24 @@ _Static_assert(sizeof(BatchEntry)==32,"PS4 batch map entry layout");
  * under the lock may write guest memory, and a GPU-tracked page then faults into
  * runtime_memory_gpu_protect on the same thread. Readers nest because glibc's
  * default rwlock prefers readers; a thread holding it exclusively skips relocking. */
+#ifdef _WIN32
+static SRWLOCK lock = SRWLOCK_INIT;
+static __thread unsigned exclusive_depth;
+static __thread unsigned read_depth;
+/* Odd while a writer holds the lock; readers' region caches are valid for one even value. */
+static uint64_t table_generation;
+static void write_lock(void) {
+    if (!exclusive_depth++) { AcquireSRWLockExclusive(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL); }
+}
+static void write_unlock(void) {
+    if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); ReleaseSRWLockExclusive(&lock); }
+}
+static void read_lock(void) { if (!exclusive_depth && !read_depth++) AcquireSRWLockShared(&lock); }
+static void read_unlock(void) { if (!exclusive_depth && !--read_depth) ReleaseSRWLockShared(&lock); }
+#else
 static pthread_rwlock_t lock=PTHREAD_RWLOCK_INITIALIZER;
 static __thread unsigned exclusive_depth;
+static __thread unsigned read_depth;
 /* Odd while a writer holds the lock; readers' region caches are valid for one even value. */
 static uint64_t table_generation;
 static void write_lock(void) {
@@ -84,8 +100,11 @@ static void write_lock(void) {
 static void write_unlock(void) {
     if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock); }
 }
-static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
-static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&lock); }
+static void read_lock(void) { if (!exclusive_depth && !read_depth++) pthread_rwlock_rdlock(&lock); }
+static void read_unlock(void) { if (!exclusive_depth && !--read_depth) pthread_rwlock_unlock(&lock); }
+#endif
+void runtime_memory_copy_lock(void) { read_lock(); }
+void runtime_memory_copy_unlock(void) { read_unlock(); }
 static Block blocks[LIMIT];
 static Vma *vmas; static size_t vma_count, vma_capacity;
 #ifndef _WIN32
@@ -609,6 +628,13 @@ static ABI int32_t map_flexible_named(void **inout, uint64_t size, int prot, int
     (void)name; return map_flexible(inout,size,prot,flags);
 }
 static ABI int32_t release_flexible(void *address, uint64_t size) { return direct_unmap(address,size); }
+void *runtime_memory_alloc_flexible_page(size_t size) {
+    uint64_t aligned_size = (size + PAGE - 1) & ~(PAGE - 1);
+    void *addr = NULL;
+    int32_t result = map_flexible(&addr, aligned_size, 0x33, 0);
+    if (result != 0) return NULL;
+    return addr;
+}
 static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_t alignment) {
     if (!alignment) alignment=PAGE;
     if (!inout || !size || size%PAGE || !valid_alignment(alignment)) return INVALID;
@@ -874,23 +900,67 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
     read_unlock();
     return ok;
 }
+/* Per-thread cache of recently found regions for the GPU's per-draw queries:
+ * entries hold for as long as the table generation they were read at. */
+#define REGION_CACHE_CAP 16u
+typedef struct { uint64_t generation; uintptr_t start, end; int kind; uint64_t phys; } CachedRegion;
+static __thread CachedRegion region_cache[REGION_CACHE_CAP];
+static __thread unsigned region_cache_next;
+static __thread unsigned region_cache_last;
+static const CachedRegion *cached_region(uintptr_t address) {
+    uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+    if (generation & 1) return NULL;
+    const CachedRegion *cl=&region_cache[region_cache_last];
+    if (cl->generation==generation && cl->end && cl->start<=address && address<cl->end) return cl;
+    for (unsigned i=0;i<REGION_CACHE_CAP;++i) {
+        const CachedRegion *c=&region_cache[i];
+        if (c->generation==generation && c->end && c->start<=address && address<c->end) {
+            region_cache_last=i;
+            return c;
+        }
+    }
+    return NULL;
+}
+/* Called under the read lock after a lookup of address. */
+static void cache_region(size_t i) {
+    uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+    if (i==vma_count || (generation & 1)) return;
+    const unsigned slot=region_cache_next++ & (REGION_CACHE_CAP - 1u);
+    region_cache[slot]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind,vmas[i].phys};
+    region_cache_last=slot;
+}
 /* Reads through the backing view: the host's copies of guest memory (uploads), which the GPU's
  * read protection (BB_READBACKS=2: GPU-written pages) must not stop. A fault there would ask the
  * GPU thread for a readback while it waits for these very copies (a hang at start). Gaps read
  * as zeros. */
 void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size) {
+    if (!size) return;
     unsigned char *out=data;
+    if (!(runtime_disabled_optimizations & 1) && (read_depth || exclusive_depth) && backing_base) {
+        const CachedRegion *c=cached_region(address);
+        if (c && c->kind!=KIND_RESERVED && address<=c->end && size<=c->end-address) {
+            memcpy(out,backing_base+c->phys+(address-c->start),size);
+            return;
+        }
+    }
     read_lock();
     for (uintptr_t at=address, end=address+size; at<end;) {
-        const size_t i=vma_index(at);
+        const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(at);
         uint64_t n;
-        if (i<vma_count && vmas[i].start<=at && vmas[i].kind!=KIND_RESERVED) {
-            n=(vmas[i].end<end ? vmas[i].end : end)-at;
-            memcpy(out+(at-address),backing_base+vmas[i].phys+(at-vmas[i].start),n);
+        if (c && c->kind!=KIND_RESERVED && backing_base) {
+            n=(c->end<end ? c->end : end)-at;
+            memcpy(out+(at-address),backing_base+c->phys+(at-c->start),n);
         } else {
-            const uintptr_t next=i==vma_count ? end : vmas[i].start>at ? vmas[i].start : vmas[i].end;
-            n=(next<end ? next : end)-at;
-            memset(out+(at-address),0,n);
+            const size_t i=vma_index(at);
+            if (i<vma_count && vmas[i].start<=at && vmas[i].kind!=KIND_RESERVED) {
+                cache_region(i);
+                n=(vmas[i].end<end ? vmas[i].end : end)-at;
+                memcpy(out+(at-address),backing_base+vmas[i].phys+(at-vmas[i].start),n);
+            } else {
+                const uintptr_t next=i==vma_count ? end : vmas[i].start>at ? vmas[i].start : vmas[i].end;
+                n=(next<end ? next : end)-at;
+                memset(out+(at-address),0,n);
+            }
         }
         at+=n;
     }
@@ -899,35 +969,32 @@ void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size) {
 void *runtime_memory_backing_pointer(uint64_t phys) { return backing_base ? backing_base+phys : NULL; }
 const uint64_t *runtime_memory_generation(void) { return &table_generation; }
 int runtime_memory_direct_phys(uintptr_t address, uint64_t *phys, uintptr_t *end) {
+    if (!(runtime_disabled_optimizations & 1) && (read_depth || exclusive_depth)) {
+        const CachedRegion *c=cached_region(address);
+        if (c) {
+            if (c->kind!=KIND_DIRECT) return 0;
+            *phys=c->phys+(address-c->start);
+            *end=c->end;
+            return 1;
+        }
+    }
     read_lock();
+    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    if (c) {
+        const int ok = c->kind==KIND_DIRECT;
+        if (ok) { *phys=c->phys+(address-c->start); *end=c->end; }
+        read_unlock();
+        return ok;
+    }
     const size_t i=vma_index(address);
     const int ok = i<vma_count && vmas[i].start<=address && address<vmas[i].end && vmas[i].kind==KIND_DIRECT;
+    if (i<vma_count && vmas[i].start<=address) cache_region(i);
     if (ok) {
         *phys=vmas[i].phys+(address-vmas[i].start);
         *end=vmas[i].end;
     }
     read_unlock();
     return ok;
-}
-/* Per-thread cache of recently found regions for the GPU's per-draw queries:
- * entries hold for as long as the table generation they were read at. */
-typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
-static __thread CachedRegion region_cache[8];
-static __thread unsigned region_cache_next;
-static const CachedRegion *cached_region(uintptr_t address) {
-    uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
-    if (generation & 1) return NULL;
-    for (unsigned i=0;i<8;++i) {
-        const CachedRegion *c=&region_cache[i];
-        if (c->generation==generation && c->end && c->start<=address && address<c->end) return c;
-    }
-    return NULL;
-}
-/* Called under the read lock after a lookup of address. */
-static void cache_region(size_t i) {
-    uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
-    if (i==vma_count || (generation & 1)) return;
-    region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
 }
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
@@ -955,6 +1022,60 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
         *start=vmas[i].start; *end=vmas[i].end; *mapped=vmas[i].kind!=KIND_RESERVED;
     } else if (found) {
         *start=i ? vmas[i-1].end : 0; *end=vmas[i].start; *mapped=0;
+    }
+    read_unlock();
+    return found;
+}
+/* Backing region around address: [start,end) mapped or a gap, with host backing base for start. */
+int runtime_memory_backing_region(uintptr_t address, uintptr_t *start, uintptr_t *end,
+                                  const unsigned char **backing_start, int *mapped) {
+    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    if (c) {
+        if (c->kind!=KIND_RESERVED && !backing_base) return 0;
+        *start=c->start; *end=c->end; *mapped=c->kind!=KIND_RESERVED;
+        *backing_start=(c->kind!=KIND_RESERVED) ? (backing_base+c->phys) : NULL;
+        return 1;
+    }
+    read_lock();
+    size_t i=vma_index(address);
+    int found=i<vma_count;
+    if (found && vmas[i].start<=address) {
+        cache_region(i);
+        const int is_mapped=vmas[i].kind!=KIND_RESERVED;
+        if (is_mapped && !backing_base) found=0;
+        else {
+            *start=vmas[i].start; *end=vmas[i].end; *mapped=is_mapped;
+            *backing_start=is_mapped ? (backing_base+vmas[i].phys) : NULL;
+        }
+    } else if (found) {
+        *start=i ? vmas[i-1].end : 0; *end=vmas[i].start; *mapped=0;
+        *backing_start=NULL;
+    }
+    read_unlock();
+    return found;
+}
+/* Extended region lookup: returns [start,end), contiguous mapped chain end contig_end, and backing base. */
+int runtime_memory_region_ext(uintptr_t address, uintptr_t *start, uintptr_t *end,
+                              uintptr_t *contig_end, const unsigned char **backing_start,
+                              int *mapped) {
+    read_lock();
+    size_t i=vma_index(address);
+    int found=i<vma_count;
+    if (found && vmas[i].start<=address) {
+        cache_region(i);
+        *start=vmas[i].start; *end=vmas[i].end;
+        if (vmas[i].kind!=KIND_RESERVED) {
+            size_t k=i;
+            while (k+1<vma_count && vmas[k+1].kind!=KIND_RESERVED && vmas[k+1].start==vmas[k].end) ++k;
+            *contig_end=vmas[k].end;
+            *backing_start=backing_base ? (backing_base+vmas[i].phys) : NULL;
+            *mapped=1;
+        } else {
+            *contig_end=*end; *backing_start=NULL; *mapped=0;
+        }
+    } else if (found) {
+        *start=i ? vmas[i-1].end : 0; *end=vmas[i].start;
+        *contig_end=*end; *backing_start=NULL; *mapped=0;
     }
     read_unlock();
     return found;

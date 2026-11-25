@@ -16,6 +16,7 @@
 
 #include "core/emulator_settings.h"
 #include "shader_recompiler/resource.h"
+#include "video_core/perf_stats.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
@@ -690,6 +691,7 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
                 ++ctr.guard_samples;
             }
             if (would_hit && sc.MayConsume(kCache) && !sc.ShouldVerify(kCache)) {
+                VideoCore::g_perf_stats.desc_push_unchanged.fetch_add(1, std::memory_order_relaxed);
                 return; // identical set already pushed on this command buffer
             }
             const vk::WriteDescriptorSet* push_writes = set_writes.data();
@@ -714,6 +716,7 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
             }
             PushSet(cmdbuf, direct_push, stage_flags, pipeline_layout, bind_point, push_count,
                     push_writes);
+            VideoCore::g_perf_stats.desc_push_calls.fetch_add(1, std::memory_order_relaxed);
             if (timed_miss) {
                 ctr.miss_ns += sc.CorrectSample(sc.Now() - m0);
                 ++ctr.miss_samples;
@@ -744,10 +747,12 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
         }
         PushSet(cmdbuf, direct_push, stage_flags, pipeline_layout, bind_point,
                 static_cast<u32>(set_writes.size()), set_writes.data());
+        VideoCore::g_perf_stats.desc_push_calls.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
     const auto desc_set = desc_heap.Commit(desc_layout);
+    VideoCore::g_perf_stats.desc_heap_calls.fetch_add(1, std::memory_order_relaxed);
     auto& sc = Skipcache::Framework::Instance();
     const size_t idx = IsCompute() ? 1 : 0;
     // The heap leg is the delta-free stream; its size prices any future
@@ -770,6 +775,7 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
     hs.heap_descs += descs;
     hs.heap_images += images;
     hs.heap_samplers += samplers;
+    VideoCore::g_perf_stats.desc_heap_descs.fetch_add(descs, std::memory_order_relaxed);
     const u32 limit = instance.MaxPushDescriptors();
     ++hs.heap_hist[descs <= limit ? 0 : descs <= 40 ? 1 : descs <= 48 ? 2 : descs <= 64 ? 3 : 4];
     instance.GetDevice().updateDescriptorSets(

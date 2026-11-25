@@ -415,16 +415,32 @@ using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
 
 class Scheduler {
 public:
+    enum class FlushReason : u8 {
+        Other,
+        EndFrame,
+        Drain,
+        Interval,
+        Writer,
+        Readback,
+        Wait,
+        Finish,
+        Present,
+        Count,
+    };
+
     explicit Scheduler(const Instance& instance);
     ~Scheduler();
 
-    /// Sends the current execution context to the GPU
-    /// and increments the scheduler timeline semaphore.
-    void Flush(SubmitInfo& info);
+    /// Enables per-submit GPU timestamp queries on this scheduler (draw scheduler).
+    void EnableTimestamps();
 
     /// Sends the current execution context to the GPU
     /// and increments the scheduler timeline semaphore.
-    void Flush();
+    void Flush(SubmitInfo& info, FlushReason reason = FlushReason::Other);
+
+    /// Sends the current execution context to the GPU
+    /// and increments the scheduler timeline semaphore.
+    void Flush(FlushReason reason = FlushReason::Other);
 
     /// Sends the current execution context to the GPU and waits for it to complete.
     void Finish();
@@ -461,6 +477,67 @@ public:
     [[nodiscard]] bool IsRendering() const noexcept {
         return is_rendering;
     }
+
+    struct PerfSnapshot {
+        u64 submits{};
+        std::array<u64, static_cast<size_t>(FlushReason::Count)> flush_reasons{};
+        u64 submit_cpu_ticks{};
+        u64 gpu_exec_ns{};
+        u64 gpu_ts_ok{};
+        u64 gpu_ts_drop{};
+    };
+    PerfSnapshot DrainPerfStats();
+
+    enum class GpuProfKind : u8 {
+        RenderPass,
+        Compute,
+        Barrier,
+        Transfer,
+    };
+
+    struct GpuProfSummary {
+        bool valid{false};
+        double frame_ms{0.0};
+        double gfx_ms{0.0};
+        double comp_ms{0.0};
+        double detile_ms{0.0};
+        double xfer_ms{0.0};
+        double bar_ms{0.0};
+        u32 rp_cnt{0};
+        u32 cs_cnt{0};
+        u32 detile_cnt{0};
+        u32 xfer_cnt{0};
+        u32 bar_cnt{0};
+        u32 drops{0};
+        struct TopEntry {
+            u64 hash{0};
+            u32 count{0};
+            u32 draws{0};
+            u32 w{0};
+            u32 h{0};
+            double ms{0.0};
+        };
+        std::array<double, 5> xfer_sub_ms{};
+        std::array<u32, 5> xfer_sub_cnt{};
+        std::array<u64, 5> xfer_sub_bytes{};
+        std::array<TopEntry, 4> top_rp{};
+        std::array<TopEntry, 4> top_cs{};
+        std::array<TopEntry, 4> top_xfer{};
+    };
+
+    static constexpr u32 kInvalidProfZone = ~0u;
+    [[nodiscard]] bool IsGpuProfActive() const noexcept {
+        return gpu_prof_active_;
+    }
+    [[nodiscard]] bool IsGpuProfPending() const noexcept {
+        return gpu_prof_pending_;
+    }
+    void ProfStartFrame();
+    void ProfEndFrame(u64 end_tick);
+    u32 ProfOpenZone(GpuProfKind kind, u64 hash = 0, u32 extra = 0);
+    void ProfCloseZone(u32 zone_idx);
+    void ProfTagCurrentRenderPass(u64 ps_hash);
+    bool TryCollectGpuProfile(GpuProfSummary& out);
 
     void RecordWait(WaitSite site, u64 ns) {
         auto& w = wait_stats_[static_cast<size_t>(site)];
@@ -576,7 +653,10 @@ public:
 private:
     void EndSession();
 
-    void SubmitExecution(SubmitInfo& info);
+    void SubmitExecution(SubmitInfo& info, FlushReason reason = FlushReason::Other);
+
+    void BeginSessionTimestamp();
+    void DrainTimestamps();
 
     void PriorityPendingOpsThread(std::stop_token stoken);
 
@@ -616,6 +696,41 @@ private:
     u64 rs_calls_{};
     u64 rs_restarts_{};
     u64 rs_interrupted_{};
+    static constexpr u32 kTsSlots = 1024;
+    struct TsSlot {
+        u64 tick{};
+    };
+    vk::UniqueQueryPool ts_pool_{};
+    std::array<TsSlot, kTsSlots> ts_slots_{};
+    u32 ts_head_{};
+    u32 ts_tail_{};
+    s32 active_ts_slot_{-1};
+    bool ts_enabled_{false};
+    u64 submit_count_{};
+    std::array<u64, static_cast<size_t>(FlushReason::Count)> flush_reason_counts_{};
+    u64 submit_cpu_ticks_{};
+    u64 gpu_exec_ns_{};
+    u64 gpu_ts_ok_{};
+    u64 gpu_ts_drop_{};
+    static constexpr u32 kGpuProfQueries = 4096;
+    struct GpuProfZone {
+        GpuProfKind kind{};
+        u32 q_start{kInvalidProfZone};
+        u32 q_end{kInvalidProfZone};
+        u32 draws{};
+        u32 extra{};
+        u64 hash{};
+    };
+    vk::UniqueQueryPool prof_pool_{};
+    std::vector<GpuProfZone> prof_zones_{};
+    u32 prof_next_q_{};
+    u32 prof_frame_q_start_{kInvalidProfZone};
+    u32 prof_frame_q_end_{kInvalidProfZone};
+    u32 prof_active_rp_{kInvalidProfZone};
+    u32 prof_drops_{};
+    u64 prof_end_tick_{};
+    bool gpu_prof_active_{false};
+    bool gpu_prof_pending_{false};
     tracy::VkCtxScope* profiler_scope{};
 };
 

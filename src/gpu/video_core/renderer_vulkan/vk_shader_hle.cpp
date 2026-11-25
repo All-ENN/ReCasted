@@ -5,6 +5,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/veh_tracker.h"
 
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 

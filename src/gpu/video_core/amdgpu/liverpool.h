@@ -87,11 +87,15 @@ public:
     }
 
     void WaitGpuIdle() noexcept {
-        std::unique_lock lk{submit_mutex};
-        idle_cv.wait(lk, [this] {
-            return (num_submits == 0 && num_commands == 0 && !is_processing) ||
-                   process_thread.get_stop_token().stop_requested();
-        });
+        idle_waiters_.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::unique_lock lk{submit_mutex};
+            idle_cv.wait(lk, [this] {
+                return (num_submits == 0 && num_commands == 0 && !is_processing) ||
+                       process_thread.get_stop_token().stop_requested();
+            });
+        }
+        idle_waiters_.fetch_sub(1, std::memory_order_release);
     }
 
     bool IsGpuIdle() const {
@@ -292,6 +296,8 @@ private:
 
     struct GpuQueue {
         std::mutex m_access{};
+        std::atomic<u32> pending_submits{0};
+        Task::Handle active_task{};
         std::atomic<u32> dcb_buffer_offset;
         std::atomic<u32> ccb_buffer_offset;
         std::vector<u32> dcb_buffer;
@@ -300,7 +306,7 @@ private:
         ComputeProgram cs_state{};
     };
     std::array<GpuQueue, NumTotalQueues> mapped_queues{};
-    u32 num_mapped_queues{1u}; // GFX is always available
+    std::atomic<u32> num_mapped_queues{1u}; // GFX is always available
 
     VAddr indirect_args_addr{};
     u32 num_counter_pairs{};
@@ -351,6 +357,7 @@ public:
 
 private:
     std::atomic<bool> submit_done{};
+    std::atomic<u32> idle_waiters_{0};
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::condition_variable idle_cv;

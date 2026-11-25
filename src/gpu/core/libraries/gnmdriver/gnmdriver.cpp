@@ -8,6 +8,7 @@
 #include "common/debug.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
+#include "common/rdtsc.h"
 #include "common/slot_vector.h"
 #include "core/address_space.h"
 #include "core/debug_state.h"
@@ -22,6 +23,7 @@
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/perf_stats.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
 extern Frontend::WindowSDL* g_window;
@@ -87,7 +89,13 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
 static void WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
-    cv_lock.wait(lock, [] { return submission_lock == 0; });
+    if (submission_lock != 0) {
+        VideoCore::g_perf_stats.gnm_idle_cnt.fetch_add(1, std::memory_order_relaxed);
+        const u64 t0 = Common::FencedRDTSC();
+        cv_lock.wait(lock, [] { return submission_lock == 0; });
+        VideoCore::g_perf_stats.gnm_idle_ticks.fetch_add(Common::FencedRDTSC() - t0,
+                                                         std::memory_order_relaxed);
+    }
 }
 
 // Write a special NOP packet with N DWs data block
@@ -2416,6 +2424,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
 
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
+    VideoCore::g_perf_stats.gnm_submit_flips.fetch_add(1, std::memory_order_relaxed);
 
     const s32 patch_result =
         PatchFlipRequest(cmdbuf, size_dw, vo_handle, buf_idx, flip_mode, flip_arg, nullptr /*unk*/);
@@ -2485,6 +2494,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     }
     send_init_packet = true;
     ++frames_submitted;
+    VideoCore::g_perf_stats.gnm_submit_done.fetch_add(1, std::memory_order_relaxed);
     DebugState.IncGnmFrameNum();
     return ORBIS_OK;
 }

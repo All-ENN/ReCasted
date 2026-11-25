@@ -128,6 +128,9 @@ struct Buffer {
     bool is_coherent{};
     MemoryType mem_type{MemoryType::DeviceLocal};
     UniqueBuffer buffer;
+    mutable u64 rt_bar_gen{0};
+    mutable u32 rt_bar_idx{0};
+    mutable u64 rt_write_gen{0};
 };
 
 struct StreamBuffer : public Buffer {
@@ -143,6 +146,30 @@ struct StreamBuffer : public Buffer {
     /// Reserves and commits a region in one step.
     std::optional<u64> Reserve(u64 size, u64 alignment = 0, bool allow_wait = true);
 
+    /// Fast inline map+commit for coherent power-of-2 aligned allocations that neither wrap
+    /// past wait_bound nor start a new scheduler watch tick. Returns false to fall back to Map/Commit.
+    bool TryFastReserveCommitPow2(u64 size, u64 pow2_alignment, u64 tick, u8*& out_data,
+                                  u64& out_offset) noexcept {
+        if (!is_coherent || mapped_data.empty()) {
+            return false;
+        }
+        const u64 aligned = pow2_alignment > 1
+                                ? ((offset + (pow2_alignment - 1)) & ~(pow2_alignment - 1))
+                                : offset;
+        const u64 new_end = aligned + size;
+        if (new_end > size_bytes || (invalidation_mark && new_end > wait_bound) ||
+            current_watch_cursor == 0 || current_watches[current_watch_cursor - 1].tick != tick) {
+            return false;
+        }
+        out_offset = aligned;
+        out_data = mapped_data.data() + aligned;
+        offset = new_end;
+        mapped_size = size;
+        last_tick = tick;
+        current_watches[current_watch_cursor - 1].upper_bound = new_end;
+        return true;
+    }
+
     /// Tick of the most recent commit into this buffer, 0 if never used.
     [[nodiscard]] u64 LastTick() const noexcept {
         return last_tick;
@@ -155,6 +182,19 @@ struct StreamBuffer : public Buffer {
         std::memcpy(data, reinterpret_cast<const void*>(src), size);
         Commit();
         return offset;
+    }
+
+    /// Maps and commits via the lockless power-of-2 inline fast path when possible.
+    u64 Copy(auto src, size_t size, size_t alignment, u64 tick) {
+        u8* data = nullptr;
+        u64 out_offset = 0;
+        const u64 pow2_align = alignment ? alignment : 1;
+        if ((pow2_align & (pow2_align - 1)) == 0 &&
+            TryFastReserveCommitPow2(size, pow2_align, tick, data, out_offset)) {
+            std::memcpy(data, reinterpret_cast<const void*>(src), size);
+            return out_offset;
+        }
+        return Copy(src, size, alignment);
     }
 
 private:

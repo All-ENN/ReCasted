@@ -58,6 +58,7 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/sync_extra.cpp "$ROOT"/src/runtime/trace_gpu.cpp \
          "$ROOT"/src/common/trophy_db.cpp \
          "$ROOT"/src/loader/redzone_aot.cpp \
+         "$ROOT"/src/runtime/runtime_occlusion_static.cpp \
          "$ROOT"/src/loader/patch_engine.cpp; do cxxob "$s"; done
 # rcps4: dispatch refill MUST use /usr/include (v341), the same headers
 # librcgpu was built with (its CMake found system FindVulkan despite
