@@ -933,20 +933,30 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     };
 
     if (const auto w_acc = src_access & WRITE_MASK; w_acc) {
+        handle->rt_write_gen = rt_bar_gen_;
         ApplyWriteOverlay(*resource, range.start, range.end, true, src_stage, w_acc);
     }
 
     if (src_access & READ_MASK) {
-        const bool was_empty = resource->read_ranges.Empty();
         if (covered_range_skip) {
             ++barrier_adds;
+            for (const auto& m : resource->read_memo) {
+                if (m.end != 0 && m.start <= range.start && range.end <= m.end) {
+                    ++barrier_skips;
+                    resource->read_stages |= src_stage;
+                    return;
+                }
+            }
             if (resource->read_ranges.FindCovering(range.start, range.end) !=
                 resource->read_ranges.end()) {
                 ++barrier_skips;
+                resource->read_memo[resource->read_memo_next++ & 3u] = {range.start, range.end};
                 resource->read_stages |= src_stage;
                 return;
             }
+            resource->read_memo[resource->read_memo_next++ & 3u] = {range.start, range.end};
         }
+        const bool was_empty = resource->read_ranges.Empty();
         resource->read_ranges.Add(range);
         resource->read_stages |= src_stage;
         if (was_empty && !resource->read_ranges.Empty()) {
@@ -1008,6 +1018,9 @@ void Runtime::FlushBarriers() {
             }
             if (pb.clears_read && !r->read_ranges.Empty()) {
                 r->read_ranges.Subtract(pb.offset, pb.offset + pb.size);
+                for (auto& m : r->read_memo) {
+                    m.end = 0;
+                }
                 if (r->read_ranges.Empty()) {
                     r->read_stages = {};
                     if (active_read_resources_ > 0) {
@@ -1149,8 +1162,8 @@ void Runtime::FlushOnSubmit() {
     }
 
     resources.clear();
+    ++rt_bar_gen_;
     resource = nullptr;
-    prev_resource = nullptr;
     active_write_spans_ = 0;
     active_read_resources_ = 0;
     pending_buffer_barriers.clear();
@@ -1163,34 +1176,20 @@ void Runtime::FlushOnSubmit() {
 }
 
 Runtime::BufferBarriers* Runtime::FindResource(const VideoCore::Buffer* handle) {
-    if (resource && resource->handle == handle) {
-        return resource;
-    }
-    if (prev_resource && prev_resource->handle == handle) {
-        std::swap(resource, prev_resource);
-        return resource;
-    }
-    auto it = std::ranges::find(resources, handle, &BufferBarriers::handle);
-    if (it != resources.end()) {
-        prev_resource = resource;
-        resource = std::addressof(*it);
-        return resource;
+    if (handle->rt_bar_gen == rt_bar_gen_) [[likely]] {
+        return &resources[handle->rt_bar_idx];
     }
     return nullptr;
 }
 
 void Runtime::MakeCurrent(const VideoCore::Buffer* handle) {
-    if (FindResource(handle)) {
+    if (handle->rt_bar_gen == rt_bar_gen_) [[likely]] {
+        resource = &resources[handle->rt_bar_idx];
         return;
     }
-    const auto* old_data = resources.data();
-    auto* added = &resources.emplace_back(handle);
-    if (resources.data() != old_data) {
-        prev_resource = nullptr;
-    } else {
-        prev_resource = resource;
-    }
-    resource = added;
+    handle->rt_bar_idx = static_cast<u32>(resources.size());
+    handle->rt_bar_gen = rt_bar_gen_;
+    resource = &resources.emplace_back(handle);
 }
 
 void Runtime::AddPendingBarrier(const PendingBufferBarrier& barrier) {

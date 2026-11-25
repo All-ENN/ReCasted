@@ -25,6 +25,14 @@ public:
 
     /// Returns true if a region has been modified from the GPU
     bool IsRegionGpuModified(VAddr cpu_addr, u64 size) noexcept {
+        if (size == 0) [[unlikely]] {
+            return false;
+        }
+        const u64 page_offset = cpu_addr & HIGHER_PAGE_MASK;
+        if (size <= HIGHER_PAGE_SIZE - page_offset) [[likely]] {
+            auto* region = top_tier[cpu_addr >> HIGHER_PAGE_BITS];
+            return region && region->template IsRegionModified<Type::GPU>(page_offset, size);
+        }
         return IteratePages(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
             return manager->template IsRegionModified<Type::GPU>(offset, size);
         });

@@ -445,6 +445,7 @@ private:
     u32 layout_step0_{};
     u32 layout_step1_{};
     bool layout_valid_{};
+    bool layout_all_step_none_{};
     bool vertex_layout_memo_{};
     u64 vlayout_calls_{};
     u64 vlayout_builds_{};

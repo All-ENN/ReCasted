@@ -119,6 +119,11 @@ public:
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(
         VAddr device_addr, u32 size, ObtainBufferFlags flags = ObtainBufferFlags::None);
 
+    /// Variant of ObtainBuffer that consumes a pre-resolved backing pointer for stream copies.
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferResolved(
+        VAddr device_addr, u32 size, const void* resolved_backing,
+        ObtainBufferFlags flags = ObtainBufferFlags::None);
+
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
 
@@ -211,6 +216,10 @@ private:
     /// nullopt when the range must be copied inline.
     std::optional<u64> StreamViaLane(VAddr device_addr, u32 size);
 
+    std::pair<const Buffer*, u64> ObtainBufferImpl(VAddr device_addr, u32 size,
+                                                   const void* resolved_backing,
+                                                   ObtainBufferFlags flags);
+
     struct CleanArenaEntry {
         VAddr addr{0};
         u64 epoch{0};
@@ -228,8 +237,8 @@ private:
     static constexpr size_t kCleanArenaSets = 2048;
     static constexpr size_t kCleanArenaWays = 4;
     struct CleanEpochBucket {
-        std::atomic<u64> epoch{2};
-        std::atomic<u32> active_writers{0};
+        // Low 16 bits hold active_writers; high 48 bits hold the mutation epoch.
+        std::atomic<u64> state{u64{2} << 16};
     };
     struct CleanEpochState {
         std::array<CleanEpochBucket, kCleanEpochBuckets> fine{};
@@ -246,16 +255,20 @@ private:
     static u64 ReadBucketSpanEpoch(const CleanEpochBucket* buckets, size_t num_buckets, u64 b0,
                                    size_t nb) noexcept {
         const size_t mask = num_buckets - 1;
+        if (nb == 1) [[likely]] {
+            const u64 s = buckets[b0 & mask].state.load(std::memory_order_acquire);
+            return (s & 0xFFFFULL) == 0 ? (s >> 16) : 0;
+        }
         u64 sum = 0;
         for (size_t i = 0; i < nb; ++i) {
-            const auto& bucket = buckets[(b0 + i) & mask];
-            if (bucket.active_writers.load(std::memory_order_acquire) != 0) {
+            const u64 s = buckets[(b0 + i) & mask].state.load(std::memory_order_acquire);
+            if ((s & 0xFFFFULL) != 0) {
                 return 0;
             }
-            sum += bucket.epoch.load(std::memory_order_acquire);
+            sum += (s >> 16);
         }
         for (size_t i = 0; i < nb; ++i) {
-            if (buckets[(b0 + i) & mask].active_writers.load(std::memory_order_acquire) != 0) {
+            if ((buckets[(b0 + i) & mask].state.load(std::memory_order_acquire) & 0xFFFFULL) != 0) {
                 return 0;
             }
         }
@@ -286,15 +299,13 @@ private:
                 }
                 for (size_t i = 0; i < count; ++i) {
                     auto& bucket = buckets[(first + i) & (NumBuckets - 1)];
-                    bucket.active_writers.fetch_add(1, std::memory_order_acq_rel);
-                    bucket.epoch.fetch_add(1, std::memory_order_release);
+                    bucket.state.fetch_add((u64{1} << 16) + 1ULL, std::memory_order_acq_rel);
                 }
             }
             void End(std::array<CleanEpochBucket, NumBuckets>& buckets) noexcept {
                 for (size_t i = 0; i < count; ++i) {
                     auto& bucket = buckets[(first + i) & (NumBuckets - 1)];
-                    bucket.epoch.fetch_add(1, std::memory_order_release);
-                    bucket.active_writers.fetch_sub(1, std::memory_order_release);
+                    bucket.state.fetch_add((u64{1} << 16) - 1ULL, std::memory_order_release);
                 }
             }
         };

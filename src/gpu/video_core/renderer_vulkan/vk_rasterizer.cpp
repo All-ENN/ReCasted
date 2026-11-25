@@ -2175,12 +2175,17 @@ bool Rasterizer::ReadVertexLayout(const GraphicsPipeline* pipeline,
     if (!match) {
         layout_keys_.resize(num_attribs);
     }
+    bool all_step_none = true;
     if (num_attribs != 0) {
         const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
         for (size_t idx = 0; idx < num_attribs; ++idx) {
             const auto& attrib = fetch.attributes[idx];
+            const auto step_rate = attrib.GetStepRate();
+            if (step_rate != Shader::Gcn::VertexAttribute::InstanceIdType::None) {
+                all_step_none = false;
+            }
             const AmdGpu::Buffer& sharp = guest_buffers.emplace_back(attrib.GetSharp(vs_info));
-            const u64 k = (u64{attrib.GetStepRate()} << 48) |
+            const u64 k = (u64{step_rate} << 48) |
                           (u64{static_cast<u32>(sharp.GetDataFmt())} << 40) |
                           (u64{static_cast<u32>(sharp.GetNumberFmt())} << 32) | sharp.GetStride();
             if (match && layout_keys_[idx] != k) {
@@ -2204,6 +2209,7 @@ bool Rasterizer::ReadVertexLayout(const GraphicsPipeline* pipeline,
         std::span<const AmdGpu::Buffer>{guest_buffers.data(), guest_buffers.size()}, step0, step1);
     layout_step0_ = step0;
     layout_step1_ = step1;
+    layout_all_step_none_ = all_step_none;
     layout_valid_ = true;
     vertex_input_from_layout_ = false;
     return false;
@@ -2279,6 +2285,8 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
         const auto& fetch = pipeline->GetFetchShader();
         if (fetch.Empty() || fetch.attributes.size() != guest_buffers.size()) {
             can_clamp_auto = false;
+        } else if (layout_memo) {
+            can_clamp_auto = layout_all_step_none_;
         } else {
             for (const auto& attrib : fetch.attributes) {
                 if (attrib.GetStepRate() != Shader::Gcn::VertexAttribute::InstanceIdType::None) {
@@ -2357,11 +2365,16 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
     const bool cp_prof = cp_prof_active_;
     const auto* const untracked_buf = runtime.GetUntrackedBuffer();
     for (auto& range : ranges) {
-        const u64 size = CpMeasure(cp_prof, cp_prof_cur_.bbuf_clamp_ticks,
-                                   [&] { return memory->ClampRangeSize(range.base_address, range.GetSize()); });
-        std::tie(range.buffer, range.offset) = CpMeasure(cp_prof, cp_prof_cur_.bbuf_obtain_ticks, [&] {
-            return buffer_cache.ObtainBuffer(range.base_address, size);
+        const void* resolved_backing = nullptr;
+        const u64 size = CpMeasure(cp_prof, cp_prof_cur_.bbuf_clamp_ticks, [&] {
+            return memory->ClampRangeAndResolve(range.base_address, range.GetSize(),
+                                                resolved_backing);
         });
+        std::tie(range.buffer, range.offset) =
+            CpMeasure(cp_prof, cp_prof_cur_.bbuf_obtain_ticks, [&] {
+                return buffer_cache.ObtainBufferResolved(range.base_address, size,
+                                                         resolved_backing);
+            });
         if (range.buffer != untracked_buf) {
             CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
                 needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size, false,
@@ -2463,17 +2476,21 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
     const u32 num_indices =
         is_indirect ? regs.max_index_size : std::min(regs.num_indices, regs.max_index_size);
     const u64 requested_size = u64(num_indices) * index_size;
+    const void* resolved_backing = nullptr;
     const u64 mapped_size =
         base_address != 0
-            ? CpMeasure(cp_prof, cp_prof_cur_.bbuf_clamp_ticks,
-                        [&] { return memory->ClampRangeSize(index_address, requested_size); })
+            ? CpMeasure(cp_prof, cp_prof_cur_.bbuf_clamp_ticks, [&] {
+                  return memory->ClampRangeAndResolve(index_address, requested_size,
+                                                      resolved_backing);
+              })
             : 0;
     u32 index_buffer_size = static_cast<u32>(Common::AlignDown(mapped_size, index_size));
     vk::Buffer index_buffer{};
     u64 buffer_offset{};
     if (index_buffer_size != 0) {
         const auto [buffer, offset] = CpMeasure(cp_prof, cp_prof_cur_.bbuf_obtain_ticks, [&] {
-            return buffer_cache.ObtainBuffer(index_address, index_buffer_size);
+            return buffer_cache.ObtainBufferResolved(index_address, index_buffer_size,
+                                                     resolved_backing);
         });
         if (buffer != runtime.GetUntrackedBuffer()) {
             CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
@@ -2936,8 +2953,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                         ++cp_prof_cur_.bbuf_written;
                     }
                 }
+                const void* resolved_backing = nullptr;
                 const u64 size = CpMeasure(cp_prof, cp_prof_cur_.bbuf_clamp_ticks, [&] {
-                    return memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                    return memory->ClampRangeAndResolve(vsharp.base_address, vsharp.GetSize(),
+                                                        resolved_backing);
                 });
                 VideoCore::ObtainBufferFlags flags = {};
                 if (desc.is_written) {
@@ -2947,7 +2966,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     flags |= VideoCore::ObtainBufferFlags::IsTexelBuffer;
                 }
                 const auto [buffer, offset] = CpMeasure(cp_prof, cp_prof_cur_.bbuf_obtain_ticks, [&] {
-                    return buffer_cache.ObtainBuffer(vsharp.base_address, size, flags);
+                    return buffer_cache.ObtainBufferResolved(vsharp.base_address, size,
+                                                             resolved_backing, flags);
                 });
                 // Power-of-two Vulkan alignment: the generic AlignDown emitted a
                 // hardware divide here at binding rate.

@@ -108,6 +108,12 @@ public:
         if (size == 0 || handle == untracked_buffer) {
             return false;
         }
+        if (handle->rt_bar_gen != rt_bar_gen_) [[unlikely]] {
+            return false;
+        }
+        if (!check_read_access && handle->rt_write_gen != rt_bar_gen_) [[likely]] {
+            return false;
+        }
         if (active_write_spans_ == 0 && (!check_read_access || active_read_resources_ == 0)) {
             return false;
         }
@@ -150,6 +156,12 @@ private:
         using AccessList = IntervalList<Interval>;
         AccessList read_ranges;
         vk::PipelineStageFlags2 read_stages{};
+        struct ReadMemo {
+            u64 start{};
+            u64 end{};
+        };
+        std::array<ReadMemo, 4> read_memo{};
+        u32 read_memo_next{};
         boost::container::small_vector<WriteSpan, 16> writes;
     };
 
@@ -170,7 +182,6 @@ private:
     std::unique_ptr<VideoCore::BlitHelper> blit_helper;
     StagingBufferPool staging_pool;
     BufferBarriers* resource{};
-    BufferBarriers* prev_resource{};
     std::vector<BufferBarriers> resources;
     boost::container::small_vector<PendingBufferBarrier, 16> pending_buffer_barriers;
     VideoCore::Image::Barriers image_barriers;
@@ -181,6 +192,7 @@ private:
     vk::AccessFlags2 pending_dma_dst_access_{};
     u64 active_write_spans_{};
     u64 active_read_resources_{};
+    u64 rt_bar_gen_{1};
     bool covered_range_skip{};
     u64 barrier_adds{};
     u64 barrier_skips{};

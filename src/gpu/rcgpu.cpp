@@ -138,7 +138,23 @@ inline int FindRegionHit(RegionLookupCache& cache, VAddr address, u64 generation
     return static_cast<int>(idx);
 }
 
-[[gnu::noinline]] u64 ClampRangeSizeSlow(VAddr virtual_addr, u64 size, bool on_gpu) {
+inline u64 ResolveSpanClamp(const RegionLookupCache& cache, int idx, VAddr virtual_addr,
+                            u64 size, const void*& out_backing) noexcept {
+    const auto& s = cache.spans[idx];
+    const u64 clamped = s.contig_end == 0 ? 0 : std::min<u64>(size, s.contig_end - virtual_addr);
+    if (clamped > 0 && virtual_addr >= 0x10'0000'0000ULL && clamped <= s.end - virtual_addr)
+        [[likely]] {
+        const uintptr_t delta = cache.backing_delta[idx];
+        if (delta != RegionLookupCache::kNoBacking) [[likely]] {
+            out_backing =
+                reinterpret_cast<const void*>(static_cast<uintptr_t>(virtual_addr) + delta);
+        }
+    }
+    return clamped;
+}
+
+[[gnu::noinline]] u64 ClampRangeSlow(VAddr virtual_addr, u64 size, const void** out_backing,
+                                      bool on_gpu) {
     auto& cache = on_gpu ? g_gpu_region_cache : GetTlsRegionCacheSlow();
     const u64 generation = __atomic_load_n(g_generation_ptr, __ATOMIC_ACQUIRE);
     if (!(generation & 1)) {
@@ -147,9 +163,15 @@ inline int FindRegionHit(RegionLookupCache& cache, VAddr address, u64 generation
             idx = PopulateRegionMiss(cache, virtual_addr, generation);
         }
         if (idx >= 0) {
+            if (out_backing) {
+                return ResolveSpanClamp(cache, idx, virtual_addr, size, *out_backing);
+            }
             const uintptr_t ce = cache.spans[idx].contig_end;
             return ce == 0 ? 0 : std::min<u64>(size, ce - virtual_addr);
         }
+    }
+    if (out_backing) {
+        *out_backing = nullptr;
     }
     return runtime_memory_clamp(virtual_addr, size);
 }
@@ -257,21 +279,39 @@ void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
         });
 }
 
-u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
+template <bool kResolve>
+inline u64 ClampRangeFastImpl(VAddr virtual_addr, u64 size, const void*& out_backing) noexcept {
+    if constexpr (kResolve) {
+        out_backing = nullptr;
+    }
     if (!size) return 0;
-    if (!OnGpuThreadFast()) [[unlikely]] {
-        return ClampRangeSizeSlow(virtual_addr, size, false);
+    const void** const out_ptr = kResolve ? &out_backing : nullptr;
+    if (!MemoryManager::OnGpuThreadFast()) [[unlikely]] {
+        return ClampRangeSlow(virtual_addr, size, out_ptr, false);
     }
     const u64 generation = __atomic_load_n(g_generation_ptr, __ATOMIC_ACQUIRE);
     if (generation & 1) [[unlikely]] {
-        return ClampRangeSizeSlow(virtual_addr, size, true);
+        return ClampRangeSlow(virtual_addr, size, out_ptr, true);
     }
     const int idx = FindRegionHit(g_gpu_region_cache, virtual_addr, generation);
     if (idx >= 0) [[likely]] {
+        if constexpr (kResolve) {
+            return ResolveSpanClamp(g_gpu_region_cache, idx, virtual_addr, size, out_backing);
+        }
         const uintptr_t ce = g_gpu_region_cache.spans[idx].contig_end;
         return ce == 0 ? 0 : std::min<u64>(size, ce - virtual_addr);
     }
-    return ClampRangeSizeSlow(virtual_addr, size, true);
+    return ClampRangeSlow(virtual_addr, size, out_ptr, true);
+}
+
+u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
+    const void* unused = nullptr;
+    return ClampRangeFastImpl<false>(virtual_addr, size, unused);
+}
+
+u64 MemoryManager::ClampRangeAndResolve(VAddr virtual_addr, u64 size,
+                                        const void*& out_backing) noexcept {
+    return ClampRangeFastImpl<true>(virtual_addr, size, out_backing);
 }
 
 void MemoryManager::CopySparseMemory(VAddr source, u8* dest, u64 size) {
@@ -280,7 +320,7 @@ void MemoryManager::CopySparseMemory(VAddr source, u8* dest, u64 size) {
     // Reading guest virtual addresses directly risks faults against GPU page tracking (PROT_NONE)
     // or race conditions with concurrent munmap during scene transitions.
     if (source >= 0x10'0000'0000ULL) {
-        if (!OnGpuThreadFast()) [[unlikely]] {
+        if (!MemoryManager::OnGpuThreadFast()) [[unlikely]] {
             CopySparseMemorySlow(source, dest, size, false);
             return;
         }

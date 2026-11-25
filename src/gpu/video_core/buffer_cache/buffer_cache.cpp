@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <magic_enum/magic_enum.hpp>
-#include <xxhash.h>
 
 #include "common/alignment.h"
 #include "common/rdtsc.h"
@@ -483,6 +482,17 @@ void BufferCache::MergeReadbackReturns() {
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         ObtainBufferFlags flags) {
+    return ObtainBufferImpl(device_addr, size, nullptr, flags);
+}
+
+std::pair<const Buffer*, u64> BufferCache::ObtainBufferResolved(VAddr device_addr, u32 size,
+                                                                const void* resolved_backing,
+                                                                ObtainBufferFlags flags) {
+    return ObtainBufferImpl(device_addr, size, resolved_backing, flags);
+}
+
+SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
+    VAddr device_addr, u32 size, const void* resolved_backing, ObtainBufferFlags flags) {
     CpFrameProfile* const prof = obtain_prof_;
     const u64 t0 = prof ? Common::FencedRDTSC() : 0;
     const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
@@ -506,11 +516,18 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         const u64 tick = scheduler.CurrentTick();
         u8* data = nullptr;
         u64 offset = 0;
+        const auto copy_src = [&](u8* dst) {
+            if (resolved_backing) [[likely]] {
+                std::memcpy(dst, resolved_backing, size);
+            } else {
+                memory->CopySparseMemory(device_addr, dst, size);
+            }
+        };
         if (stream_buffer.TryFastReserveCommitPow2(size, uniform_align, tick, data, offset)) {
-            memory->CopySparseMemory(device_addr, data, size);
+            copy_src(data);
         } else {
             std::tie(data, offset) = stream_buffer.Map(size, uniform_align);
-            memory->CopySparseMemory(device_addr, data, size);
+            copy_src(data);
             stream_buffer.Commit();
         }
         if (prof) [[unlikely]] {
@@ -586,8 +603,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         (allow_arena_memo &&
          req_texel_epoch == texture_cache.ReadTexelAliasEpoch(memo_b0, memo_nb, memo_super) &&
          texture_cache.IsRangeClearOfImagesAndMeta(device_addr, size));
-    if (allow_arena_memo && arena_epoch != 0 && !synced_from_image && texel_clear &&
-        ReadCleanBucketEpoch(memo_b0, memo_nb, memo_super) == arena_epoch) {
+    if (allow_arena_memo && arena_epoch != 0 && !synced_from_image &&
+        texel_clear && ReadCleanBucketEpoch(memo_b0, memo_nb, memo_super) == arena_epoch) {
         const size_t way = (clean_arena_rr_[memo_set]++ & (kCleanArenaWays - 1));
         clean_arena_memo_[memo_set * kCleanArenaWays + way] = CleanArenaEntry{
             .addr = device_addr,
@@ -806,10 +823,10 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
         address_space[base_page + page] = new_arena;
     }
     for (auto& bucket : clean_epochs_.fine) {
-        bucket.epoch.fetch_add(1, std::memory_order_release);
+        bucket.state.fetch_add(u64{1} << 16, std::memory_order_release);
     }
     for (auto& bucket : clean_epochs_.super) {
-        bucket.epoch.fetch_add(1, std::memory_order_release);
+        bucket.state.fetch_add(u64{1} << 16, std::memory_order_release);
     }
     return new_arena;
 }
@@ -915,17 +932,17 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         fast_stats.sync_clean += clean;
     }
     if (!clean) {
-        memory_tracker->ForEachUploadRange(device_addr, size, is_written, [&](u64 addr, u64 size) {
+        memory_tracker->ForEachUploadRange(device_addr, size, is_written, [&](u64 addr, u64 csize) {
             if (!copies.empty()) {
                 auto& prev = copies.back();
                 if (prev.dstOffset + prev.size == addr) {
-                    prev.size += size;
-                    total_size_bytes += size;
+                    prev.size += csize;
+                    total_size_bytes += csize;
                     return;
                 }
             }
-            copies.emplace_back(total_size_bytes, addr, size);
-            total_size_bytes += size;
+            copies.emplace_back(total_size_bytes, addr, csize);
+            total_size_bytes += csize;
         });
     }
     if (!copies.empty()) {

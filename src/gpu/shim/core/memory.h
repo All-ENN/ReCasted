@@ -31,6 +31,7 @@ public:
         return IsValidGpuMapping(virtual_addr, size);
     }
     u64 ClampRangeSize(VAddr virtual_addr, u64 size);
+    u64 ClampRangeAndResolve(VAddr virtual_addr, u64 size, const void*& out_backing) noexcept;
     void CopySparseMemory(VAddr source, u8* dest, u64 size);
     bool TryWriteBacking(void* address, const void* data, u64 size);
     void ReadBacking(VAddr address, void* data, u64 size);

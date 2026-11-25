@@ -128,6 +128,9 @@ struct Buffer {
     bool is_coherent{};
     MemoryType mem_type{MemoryType::DeviceLocal};
     UniqueBuffer buffer;
+    mutable u64 rt_bar_gen{0};
+    mutable u32 rt_bar_idx{0};
+    mutable u64 rt_write_gen{0};
 };
 
 struct StreamBuffer : public Buffer {
