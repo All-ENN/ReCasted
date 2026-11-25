@@ -100,7 +100,7 @@ public:
     bool IsProcessRunning() { return process_manager_.IsRunning(); }
 
     std::vector<std::string> DetectGameInstallations();
-    GameIntegrityInfo CheckGameIntegrity(const std::filesystem::path& path);
+    GameIntegrityInfo CheckGameIntegrity(const std::filesystem::path& path, bool force_refresh = false);
 
 private:
     std::filesystem::path app_dir_;

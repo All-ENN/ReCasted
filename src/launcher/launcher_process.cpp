@@ -87,9 +87,9 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     if (config.graphics.disable_vblank) {
         envs["RC_VBLANK_HZ"] = "0";
     }
-    if (config.graphics.fps_limit > 0) {
-        envs["RC_FPS_LIMIT"] = std::to_string(config.graphics.fps_limit);
-    }
+    // Always pass RC_FPS_LIMIT ("0" when uncapped) so disabling the limiter overrides any
+    // previous value inherited across launches or from the host shell.
+    envs["RC_FPS_LIMIT"] = std::to_string(config.graphics.fps_limit > 0 ? config.graphics.fps_limit : 0);
 
     envs["RC_OCCLUDE_ALL"] = config.experimental.occlude_all ? "1" : "0";
     envs["RC_RED_ZONE"] = config.experimental.red_zone ? "1" : "0";
@@ -384,11 +384,27 @@ bool ProcessManager::Launch(
 
     auto envs = BuildEnvironment(config);
     envs["RC_CONFIG"] = ini_path.string();
+    const bool use_custom_cmd = config.manual_override.enabled && !config.manual_override.custom_command.empty();
+
+    static constexpr const char* kManagedEnvKeys[] = {
+        "RC_READBACKS", "RC_READBACK_LINEAR", "RC_READBACK_LINEAR_ASYNC",
+        "RC_NEO_MODE", "RC_FULLSCREEN", "RC_WINDOW_WIDTH", "RC_WINDOW_HEIGHT",
+        "RC_INTERNAL_WIDTH", "RC_INTERNAL_HEIGHT", "RC_VBLANK_HZ", "RC_FPS_LIMIT",
+        "RC_OCCLUDE_ALL", "RC_RED_ZONE", "RC_MOUSE_LOOK", "RC_MOUSE_SENSITIVITY",
+        "RC_MOUSE_INVERT_Y", "RC_LANGUAGE", "RC_AUDIO_LANG", "RC_AUDIO_VOLUME",
+        "RC_DMEM_MB", "RC_CONFIG",
+    };
 
 #if defined(_WIN32)
-    // Windows implementation
-    for (const auto& [k, v] : envs) {
-        SetEnvironmentVariableA(k.c_str(), v.c_str());
+    // Clear all launcher-managed env keys first so toggled-off options (RC_FPS_LIMIT,
+    // RC_VBLANK_HZ, etc.) do not stay stuck in recasted-launcher's own environment block.
+    for (const char* k : kManagedEnvKeys) {
+        SetEnvironmentVariableA(k, NULL);
+    }
+    if (!use_custom_cmd) {
+        for (const auto& [k, v] : envs) {
+            SetEnvironmentVariableA(k.c_str(), v.c_str());
+        }
     }
 
     HANDLE h_read = NULL, h_write = NULL;
@@ -434,7 +450,9 @@ bool ProcessManager::Launch(
     strncpy(cmd_buf, full_cmd.c_str(), sizeof(cmd_buf) - 1);
     cmd_buf[sizeof(cmd_buf) - 1] = '\0';
 
-    DWORD creation_flags = ABOVE_NORMAL_PRIORITY_CLASS;
+    // Match run.bat (NORMAL_PRIORITY_CLASS) so busy-wait guest/CP loops do not starve
+    // DWM, GPU driver workers, audio threads, or the launcher pipe reader.
+    DWORD creation_flags = 0;
     if (!CreateProcessA(NULL, cmd_buf, NULL, NULL, TRUE, creation_flags, NULL, base_dir.string().c_str(), &si, &pi)) {
         CloseHandle(h_read);
         CloseHandle(h_write);
@@ -481,9 +499,14 @@ bool ProcessManager::Launch(
         dup2(pipe_fds[1], STDERR_FILENO);
         close(pipe_fds[1]);
 
-        // Set environment variables
-        for (const auto& [k, v] : envs) {
-            setenv(k.c_str(), v.c_str(), 1);
+        // Reset launcher-managed keys and apply current config (unless manual override runs)
+        for (const char* k : kManagedEnvKeys) {
+            unsetenv(k);
+        }
+        if (!use_custom_cmd) {
+            for (const auto& [k, v] : envs) {
+                setenv(k.c_str(), v.c_str(), 1);
+            }
         }
 
         // Prepend bundled library directories so portable Linux releases find lib/ dependencies

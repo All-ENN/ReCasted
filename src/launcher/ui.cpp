@@ -247,9 +247,19 @@ std::vector<std::string> LauncherUI::DetectGameInstallations() {
     return results;
 }
 
-GameIntegrityInfo LauncherUI::CheckGameIntegrity(const std::filesystem::path& path) {
+GameIntegrityInfo LauncherUI::CheckGameIntegrity(const std::filesystem::path& path, bool force_refresh) {
+    const std::filesystem::path resolved = path.is_absolute() ? path : (app_dir_ / path);
+    static std::string s_cached_integrity_key;
+    static auto s_last_integrity_scan = std::chrono::steady_clock::time_point::min();
+    static GameIntegrityInfo s_cached_integrity;
+    const auto now_scan = std::chrono::steady_clock::now();
+    if (!force_refresh && s_cached_integrity_key == resolved.string() &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now_scan - s_last_integrity_scan).count() < 1000) {
+        return s_cached_integrity;
+    }
+
     GameIntegrityInfo info;
-    info.resolved_path = path.is_absolute() ? path : (app_dir_ / path);
+    info.resolved_path = resolved;
     std::error_code ec;
     info.folder_exists = std::filesystem::exists(info.resolved_path, ec) && std::filesystem::is_directory(info.resolved_path, ec);
 
@@ -324,6 +334,9 @@ GameIntegrityInfo LauncherUI::CheckGameIntegrity(const std::filesystem::path& pa
     info.trophy_icons_count = s_cached_trophy_count;
     info.has_trophies = (s_cached_trophy_count >= rc::trophy::TOTAL_TROPHIES);
 
+    s_cached_integrity_key = resolved.string();
+    s_last_integrity_scan = std::chrono::steady_clock::now();
+    s_cached_integrity = info;
     return info;
 }
 
@@ -365,7 +378,7 @@ void LauncherUI::SetGamePath(const std::string& path) {
     std::string t = GetCurrentTimeString();
     process_manager_.AppendLog("[" + t + "] [Launcher] Selected game folder: " + path);
 
-    auto info = CheckGameIntegrity(path);
+    auto info = CheckGameIntegrity(path, true);
     if (info.has_core) {
         process_manager_.AppendLog("[" + t + "] [Launcher] Verified: gamecore.so is present (" + std::to_string(info.core_size / (1024 * 1024)) + " MB) - ready to play!");
     } else if (info.has_eboot) {
@@ -1001,7 +1014,7 @@ bool LauncherUI::LaunchGame() {
     std::string t = GetCurrentTimeString();
     process_manager_.AppendLog("[" + t + "] --- INITIATING GAME LAUNCH ---");
 
-    auto game_info = CheckGameIntegrity(config_.game_path);
+    auto game_info = CheckGameIntegrity(config_.game_path, true);
 
     // Check if gamecore.so exists
     if (!game_info.has_core) {

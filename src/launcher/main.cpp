@@ -133,39 +133,62 @@ int main(int argc, char* argv[]) {
 
     bool running = true;
     int frame_count = 0;
+    bool rendered_once = false;
+    bool prev_proc_running = false;
+    auto handle_event = [&](const SDL_Event& event) {
+        ImGui_ImplSDL3_ProcessEvent(&event);
+        if (event.type == SDL_EVENT_QUIT) {
+            running = false;
+        }
+        if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED && event.window.windowID == SDL_GetWindowID(window) && forced_scale <= 0.0f) {
+            float new_scale = SDL_GetWindowDisplayScale(window);
+            if (new_scale > 0.0f && std::abs(new_scale - display_scale) > 0.01f) {
+                display_scale = new_scale;
+                rc::UITheme::LoadFonts(io, display_scale);
+                rc::UITheme::ApplyStyle(display_scale);
+                ImGui_ImplSDLRenderer3_DestroyDeviceObjects();
+                ImGui_ImplSDLRenderer3_CreateDeviceObjects();
+                launcher.SetScale(display_scale);
+                SDL_SetWindowMinimumSize(window, (int)(1024 * display_scale), (int)(600 * display_scale));
+            }
+        }
+        if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) {
+            running = false;
+        }
+        if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) {
+            launcher.HandleFileDrop(event.drop.data);
+        }
+    };
+
     while (running) {
         Uint64 frame_start = SDL_GetTicks();
 
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
-            ImGui_ImplSDL3_ProcessEvent(&event);
-            if (event.type == SDL_EVENT_QUIT) {
-                running = false;
-            }
-            if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED && event.window.windowID == SDL_GetWindowID(window) && forced_scale <= 0.0f) {
-                float new_scale = SDL_GetWindowDisplayScale(window);
-                if (new_scale > 0.0f && std::abs(new_scale - display_scale) > 0.01f) {
-                    display_scale = new_scale;
-                    rc::UITheme::LoadFonts(io, display_scale);
-                    rc::UITheme::ApplyStyle(display_scale);
-                    ImGui_ImplSDLRenderer3_DestroyDeviceObjects();
-                    ImGui_ImplSDLRenderer3_CreateDeviceObjects();
-                    launcher.SetScale(display_scale);
-                    SDL_SetWindowMinimumSize(window, (int)(1024 * display_scale), (int)(600 * display_scale));
-                }
-            }
-            if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) {
-                running = false;
-            }
-            if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) {
-                launcher.HandleFileDrop(event.drop.data);
-            }
+            handle_event(event);
+        }
+        if (!running) {
+            break;
         }
 
-        if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
-            SDL_Delay(50);
+        const SDL_WindowFlags win_flags = SDL_GetWindowFlags(window);
+        const bool proc_running = launcher.IsProcessRunning();
+        const bool proc_state_changed = (proc_running != prev_proc_running);
+        const bool hidden_or_occluded =
+            (win_flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) != 0;
+        const bool unfocused_while_playing =
+            proc_running && ((win_flags & SDL_WINDOW_INPUT_FOCUS) == 0);
+
+        if (rendered_once && dump_screenshot_path.empty() && !proc_state_changed &&
+            (hidden_or_occluded || unfocused_while_playing)) {
+            // Suspend background D3D11/Vulkan UI rendering and SDL_RenderPresent while the game
+            // is focused (or launcher is minimized/occluded) to avoid GPU/DWM flip-queue contention.
+            if (SDL_WaitEventTimeout(&event, 200)) {
+                handle_event(event);
+            }
             continue;
         }
+        prev_proc_running = proc_running;
 
         // Frame start
         ImGui_ImplSDLRenderer3_NewFrame();
@@ -214,13 +237,11 @@ int main(int argc, char* argv[]) {
         }
 
         SDL_RenderPresent(renderer);
+        rendered_once = true;
 
-        // Power Saver & Background Throttle:
-        // When game is running, throttle launcher down to 30 FPS (~33ms)
-        // so it yields CPU, GPU and memory bandwidth to the game!
-        // When idle in menu, maintain 60 FPS (16ms).
+        // Throttle launcher UI while active in menu or focused on a secondary display.
         Uint64 frame_elapsed = SDL_GetTicks() - frame_start;
-        Uint32 target_frame_ms = launcher.IsProcessRunning() ? 33 : 16;
+        Uint32 target_frame_ms = proc_running ? 33 : 16;
         if (frame_elapsed < target_frame_ms) {
             SDL_Delay(target_frame_ms - frame_elapsed);
         }
