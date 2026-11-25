@@ -1,8 +1,8 @@
 [meta]
 title = "High Framerate (90-240 FPS)"
 author = "ALR Labs"
-description = "Unlocks internal framerate scale and lowers simulation min_dt floor to achieve 90, 120, 144, or 240 FPS without speedup."
-version = "1.0.0"
+description = "Unlocks internal framerate scale, lowers simulation min_dt floor, and fixes high-FPS (150+) particle tick truncation and sub-tick delta accumulation."
+version = "1.1.0"
 builds = ["CUSA01073", "CUSA01047"]
 requires = ["disable_vblank"]
 
@@ -44,3 +44,124 @@ pattern = "11 11 11 11 11 11 91 3F 00 00 00 00 00 00 F0 3F"
 offset = 0
 expect = "11 11 11 11 11 11 91 3F"
 write = { f64 = "1.0 / 240.0" }
+
+# ==============================================================================
+# High-FPS (150+) VFX / Particle Tick Fixes
+# 1) Carry fractional 1/240s sub-tick remainder across frames in VFXManager::Update
+#    (FUN_026d5950, +0xa8c) so 150-480+ FPS keeps 1x real-time particle cadence
+#    instead of snapping dt to 0x/0.75x/1.25x or oscillating around 160 FPS.
+# 2) Fix 239.99998f (0x436FFFFF) -> 240.0f (0x43700000) before VCVTTPS2DQ across
+#    particle kernels so age_ticks (int16) never permanently freezes at tick 5 on
+#    161+ FPS single-tick (dt = 1/240s) steps.
+# Note: The 5 VFXManager code rules are ordered tail-to-head so each sequential
+# AOB scan matches unmodified prefix bytes while keeping all RIP-relative offsets intact.
+# ==============================================================================
+
+[[patch]]
+name = "vfx_dt_subtick_tail"
+# address = 0x026d59f0 (CUSA01073 VA; Ghidra base 0x1000000)
+# Stores quantized vfx_dt at [rsi+0x48] (+0xa88), carries remainder total_dt - vfx_dt in [rsi+0x4c] (+0xa8c; 0 when debug/pause cl!=0), and prepares allocation size in r15/rdi/rbx/esi=0x80
+pattern = "C4 C1 7A 11 86 88 0A 00 00 41 C7 86 8C 0A 00 00 00 00 00 00 49 63 86 B4 0A 00 00 48 83 C0 60 48 89 45 90 48 C1 E0 05 48 8D 5C 40 7F 4C 8D 3C 40 48 83 E3 80 48 89 DF"
+offset = 0
+expect = "C4 C1 7A 11 86 88 0A 00 00 41 C7 86 8C 0A 00 00 00 00 00 00 49 63 86 B4 0A 00 00 48 83 C0 60 48 89 45 90 48 C1 E0 05 48 8D 5C 40 7F 4C 8D 3C 40 48 83 E3 80 48 89 DF"
+write  = "C5 FA 11 46 48 C5 F2 5C C8 84 C9 74 04 C5 F8 28 CB C5 FA 11 4E 4C 48 63 46 74 48 83 C0 60 48 89 45 90 4C 6B F8 60 49 8D 7F 7F 48 83 E7 80 48 89 FB BE 80 00 00 00 90"
+
+[[patch]]
+name = "vfx_dt_subtick_round"
+# address = 0x026d59e2 (CUSA01073 VA)
+# vroundss xmm0, xmm2, xmm2, 9
+pattern = "BE 80 00 00 00 C5 FA 58 05 ?? ?? ?? ?? C4 E3 79 0A C0 09"
+offset = 13
+expect = "C4 E3 79 0A C0 09"
+write  = "C4 E3 69 0A C2 09"
+
+[[patch]]
+name = "vfx_dt_subtick_mid2"
+# address = 0x026d59d5 (CUSA01073 VA)
+# Clamp scaled dt >= 0 (vmaxss xmm2, xmm2, xmm3) before +0.5 and steer vaddss opcode into xmm2
+pattern = "BE 80 00 00 00 C5 FA 58 05"
+offset = 0
+expect = "BE 80 00 00 00 C5 FA 58 05"
+write  = "C5 EA 5F D3 90 C5 EA 58 15"
+
+[[patch]]
+name = "vfx_dt_subtick_mid1"
+# address = 0x026d59c4 (CUSA01073 VA)
+# Accumulates xmm1 = raw_dt + rem and multiplies xmm2 = xmm1 * 240.0f while preserving xmm1
+pattern = "80 B8 0F 01 00 00 00 74 0B C4 C1 7A 10 86 8C 0A 00 00 EB 10 48 8D 05 ?? ?? ?? ?? C5 FB 10 40 08 C5 FB 5A C0 C5 FA 59 05"
+offset = 27
+expect = "C5 FB 10 40 08 C5 FB 5A C0 C5 FA 59 05"
+write  = "C5 FB 5A 40 08 C5 FA 58 C9 C5 F2 59 15"
+
+[[patch]]
+name = "vfx_dt_subtick_head"
+# address = 0x026d597f (CUSA01073 VA)
+# Zeros xmm3=0, anchors rsi=r14+0xa40, clears +0xa40..+0xa90, saves pause/debug flag in cl, loads +0xa8c into xmm1
+pattern = "C5 FC 57 C0 C4 C1 7C 11 86 60 0A 00 00 C4 C1 7C 11 86 40 0A 00 00 49 C7 86 80 0A 00 00 00 00 00 00 C4 C1 7C 11 86 90 0A 00 00 80 B8 0F 01 00 00 00 74 0B C4 C1 7A 10 86 8C 0A 00 00 EB 10"
+offset = 0
+expect = "C5 FC 57 C0 C4 C1 7C 11 86 60 0A 00 00 C4 C1 7C 11 86 40 0A 00 00 49 C7 86 80 0A 00 00 00 00 00 00 C4 C1 7C 11 86 90 0A 00 00 80 B8 0F 01 00 00 00 74 0B C4 C1 7A 10 86 8C 0A 00 00 EB 10"
+write  = "C5 FC 57 C0 C5 E0 57 DB 49 8D B6 40 0A 00 00 C5 FC 11 46 20 C5 FC 11 06 C5 F9 D6 46 40 C5 FC 11 46 50 8A 88 0F 01 00 00 C5 FA 10 4E 4C 84 C9 75 1D 90 90 90 90 90 90 90 90 90 90 90 90 90"
+
+[[patch]]
+name = "vfx_pack_240_emitter_alloc"
+# address = 0x03a5c1ac (.rodata, FUN_026885b0)
+pattern = "00 01 80 3A 00 01 80 3A 00 01 80 3A 89 88 88 3B 00 FE 7F 44 00 FE 7F 44 00 FE 7F 44 FF FF 6F 43 80 00 00 00 00 00 00 00"
+offset = 28
+expect = "FF FF 6F 43"
+write  = "00 00 70 43"
+
+[[patch]]
+name = "vfx_pack_240_collide"
+# address = 0x03a5d07c (.rodata, FUN_0268c240)
+pattern = "00 FE 7F 44 00 FE 7F 44 00 FE 7F 44 FF FF 6F 43 00 01 80 3A 00 01 80 3A 00 01 80 3A 89 88 88 3B 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 40 40"
+offset = 12
+expect = "FF FF 6F 43"
+write  = "00 00 70 43"
+
+[[patch]]
+name = "vfx_pack_240_bound"
+# address = 0x03a5d12c (.rodata, FUN_0268b950)
+pattern = "00 FE 7F 44 00 FE 7F 44 00 FE 7F 44 FF FF 6F 43 00 01 80 3A 00 01 80 3A 00 01 80 3A 89 88 88 3B 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 00 00"
+offset = 12
+expect = "FF FF 6F 43"
+write  = "00 00 70 43"
+
+[[patch]]
+name = "vfx_pack_240_basic"
+# address = 0x03a5d19c (.rodata, FUN_0268cb50)
+pattern = "00 FE 7F 44 00 FE 7F 44 00 FE 7F 44 FF FF 6F 43 00 01 80 3A 00 01 80 3A 00 01 80 3A 89 88 88 3B 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 7F 43 00 00 7F 43 00 00 7F 43 00 00 7F 43"
+offset = 12
+expect = "FF FF 6F 43"
+write  = "00 00 70 43"
+
+[[patch]]
+name = "vfx_pack_240_sim"
+# address = 0x03a5d1ec (.rodata, FUN_0268d330)
+pattern = "00 FE 7F 44 00 FE 7F 44 00 FE 7F 44 FF FF 6F 43 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 80 3F 00 00 80 BF 00 00 80 BF 00 00 80 BF 00 00 80 BF 35 FA 8E 3C"
+offset = 12
+expect = "FF FF 6F 43"
+write  = "00 00 70 43"
+
+[[patch]]
+name = "vfx_pack_240_spawn"
+# address = 0x03a5db48 (.rodata, FUN_0268ee40)
+pattern = "80 00 80 37 78 87 08 43 FF FF 6F 43 95 BF D6 33"
+offset = 8
+expect = "FF FF 6F 43"
+write  = "00 00 70 43"
+
+[[patch]]
+name = "vfx_pack_240_ribbon"
+# address = 0x03a5e6a0 (.rodata, FUN_02695450)
+pattern = "00 00 80 3F 00 00 40 C0 00 00 00 BF FF FF 6F 43 89 88 88 3B 00 00 80 3F 00 00 40 C0 00 00 00 BF"
+offset = 12
+expect = "FF FF 6F 43"
+write  = "00 00 70 43"
+
+[[patch]]
+name = "vfx_manager_240_scale"
+# address = 0x03a95138 (.rodata, FUN_026d5950)
+pattern = "00 00 40 C0 00 00 00 BF FF FF 6F 43 00 00 00 3F 89 88 88 3B"
+offset = 8
+expect = "FF FF 6F 43"
+write  = "00 00 70 43"
