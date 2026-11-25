@@ -609,7 +609,8 @@ private:
     Vulkan::Scheduler::GpuProfSummary gpu_prof_ready_{};
     u64 cp_prof_start_tsc_{};
     bool cp_prof_active_{false};
-    bool prof_armed_{true};
+    bool prof_armed_{false};
+    bool perf_log_{false};
     SHAD_NO_INLINE bool IsMappedWorker(VAddr addr, u64 size);
     struct MappedCacheEntry {
         VAddr base;

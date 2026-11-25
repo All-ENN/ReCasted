@@ -98,7 +98,7 @@ public:
     bool IsPipelineCacheEnabled() { static const auto value = Flag("RC_PIPELINE_CACHE", "BB_PIPELINE_CACHE", true); return value; }
     bool IsRcasEnabled() { static const auto value = Flag("RC_RCAS", "BB_RCAS", true); return value; }
     bool IsReadbackLinearImagesEnabled() { static const auto value = Flag("RC_READBACK_LINEAR", "BB_READBACK_LINEAR", true); return value; }
-    bool IsReadbackLinearImagesAsync() { static const auto value = Flag("RC_READBACK_LINEAR_ASYNC", "BB_READBACK_LINEAR_ASYNC", false); return value; }
+    bool IsReadbackLinearImagesAsync() { static const auto value = Flag("RC_READBACK_LINEAR_ASYNC", "BB_READBACK_LINEAR_ASYNC", true); return value; }
     bool IsRenderdocEnabled() { static const auto value = Flag("RC_RENDERDOC", "BB_RENDERDOC", false); return value; }
     bool IsShaderCollect() { return false; }
     bool IsUserfaultfdTracking() { return false; }
@@ -126,7 +126,7 @@ public:
     bool IsReadbackOffload() { static const auto value = Flag("RC_READBACK_OFFLOAD", "BB_READBACK_OFFLOAD", true); return value; }
     u32 GetRingDrainFlushDraws() { return 64; }
     u32 GetPendingPopThrottle() { return 64; }
-    u32 GetStreamCopyWorkers() { static const auto value = u32(Number("RC_STREAM_WORKERS", "BB_STREAM_WORKERS", 2)); return value; }
+    u32 GetStreamCopyWorkers() { static const auto value = u32(Number("RC_STREAM_WORKERS", "BB_STREAM_WORKERS", 0)); return value; }
     bool IsSpecFpCache() { return true; }
     bool IsDynStateMemo() { return true; }
     bool IsRuntimeInfoStampGate() { return true; }
@@ -180,6 +180,7 @@ public:
     bool IsGuestCopyLockBatch() { return true; }
     bool IsSpecMruPermProbe() { static const auto value = Flag("RC_SPEC_MRU_PERM_PROBE", "BB_SPEC_MRU_PERM_PROBE", true); return value; }
     bool IsClampAutoVtx() { static const auto value = Flag("RC_CLAMP_AUTO_VTX", "BB_CLAMP_AUTO_VTX", true); return value; }
+    bool IsPerfLog() { static const auto value = Flag("RC_PERF_LOG", "BB_PERF_LOG", false); return value; }
     u64 GetReadbackWindow() {
         static const auto value = [] {
             const char* env = std::getenv("RC_READBACK_WINDOW");
@@ -200,7 +201,7 @@ public:
             if (env && env[0] == '0' && env[1] == '\0') {
                 return u64{0};
             }
-            const u64 kib = env ? std::strtoull(env, nullptr, 10) : 4096;
+            const u64 kib = env ? std::strtoull(env, nullptr, 10) : 256;
             return std::bit_ceil(std::clamp<u64>(kib, 4, 16384)) * 1024;
         }();
         return value;

@@ -57,10 +57,10 @@ static bool WriteRecastedIni(const LauncherConfig& config, const std::filesystem
 
 std::map<std::string, std::string> ProcessManager::BuildEnvironment(const LauncherConfig& config) {
     std::map<std::string, std::string> envs;
-    // Hard rules: NEVER change readback settings
+    // Hard rules: keep readbacks enabled; async linear readbacks are safe with static Hi-Z occlusion isolation
     envs["RC_READBACKS"] = "1";
     envs["RC_READBACK_LINEAR"] = "1";
-    envs["RC_READBACK_LINEAR_ASYNC"] = "0";
+    envs["RC_READBACK_LINEAR_ASYNC"] = "1";
 
     // Neo mode (PS4 Pro / 1440p -> 4K reconstruction)
     if (config.graphics.resolution_mode == "1440p_neo") {

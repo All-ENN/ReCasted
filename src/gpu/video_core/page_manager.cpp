@@ -481,9 +481,12 @@ struct SignalImpl : public PageManager::Impl {
 
     static bool GuestFaultSignalHandler(void* context, void* fault_address) {
         const auto addr = reinterpret_cast<VAddr>(fault_address);
-        const auto rip = reinterpret_cast<uintptr_t>(Common::GetRip(context));
         const bool is_write = Common::IsWriteError(context);
-        g_veh_tracker.Record(addr, rip, is_write);
+        static const bool perf_log = EmulatorSettings.IsPerfLog();
+        if (perf_log) [[unlikely]] {
+            const auto rip = reinterpret_cast<uintptr_t>(Common::GetRip(context));
+            g_veh_tracker.Record(addr, rip, is_write);
+        }
 
         const auto size = std::min<u64>(8, PageManager::GetNextPageAddr(addr) - addr);
         const auto is_gpu_thread =

@@ -203,7 +203,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             [] { VideoCore::StreamCopyLane::Instance().DrainRemote(); });
     }
 
-    scheduler.EnableTimestamps();
+    perf_log_ = EmulatorSettings.IsPerfLog();
+    prof_armed_ = perf_log_;
+    if (perf_log_) {
+        scheduler.EnableTimestamps();
+    }
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         runtime.FlushOnSubmit();
         buffer_cache.SubmitPendingArenaBinds(info);
@@ -1192,7 +1196,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 u64 Rasterizer::Flush(Scheduler::FlushReason reason) {
     DropCopyHold(hold_drops_wait_);
     const u64 current_tick = scheduler.CurrentTick();
-    if (reason == Scheduler::FlushReason::EndFrame) {
+    if (perf_log_ && reason == Scheduler::FlushReason::EndFrame) {
         if (scheduler.IsGpuProfActive()) {
             scheduler.ProfEndFrame(current_tick);
             texture_cache.EndUpimgProfile(upimg_prof_ready_);
@@ -1207,8 +1211,8 @@ u64 Rasterizer::Flush(Scheduler::FlushReason reason) {
     }
     SubmitInfo info{};
     scheduler.Flush(info, reason);
-    if (reason == Scheduler::FlushReason::EndFrame && prof_armed_ && !scheduler.IsGpuProfActive() &&
-        !scheduler.IsGpuProfPending()) {
+    if (perf_log_ && reason == Scheduler::FlushReason::EndFrame && prof_armed_ &&
+        !scheduler.IsGpuProfActive() && !scheduler.IsGpuProfPending()) {
         prof_armed_ = false;
         scheduler.ProfStartFrame();
         texture_cache.BeginUpimgProfile();
@@ -1226,7 +1230,7 @@ void Rasterizer::Finish() {
 }
 
 void Rasterizer::OnSubmit() {
-    if (scheduler.IsGpuProfPending()) {
+    if (perf_log_ && scheduler.IsGpuProfPending()) {
         scheduler.TryCollectGpuProfile(gpu_prof_ready_);
     }
     const u64 frame = DebugState.GetFrameNum();
@@ -1234,7 +1238,7 @@ void Rasterizer::OnSubmit() {
     // title submits, not how this fork caches. A non-zero occl or setpred means the title drives
     // the occlusion path, which shadPS4 currently answers with a fixed "visible" result.
     static u64 last_packet_frame = 0;
-    if (frame - last_packet_frame >= 300) {
+    if (perf_log_ && frame - last_packet_frame >= 300) {
         const u64 frame_delta = frame - last_packet_frame;
         last_packet_frame = frame;
 
