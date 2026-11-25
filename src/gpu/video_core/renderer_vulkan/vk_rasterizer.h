@@ -609,6 +609,15 @@ private:
     u64 cp_prof_start_tsc_{};
     bool cp_prof_active_{false};
     bool prof_armed_{true};
+    SHAD_NO_INLINE bool IsMappedWorker(VAddr addr, u64 size);
+    struct MappedCacheEntry {
+        VAddr base;
+        VAddr limit;
+    };
+    static constexpr size_t kMappedCacheSize = 8;
+    std::array<MappedCacheEntry, kMappedCacheSize> mapped_gpu_cache_{};
+    u64 mapped_gpu_gen_{~u64{0}};
+    u32 mapped_gpu_last_{0};
     bool needs_barrier{};
 };
 

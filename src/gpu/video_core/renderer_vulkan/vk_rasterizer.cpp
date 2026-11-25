@@ -2307,8 +2307,10 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
 
     // Deduplicate subset intervals inline before sorting/merging in-place.
     VertexInputs<BufferRange> ranges{};
+    VertexInputs<u32> attr_sizes{};
     for (const auto& buffer : guest_buffers) {
         const u32 bsize = clamped_size(buffer);
+        attr_sizes.push_back(bsize);
         if (buffer.base_address == 0 || bsize == 0) {
             continue;
         }
@@ -2377,8 +2379,9 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
     VertexInputs<vk::DeviceSize> host_sizes;
     VertexInputs<vk::DeviceSize> host_strides;
     size_t last_range = 0;
-    for (const auto& buffer : guest_buffers) {
-        const u32 bsize = clamped_size(buffer);
+    for (size_t idx = 0; idx < guest_buffers.size(); ++idx) {
+        const auto& buffer = guest_buffers[idx];
+        const u32 bsize = attr_sizes[idx];
         if (buffer.base_address != 0 && bsize > 0) {
             const BufferRange* found = nullptr;
             if (ranges.size() == 1) {
@@ -2825,7 +2828,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     // A hold already armed by the draw or the packet run makes this scope a
     // non-owner, so the flag is tested before constructing it.
     std::optional<Core::MemoryManager::GuestCopyScope> copy_scope;
-    if (batch_copy_lock_ && !run_copy_hold_ && !Core::MemoryManager::tls_in_guest_copy_scope) {
+    if (batch_copy_lock_ && !run_copy_hold_ && !Core::MemoryManager::InGuestCopyScope()) {
         copy_scope.emplace(memory);
     }
 
@@ -2849,6 +2852,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                                                   ? vk::PipelineStageFlagBits2::eComputeShader
                                                   : vk::PipelineStageFlagBits2::eAllGraphics;
     const auto* const untracked_buf = runtime.GetUntrackedBuffer();
+    const u64 stream_tick = scheduler.CurrentTick();
     for (u32 i = 0, n = static_cast<u32>(stage.buffers.size()); i < n; ++i) {
         // Every arm below appends exactly one info, so one check per iteration
         // reproduces the static_vector's per-append throw.
@@ -2876,7 +2880,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
                 const u32 ubo_size = stage.srt_info.flattened_bufsize_dw * sizeof(u32);
-                const u64 offset = vk_buffer.Copy(stage.flat_ud, ubo_size, alignment);
+                const u64 offset = vk_buffer.Copy(stage.flat_ud, ubo_size, alignment, stream_tick);
                 buffer_infos[info_n++] =
                     vk::DescriptorBufferInfo{vk_buffer.Handle(), offset, ubo_size};
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
@@ -2896,7 +2900,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                         planes[i * 4 + 3] = std::bit_cast<float>(plane.data_w);
                     }
                     const u32 ubo_size = static_cast<u32>(sizeof(planes));
-                    const u64 offset = vk_buffer.Copy(planes.data(), ubo_size, alignment);
+                    const u64 offset =
+                        vk_buffer.Copy(planes.data(), ubo_size, alignment, stream_tick);
                     buffer_infos[info_n++] =
                         vk::DescriptorBufferInfo{vk_buffer.Handle(), offset, ubo_size};
                 }
@@ -3961,25 +3966,10 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
 
 // Async-signal-safe per-thread cache of positive IsMapped intervals; no lock on the
 // fast path. Map/Unmap bump the generation (release), an acquire load drops stale hits.
-bool Rasterizer::IsMapped(VAddr addr, u64 size) {
-    if (size == 0) {
-        // There is no memory, so not mapped.
-        return false;
-    }
-    struct CacheEntry {
-        VAddr base; // [base, limit) - 0,0 means empty slot
-        VAddr limit;
-    };
-    static constexpr size_t kCacheSize = 4;
-    thread_local std::array<CacheEntry, kCacheSize> tls_cache{};
-    thread_local u64 tls_gen = ~u64{0};
-
+SHAD_NO_INLINE bool Rasterizer::IsMappedWorker(VAddr addr, u64 size) {
     const VAddr query_end = addr + size;
-    if (query_end < addr) [[unlikely]] {
-        // Wrapped the address space (a failed upstream resolve can pass -1);
-        // a wrapped end would defeat the limit and straddle checks below.
-        return false;
-    }
+    thread_local std::array<MappedCacheEntry, kMappedCacheSize> tls_cache{};
+    thread_local u64 tls_gen = ~u64{0};
     const bool cache_active = Skipcache::Framework::Instance().Active();
     if (cache_active) {
         const u64 cur_gen = mapped_ranges_gen_.load(std::memory_order_acquire);
@@ -3992,6 +3982,61 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
         } else {
             tls_cache.fill({0, 0});
             tls_gen = cur_gen;
+        }
+    }
+
+    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    const auto it = mapped_ranges.find(addr);
+    if (it == mapped_ranges.end()) {
+        return false;
+    }
+    const VAddr lo = it->lower();
+    const VAddr hi = it->upper();
+    if (query_end > hi) {
+        return false;
+    }
+    if (cache_active) {
+        for (size_t i = kMappedCacheSize - 1; i > 0; --i) {
+            tls_cache[i] = tls_cache[i - 1];
+        }
+        tls_cache[0] = MappedCacheEntry{lo, hi};
+    }
+    return true;
+}
+
+bool Rasterizer::IsMapped(VAddr addr, u64 size) {
+    if (size == 0) {
+        // There is no memory, so not mapped.
+        return false;
+    }
+    const VAddr query_end = addr + size;
+    if (query_end < addr) [[unlikely]] {
+        // Wrapped the address space (a failed upstream resolve can pass -1);
+        // a wrapped end would defeat the limit and straddle checks below.
+        return false;
+    }
+    if (!Core::MemoryManager::OnGpuThreadFast()) [[unlikely]] {
+        return IsMappedWorker(addr, size);
+    }
+
+    const bool cache_active = Skipcache::Framework::Instance().Active();
+    if (cache_active) {
+        const u64 cur_gen = mapped_ranges_gen_.load(std::memory_order_acquire);
+        if (cur_gen == mapped_gpu_gen_) [[likely]] {
+            const auto& last = mapped_gpu_cache_[mapped_gpu_last_];
+            if (addr >= last.base && query_end <= last.limit) {
+                return true;
+            }
+            for (u32 i = 0; i < kMappedCacheSize; ++i) {
+                if (addr >= mapped_gpu_cache_[i].base && query_end <= mapped_gpu_cache_[i].limit) {
+                    mapped_gpu_last_ = i;
+                    return true;
+                }
+            }
+        } else {
+            mapped_gpu_cache_.fill({0, 0});
+            mapped_gpu_gen_ = cur_gen;
+            mapped_gpu_last_ = 0;
         }
     }
 
@@ -4008,10 +4053,11 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
         return false;
     }
     if (cache_active) {
-        for (size_t i = kCacheSize - 1; i > 0; --i) {
-            tls_cache[i] = tls_cache[i - 1];
+        for (size_t i = kMappedCacheSize - 1; i > 0; --i) {
+            mapped_gpu_cache_[i] = mapped_gpu_cache_[i - 1];
         }
-        tls_cache[0] = CacheEntry{lo, hi};
+        mapped_gpu_cache_[0] = MappedCacheEntry{lo, hi};
+        mapped_gpu_last_ = 0;
     }
     return true;
 }

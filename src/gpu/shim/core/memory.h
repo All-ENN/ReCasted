@@ -37,27 +37,89 @@ public:
     void InvalidateMemory(VAddr address, u64 size);
     Vulkan::Rasterizer* GetRasterizer() const { return rasterizer; }
 
+    static void RegisterGpuThread() noexcept {
+#if defined(_WIN32) && defined(__x86_64__)
+        gpu_thread_token_.store(CurrentThreadToken(), std::memory_order_relaxed);
+#else
+        tls_is_gpu_thread_ = true;
+#endif
+    }
+
+    [[nodiscard]] static bool OnGpuThreadFast() noexcept {
+#if defined(_WIN32) && defined(__x86_64__)
+        const uintptr_t tok = gpu_thread_token_.load(std::memory_order_relaxed);
+        return tok != 0 && CurrentThreadToken() == tok;
+#else
+        return tls_is_gpu_thread_;
+#endif
+    }
+
+    [[nodiscard]] static bool InGuestCopyScope() noexcept {
+        if (OnGpuThreadFast()) [[likely]] {
+            return gpu_in_guest_copy_scope_;
+        }
+        return ReadTlsGuestCopyScope();
+    }
+
     class GuestCopyScope {
     public:
-        explicit GuestCopyScope(MemoryManager*) noexcept : was_active_{tls_in_guest_copy_scope} {
-            if (!was_active_) {
-                runtime_memory_copy_lock();
-                tls_in_guest_copy_scope = true;
+        explicit GuestCopyScope(MemoryManager*) noexcept
+            : on_gpu_{OnGpuThreadFast()} {
+            if (on_gpu_) [[likely]] {
+                was_active_ = gpu_in_guest_copy_scope_;
+                if (!was_active_) {
+                    runtime_memory_copy_lock();
+                    gpu_in_guest_copy_scope_ = true;
+                }
+            } else {
+                was_active_ = EnterTlsGuestCopyScope();
             }
         }
         ~GuestCopyScope() noexcept {
             if (!was_active_) {
-                tls_in_guest_copy_scope = false;
-                runtime_memory_copy_unlock();
+                if (on_gpu_) [[likely]] {
+                    gpu_in_guest_copy_scope_ = false;
+                    runtime_memory_copy_unlock();
+                } else {
+                    LeaveTlsGuestCopyScope();
+                }
             }
         }
         GuestCopyScope(const GuestCopyScope&) = delete;
         GuestCopyScope& operator=(const GuestCopyScope&) = delete;
 
     private:
+        bool on_gpu_{};
         bool was_active_{};
     };
 
+    [[gnu::noinline]] static bool ReadTlsGuestCopyScope() noexcept {
+        return tls_in_guest_copy_scope;
+    }
+    [[gnu::noinline]] static bool EnterTlsGuestCopyScope() noexcept {
+        const bool was = tls_in_guest_copy_scope;
+        if (!was) {
+            runtime_memory_copy_lock();
+            tls_in_guest_copy_scope = true;
+        }
+        return was;
+    }
+    [[gnu::noinline]] static void LeaveTlsGuestCopyScope() noexcept {
+        tls_in_guest_copy_scope = false;
+        runtime_memory_copy_unlock();
+    }
+
+#if defined(_WIN32) && defined(__x86_64__)
+    static inline uintptr_t CurrentThreadToken() noexcept {
+        uintptr_t teb;
+        __asm__("movq %%gs:0x30, %0" : "=r"(teb));
+        return teb;
+    }
+    static inline std::atomic<uintptr_t> gpu_thread_token_{0};
+#else
+    static inline thread_local bool tls_is_gpu_thread_ = false;
+#endif
+    static inline bool gpu_in_guest_copy_scope_ = false;
     static inline thread_local bool tls_in_guest_copy_scope = false;
 
     struct BackingSpan {

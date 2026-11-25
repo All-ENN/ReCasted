@@ -181,6 +181,19 @@ struct StreamBuffer : public Buffer {
         return offset;
     }
 
+    /// Maps and commits via the lockless power-of-2 inline fast path when possible.
+    u64 Copy(auto src, size_t size, size_t alignment, u64 tick) {
+        u8* data = nullptr;
+        u64 out_offset = 0;
+        const u64 pow2_align = alignment ? alignment : 1;
+        if ((pow2_align & (pow2_align - 1)) == 0 &&
+            TryFastReserveCommitPow2(size, pow2_align, tick, data, out_offset)) {
+            std::memcpy(data, reinterpret_cast<const void*>(src), size);
+            return out_offset;
+        }
+        return Copy(src, size, alignment);
+    }
+
 private:
     struct Watch {
         u64 tick{};

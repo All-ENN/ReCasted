@@ -170,6 +170,7 @@ private:
     std::unique_ptr<VideoCore::BlitHelper> blit_helper;
     StagingBufferPool staging_pool;
     BufferBarriers* resource{};
+    BufferBarriers* prev_resource{};
     std::vector<BufferBarriers> resources;
     boost::container::small_vector<PendingBufferBarrier, 16> pending_buffer_barriers;
     VideoCore::Image::Barriers image_barriers;

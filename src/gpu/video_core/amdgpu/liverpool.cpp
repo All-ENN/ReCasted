@@ -356,6 +356,8 @@ void Liverpool::Process(std::stop_token stoken) {
     }
     VideoCore::RegionLock::default_spin_rounds = EmulatorSettings.GetTrackerLockSpinRounds();
     VideoCore::RegionLock::is_gpu_thread = true;
+    VideoCore::RegionLock::SetGpuThread();
+    Core::MemoryManager::RegisterGpuThread();
 
     const u64 tsc_hz = Common::EstimateRDTSCFrequency();
     const s64 spin_cfg_us = EmulatorSettings.GetCpIdleSpinUs();

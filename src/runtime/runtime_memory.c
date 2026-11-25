@@ -902,15 +902,22 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
 }
 /* Per-thread cache of recently found regions for the GPU's per-draw queries:
  * entries hold for as long as the table generation they were read at. */
+#define REGION_CACHE_CAP 16u
 typedef struct { uint64_t generation; uintptr_t start, end; int kind; uint64_t phys; } CachedRegion;
-static __thread CachedRegion region_cache[8];
+static __thread CachedRegion region_cache[REGION_CACHE_CAP];
 static __thread unsigned region_cache_next;
+static __thread unsigned region_cache_last;
 static const CachedRegion *cached_region(uintptr_t address) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
     if (generation & 1) return NULL;
-    for (unsigned i=0;i<8;++i) {
+    const CachedRegion *cl=&region_cache[region_cache_last];
+    if (cl->generation==generation && cl->end && cl->start<=address && address<cl->end) return cl;
+    for (unsigned i=0;i<REGION_CACHE_CAP;++i) {
         const CachedRegion *c=&region_cache[i];
-        if (c->generation==generation && c->end && c->start<=address && address<c->end) return c;
+        if (c->generation==generation && c->end && c->start<=address && address<c->end) {
+            region_cache_last=i;
+            return c;
+        }
     }
     return NULL;
 }
@@ -918,7 +925,9 @@ static const CachedRegion *cached_region(uintptr_t address) {
 static void cache_region(size_t i) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
     if (i==vma_count || (generation & 1)) return;
-    region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind,vmas[i].phys};
+    const unsigned slot=region_cache_next++ & (REGION_CACHE_CAP - 1u);
+    region_cache[slot]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind,vmas[i].phys};
+    region_cache_last=slot;
 }
 /* Reads through the backing view: the host's copies of guest memory (uploads), which the GPU's
  * read protection (BB_READBACKS=2: GPU-written pages) must not stop. A fault there would ask the
@@ -1041,6 +1050,32 @@ int runtime_memory_backing_region(uintptr_t address, uintptr_t *start, uintptr_t
     } else if (found) {
         *start=i ? vmas[i-1].end : 0; *end=vmas[i].start; *mapped=0;
         *backing_start=NULL;
+    }
+    read_unlock();
+    return found;
+}
+/* Extended region lookup: returns [start,end), contiguous mapped chain end contig_end, and backing base. */
+int runtime_memory_region_ext(uintptr_t address, uintptr_t *start, uintptr_t *end,
+                              uintptr_t *contig_end, const unsigned char **backing_start,
+                              int *mapped) {
+    read_lock();
+    size_t i=vma_index(address);
+    int found=i<vma_count;
+    if (found && vmas[i].start<=address) {
+        cache_region(i);
+        *start=vmas[i].start; *end=vmas[i].end;
+        if (vmas[i].kind!=KIND_RESERVED) {
+            size_t k=i;
+            while (k+1<vma_count && vmas[k+1].kind!=KIND_RESERVED && vmas[k+1].start==vmas[k].end) ++k;
+            *contig_end=vmas[k].end;
+            *backing_start=backing_base ? (backing_base+vmas[i].phys) : NULL;
+            *mapped=1;
+        } else {
+            *contig_end=*end; *backing_start=NULL; *mapped=0;
+        }
+    } else if (found) {
+        *start=i ? vmas[i-1].end : 0; *end=vmas[i].start;
+        *contig_end=*end; *backing_start=NULL; *mapped=0;
     }
     read_unlock();
     return found;

@@ -1150,6 +1150,7 @@ void Runtime::FlushOnSubmit() {
 
     resources.clear();
     resource = nullptr;
+    prev_resource = nullptr;
     active_write_spans_ = 0;
     active_read_resources_ = 0;
     pending_buffer_barriers.clear();
@@ -1165,8 +1166,13 @@ Runtime::BufferBarriers* Runtime::FindResource(const VideoCore::Buffer* handle) 
     if (resource && resource->handle == handle) {
         return resource;
     }
+    if (prev_resource && prev_resource->handle == handle) {
+        std::swap(resource, prev_resource);
+        return resource;
+    }
     auto it = std::ranges::find(resources, handle, &BufferBarriers::handle);
     if (it != resources.end()) {
+        prev_resource = resource;
         resource = std::addressof(*it);
         return resource;
     }
@@ -1177,7 +1183,14 @@ void Runtime::MakeCurrent(const VideoCore::Buffer* handle) {
     if (FindResource(handle)) {
         return;
     }
-    resource = &resources.emplace_back(handle);
+    const auto* old_data = resources.data();
+    auto* added = &resources.emplace_back(handle);
+    if (resources.data() != old_data) {
+        prev_resource = nullptr;
+    } else {
+        prev_resource = resource;
+    }
+    resource = added;
 }
 
 void Runtime::AddPendingBarrier(const PendingBufferBarrier& barrier) {

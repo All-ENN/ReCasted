@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <bit>
 #include <numeric>
 #include <utility>
@@ -61,7 +62,7 @@ public:
         if (inner_.try_lock()) {
             return;
         }
-        const bool is_gpu = is_gpu_thread;
+        const bool is_gpu = IsGpuThread();
         if (is_gpu) ++contended_;
         for (u32 r = 0; r < rounds; ++r) {
             for (int p = 0; p < SPINS_PER_ROUND; ++p) {
@@ -97,11 +98,34 @@ public:
                      std::exchange(blocked_, u64{0}), std::exchange(rounds_used_, u64{0})};
     }
 
+    static void SetGpuThread() noexcept {
+#if defined(_WIN32) && defined(__x86_64__)
+        uintptr_t teb;
+        __asm__("movq %%gs:0x30, %0" : "=r"(teb));
+        gpu_thread_token_.store(teb, std::memory_order_relaxed);
+#else
+        is_gpu_thread = true;
+#endif
+    }
+
+    static bool IsGpuThread() noexcept {
+#if defined(_WIN32) && defined(__x86_64__)
+        const uintptr_t tok = gpu_thread_token_.load(std::memory_order_relaxed);
+        uintptr_t teb;
+        __asm__("movq %%gs:0x30, %0" : "=r"(teb));
+        return tok != 0 && teb == tok;
+#else
+        return is_gpu_thread;
+#endif
+    }
+
     static inline u32 default_spin_rounds{32};
     static inline thread_local bool is_gpu_thread{false};
 
 private:
     static constexpr int SPINS_PER_ROUND = 16;
+
+    static inline std::atomic<uintptr_t> gpu_thread_token_{0};
 
     static inline u64 contended_{};
     static inline u64 spun_{};
