@@ -1,8 +1,8 @@
 [meta]
 title = "High Framerate (90-240 FPS)"
 author = "ALR Labs"
-description = "Unlocks internal framerate scale, lowers simulation min_dt floor, and fixes high-FPS (150+) particle tick truncation and sub-tick delta accumulation."
-version = "1.1.0"
+description = "Unlocks internal framerate scale, lowers simulation min_dt floor, fixes high-FPS (150+) particle tick truncation/sub-tick delta accumulation, and scales Swingshot gravity by frame delta time."
+version = "1.2.0"
 builds = ["CUSA01073", "CUSA01047"]
 requires = ["disable_vblank"]
 
@@ -165,3 +165,44 @@ pattern = "00 00 40 C0 00 00 00 BF FF FF 6F 43 00 00 00 3F 89 88 88 3B"
 offset = 8
 expect = "FF FF 6F 43"
 write  = "00 00 70 43"
+
+# ==============================================================================
+# High-FPS (170+) Swingshot Pendulum Gravity Scaling
+# HeroStateSwingshotLocal::Update (FUN_01452ca0) hardcodes -0.5f into
+# MoverStandard+0x5e8 (fall velocity) every frame. MoverStandard (FUN_0206d800)
+# integrates end_pos += [0x5e8] * dt * up, and FUN_01452ca0 divides next-frame
+# displacement by dt, injecting -0.5 m/s downward per frame regardless of dt
+# (-30.0 m/s^2 at 60 FPS -> -85 m/s^2 at 170 FPS -> -120 m/s^2 at 240 FPS).
+# Replaced in-place without cross-function jumps by storing -30.0f * dt
+# (-30.0f * [rbp-0x4b0]) into [rbx+0x5e8] and compacting the adjacent scalar
+# MoverStandard velocity reconstruction to packed AVX.
+# ==============================================================================
+
+[[patch]]
+name = "swingshot_gravity_nop"
+# address = 0x01452fc0 (Ghidra VA; FUN_01452ca0)
+# Clears hardcoded 60 FPS MOV dword ptr [rbx+0x5e8], -0.5f (0xbf000000)
+pattern = "C7 83 E8 05 00 00 00 00 00 BF C5 C0 57 FF"
+offset = 0
+expect = "C7 83 E8 05 00 00 00 00 00 BF"
+write  = "90 90 90 90 90 90 90 90 90 90"
+
+[[patch]]
+name = "swingshot_gravity_load_dt_scale"
+# address = 0x01453053 (Ghidra VA; FUN_01452ca0)
+# Replaces scalar VMOVSS [rbx+0x244/0x248/0x24c] loads (handled in SIMD below)
+# with: mov eax, 0xc1f00000 (-30.0f); vmovd xmm1, eax; vmulss xmm1, xmm1, [rbp-0x4b0]; nop x7
+pattern = "C5 FA 10 9B 44 02 00 00 C5 FA 10 8B 48 02 00 00 C5 FA 10 93 4C 02 00 00"
+offset = 0
+expect = "C5 FA 10 9B 44 02 00 00 C5 FA 10 8B 48 02 00 00 C5 FA 10 93 4C 02 00 00"
+write  = "B8 00 00 F0 C1 C5 F9 6E C8 C5 F2 59 8D 50 FB FF FF 90 90 90 90 90 90 90"
+
+[[patch]]
+name = "swingshot_gravity_store_and_vel_simd"
+# address = 0x01453073 (Ghidra VA; FUN_01452ca0)
+# Stores xmm1 (-30.0f * dt) into [rbx+0x5e8], then computes vel_prev = (disp - [0x334] - [0x274]) * inv_dt
+# into xmm12/xmm11/xmm3 and [rbp-0x490..-0x488] via packed AVX (vmovups/vsubps/vshufps/vmulps)
+pattern = "C5 F2 5C 8B 38 03 00 00 C5 E2 5C 9B 34 03 00 00 C5 EA 5C 93 3C 03 00 00 C5 E2 5C A3 74 02 00 00 C5 EA 5C 9B 7C 02 00 00 C5 F2 5C 8B 78 02 00 00 C5 5A 59 E7 C5 72 59 DF C5 E2 59 DF C5 7A 11 A5 70 FB FF FF C5 7A 11 9D 74 FB FF FF C5 FA 11 9D 78 FB FF FF"
+offset = 0
+expect = "C5 F2 5C 8B 38 03 00 00 C5 E2 5C 9B 34 03 00 00 C5 EA 5C 93 3C 03 00 00 C5 E2 5C A3 74 02 00 00 C5 EA 5C 9B 7C 02 00 00 C5 F2 5C 8B 78 02 00 00 C5 5A 59 E7 C5 72 59 DF C5 E2 59 DF C5 7A 11 A5 70 FB FF FF C5 7A 11 9D 74 FB FF FF C5 FA 11 9D 78 FB FF FF"
+write  = "C5 FA 11 8B E8 05 00 00 C5 F8 10 8B 44 02 00 00 C5 F0 5C 8B 34 03 00 00 C5 F0 5C 8B 74 02 00 00 C5 C0 C6 FF 00 C5 F0 59 CF C5 78 28 E1 C5 7A 16 D9 C5 F0 15 D9 C5 FB 11 8D 70 FB FF FF C5 FA 11 9D 78 FB FF FF 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90"
