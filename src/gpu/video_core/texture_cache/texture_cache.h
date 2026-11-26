@@ -924,9 +924,11 @@ private:
     struct alignas(32) AddrFilter {
         u32 guest_size;
         vk::Format pixel_format;
-        u32 type;
+        u16 type;
+        u16 base_level;
         SubresourceExtent resources;
         Extent3D size;
+        u32 resident_offset;
     };
     // 32-byte alignment keeps every record inside one 64-byte line.
     static_assert(sizeof(AddrFilter) == 32);

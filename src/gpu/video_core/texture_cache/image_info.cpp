@@ -206,6 +206,11 @@ ImageInfo::ImageInfo(const AmdGpu::Image& sharp, bool is_depth) noexcept {
     num_samples = image.NumSamples();
     num_bits = NumBitsPerBlock(data_fmt);
     guest_address = image.Address();
+    if (num_samples == 1 && image.base_level > 0 && image.base_level < resources.levels) {
+        // Streamed/partial textures set base_address = resident_mip_addr - mips_layout[base_level].offset
+        // with base_level > 0; record base_level so cache tracking uses only the resident tail.
+        base_level = static_cast<u32>(image.base_level);
+    }
     if (image.alt_tile_mode) {
         bank_swizzle = sharp.GetBankSwizzle();
         alt_tile = Libraries::Kernel::sceKernelIsNeoMode();
@@ -230,24 +235,19 @@ void ImageInfo::UpdateSize() noexcept {
     if (std::has_single_bit(pitch) && std::bit_width(pitch) <= MAX_DIM_LOG2 &&
         pitch == size.height && size.depth == 1 && resources.levels == std::bit_width(pitch) &&
         resources.layers == 1 && num_samples == 1 && props.is_block && props.is_pow2 && !alt_tile &&
-        tile_mode == AmdGpu::TileMode::Thin1DThin) {
-        if (num_bits == 128) {
-            const auto& entry = Pow2Bcn128ImageTable[std::bit_width(pitch) - 1];
-            mips_layout = entry.mips_layout;
-            guest_size = entry.guest_size;
-            micro_tiled_mips = entry.micro_tiled_mips;
-            return;
-        } else if (num_bits == 64) {
-            const auto& entry = Pow2Bcn64ImageTable[std::bit_width(pitch) - 1];
-            mips_layout = entry.mips_layout;
-            guest_size = entry.guest_size;
-            micro_tiled_mips = entry.micro_tiled_mips;
-            return;
-        }
+        tile_mode == AmdGpu::TileMode::Thin1DThin && (num_bits == 128 || num_bits == 64)) {
+        const auto& entry = num_bits == 128 ? Pow2Bcn128ImageTable[std::bit_width(pitch) - 1]
+                                            : Pow2Bcn64ImageTable[std::bit_width(pitch) - 1];
+        mips_layout = entry.mips_layout;
+        guest_size = entry.guest_size;
+        micro_tiled_mips = entry.micro_tiled_mips;
+    } else {
+        ComputeImageSize(pitch, size.height, size.depth, resources.levels, resources.layers,
+                         num_bits, num_samples, props.is_block, props.is_pow2, alt_tile, tile_mode,
+                         array_mode, &guest_size, &micro_tiled_mips, mips_layout.data());
     }
-    ComputeImageSize(pitch, size.height, size.depth, resources.levels, resources.layers, num_bits,
-                     num_samples, props.is_block, props.is_pow2, alt_tile, tile_mode, array_mode,
-                     &guest_size, &micro_tiled_mips, mips_layout.data());
+    resident_offset =
+        (base_level > 0 && base_level < resources.levels) ? mips_layout[base_level].offset : 0;
 }
 
 s32 ImageInfo::MipOf(const ImageInfo& info) const {
@@ -267,17 +267,18 @@ s32 ImageInfo::MipOf(const ImageInfo& info) const {
     const auto info_dim = info.props.is_block ? 2 : 0;
     const auto this_dim = props.is_block ? 2 : 0;
 
-    // Find mip
+    // Find mip within resident levels
     auto mip = -1;
-    for (auto m = 0; m < info.resources.levels; ++m) {
+    const VAddr resident_addr = ResidentAddress();
+    for (u32 m = info.base_level; m < info.resources.levels; ++m) {
         const auto& [mip_size, mip_pitch, mip_height, mip_ofs] = info.mips_layout[m];
         const VAddr mip_base = info.guest_address + mip_ofs;
         const VAddr mip_end = mip_base + mip_size;
         const u32 slice_size = mip_size / info.resources.layers;
-        if (guest_address >= mip_base && guest_address < mip_end &&
-            (guest_address - mip_base) % slice_size == 0 &&
+        if (resident_addr >= mip_base && resident_addr < mip_end &&
+            (resident_addr - mip_base) % slice_size == 0 &&
             (pitch >> this_dim) == (mip_pitch >> info_dim)) {
-            mip = m;
+            mip = static_cast<s32>(m);
             break;
         }
     }
@@ -341,7 +342,8 @@ s32 ImageInfo::SliceOf(const ImageInfo& info, s32 mip) const {
     }
 
     // Ensure that address is aligned too.
-    const auto addr_diff = guest_address - (info.guest_address + info.mips_layout[mip].offset);
+    const auto addr_diff =
+        ResidentAddress() - (info.guest_address + info.mips_layout[mip].offset);
     if ((addr_diff % guest_size) != 0) {
         return -1;
     }

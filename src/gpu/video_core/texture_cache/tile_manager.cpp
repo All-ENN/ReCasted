@@ -37,6 +37,27 @@ struct TilingInfo {
     std::array<MipInfo, MAX_MIPS> mips;
 };
 
+namespace {
+TilingInfo BuildTilingParams(const ImageInfo& info, u32 num_mips) {
+    const u32 base_mip = info.base_level;
+    const u32 resident_offset = info.resident_offset;
+    TilingInfo params{};
+    params.bank_swizzle = info.bank_swizzle;
+    params.micro_tiled_mips = info.micro_tiled_mips >> base_mip;
+    params.num_mips = num_mips;
+    for (u32 mip = 0; mip < num_mips; ++mip) {
+        auto& mip_info = params.mips[mip];
+        mip_info = info.mips_layout[base_mip + mip];
+        mip_info.offset -= resident_offset;
+        if (info.props.is_block) {
+            mip_info.pitch = std::max<u16>((mip_info.pitch + 3) / 4, 1U);
+            mip_info.height = std::max<u16>((mip_info.height + 3) / 4, 1U);
+        }
+    }
+    return params;
+}
+} // namespace
+
 TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                          Vulkan::Runtime& runtime_, StreamBuffer& stream_buffer_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, stream_buffer{stream_buffer_} {
@@ -201,18 +222,8 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
         return {in_buffer, in_offset};
     }
 
-    TilingInfo params{};
-    params.bank_swizzle = info.bank_swizzle;
-    params.micro_tiled_mips = info.micro_tiled_mips;
-    params.num_mips = info.resources.levels;
-    for (u32 mip = 0; mip < params.num_mips; ++mip) {
-        auto& mip_info = params.mips[mip];
-        mip_info = info.mips_layout[mip];
-        if (info.props.is_block) {
-            mip_info.pitch = std::max<u16>((mip_info.pitch + 3) / 4, 1U);
-            mip_info.height = std::max<u16>((mip_info.height + 3) / 4, 1U);
-        }
-    }
+    const u32 resident_size = info.ResidentSize();
+    const TilingInfo params = BuildTilingParams(info, info.resources.levels - info.base_level);
 
     const vk::DescriptorBufferInfo params_buffer_info{
         .buffer = stream_buffer.Handle(),
@@ -220,11 +231,11 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
         .range = sizeof(params),
     };
 
-    const auto staging = runtime.GetStagingPool().Request(info.guest_size, MemoryType::DeviceLocal,
+    const auto staging = runtime.GetStagingPool().Request(resident_size, MemoryType::DeviceLocal,
                                                           256, false, true);
 
     scheduler.EndRendering();
-    if (runtime.IsBufferAccessed(in_buffer, in_offset, info.guest_size, false,
+    if (runtime.IsBufferAccessed(in_buffer, in_offset, resident_size, false,
                                  vk::PipelineStageFlagBits2::eComputeShader,
                                  vk::AccessFlagBits2::eShaderRead)) {
         runtime.FlushBarriers();
@@ -238,13 +249,13 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     const vk::DescriptorBufferInfo tiled_buffer_info{
         .buffer = in_buffer->Handle(),
         .offset = in_offset,
-        .range = info.guest_size,
+        .range = resident_size,
     };
 
     const vk::DescriptorBufferInfo linear_buffer_info{
         .buffer = staging.buffer->Handle(),
         .offset = staging.offset,
-        .range = info.guest_size,
+        .range = resident_size,
     };
 
     const std::array<vk::WriteDescriptorSet, 3> set_writes = {{
@@ -276,7 +287,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     VideoCore::Skipcache::Framework::Instance().BumpForeignPushGen(1);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pl_layout, 0, set_writes);
 
-    const auto dim_x = (info.guest_size / (info.num_bits / 8)) / 64;
+    const auto dim_x = (resident_size / (info.num_bits / 8)) / 64;
     const u32 prof_zone = scheduler.IsGpuProfActive()
                               ? scheduler.ProfOpenZone(Vulkan::Scheduler::GpuProfKind::Compute,
                                                        0xDE711EULL, dim_x)
@@ -285,7 +296,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     scheduler.ProfCloseZone(prof_zone);
     g_perf_stats.detile_cnt.fetch_add(1, std::memory_order_relaxed);
 
-    runtime.AccessBuffer(staging.buffer, staging.offset, info.guest_size,
+    runtime.AccessBuffer(staging.buffer, staging.offset, resident_size,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderWrite);
 
@@ -303,18 +314,8 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
         return;
     }
 
-    TilingInfo params{};
-    params.bank_swizzle = info.bank_swizzle;
-    params.micro_tiled_mips = info.micro_tiled_mips;
-    params.num_mips = static_cast<u32>(buffer_copies.size());
-    for (u32 mip = 0; mip < params.num_mips; ++mip) {
-        auto& mip_info = params.mips[mip];
-        mip_info = info.mips_layout[mip];
-        if (info.props.is_block) {
-            mip_info.pitch = std::max<u16>((mip_info.pitch + 3) / 4, 1U);
-            mip_info.height = std::max<u16>((mip_info.height + 3) / 4, 1U);
-        }
-    }
+    const u32 resident_size = info.ResidentSize();
+    const TilingInfo params = BuildTilingParams(info, static_cast<u32>(buffer_copies.size()));
 
     const vk::DescriptorBufferInfo params_buffer_info{
         .buffer = stream_buffer.Handle(),
@@ -322,7 +323,7 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
         .range = sizeof(params),
     };
 
-    const auto staging = runtime.GetStagingPool().Request(info.guest_size, MemoryType::DeviceLocal,
+    const auto staging = runtime.GetStagingPool().Request(resident_size, MemoryType::DeviceLocal,
                                                           256, false, true);
     for (auto& copy : buffer_copies) {
         copy.bufferOffset += staging.offset;
@@ -330,10 +331,10 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
 
     runtime.DownloadImage(&in_image, staging.buffer, buffer_copies);
     bool needs_tile_flush = runtime.IsBufferAccessed(
-        staging.buffer, staging.offset, info.guest_size, false,
+        staging.buffer, staging.offset, resident_size, false,
         vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
     needs_tile_flush |= runtime.IsBufferAccessed(
-        out_buffer, out_offset, info.guest_size, true,
+        out_buffer, out_offset, resident_size, true,
         vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
     if (needs_tile_flush) {
         runtime.FlushBarriers();
@@ -347,13 +348,13 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     const vk::DescriptorBufferInfo tiled_buffer_info{
         .buffer = out_buffer->Handle(),
         .offset = out_offset,
-        .range = info.guest_size,
+        .range = resident_size,
     };
 
     const vk::DescriptorBufferInfo linear_buffer_info{
         .buffer = staging.buffer->Handle(),
         .offset = staging.offset,
-        .range = info.guest_size,
+        .range = resident_size,
     };
 
     const std::array<vk::WriteDescriptorSet, 3> set_writes = {{
@@ -385,7 +386,7 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     VideoCore::Skipcache::Framework::Instance().BumpForeignPushGen(1);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pl_layout, 0, set_writes);
 
-    const auto dim_x = (info.guest_size / (info.num_bits / 8)) / 64;
+    const auto dim_x = (resident_size / (info.num_bits / 8)) / 64;
     const u32 prof_zone = scheduler.IsGpuProfActive()
                               ? scheduler.ProfOpenZone(Vulkan::Scheduler::GpuProfKind::Compute,
                                                        0x711EULL, dim_x)
@@ -394,10 +395,10 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     scheduler.ProfCloseZone(prof_zone);
     g_perf_stats.tile_cnt.fetch_add(1, std::memory_order_relaxed);
 
-    runtime.AccessBuffer(staging.buffer, staging.offset, info.guest_size,
+    runtime.AccessBuffer(staging.buffer, staging.offset, resident_size,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderRead);
-    runtime.AccessBuffer(out_buffer, out_offset, info.guest_size,
+    runtime.AccessBuffer(out_buffer, out_offset, resident_size,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderWrite);
 }

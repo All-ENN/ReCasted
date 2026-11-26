@@ -96,8 +96,9 @@ struct Image : public Common::LRUNode<> {
     Image& operator=(Image&&) = delete;
 
     bool Overlaps(VAddr addr, size_t size) const noexcept {
-        const u32 effective_size = mapped_size ? mapped_size : info.guest_size;
-        return info.guest_address < (addr + size) && addr < (info.guest_address + effective_size);
+        const u32 effective_size = mapped_size ? mapped_size : info.ResidentSize();
+        const VAddr resident_addr = info.ResidentAddress();
+        return resident_addr < (addr + size) && addr < (resident_addr + effective_size);
     }
 
     vk::Image GetImage() const {

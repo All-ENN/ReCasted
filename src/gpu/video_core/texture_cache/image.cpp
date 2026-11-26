@@ -140,9 +140,10 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     }
 
     auto* mem = Core::Memory::Instance();
-    mapped_size = mem ? mem->ClampRangeSize(info.guest_address, info.guest_size) : info.guest_size;
+    const u32 resident_size = info.ResidentSize();
+    mapped_size = mem ? mem->ClampRangeSize(info.ResidentAddress(), resident_size) : resident_size;
     if (mapped_size == 0) {
-        mapped_size = info.guest_size;
+        mapped_size = resident_size;
     }
 
     image_uid = global_image_uid.Next();

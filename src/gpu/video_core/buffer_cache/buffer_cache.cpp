@@ -1013,21 +1013,23 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         return false;
     }
     Image& image = texture_cache.GetImage(image_id);
-    ASSERT_MSG(device_addr == image.info.guest_address,
+    ASSERT_MSG(device_addr == image.info.ResidentAddress(),
                "Texel buffer aliases image subresources {:x} : {:x}", device_addr,
-               image.info.guest_address);
+               image.info.ResidentAddress());
     const u64 arena_offset = arena->Offset(device_addr);
+    const u32 resident_offset = image.info.resident_offset;
     boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
-    for (u32 mip = 0; mip < image.info.resources.levels; mip++) {
+    for (u32 mip = image.info.base_level; mip < image.info.resources.levels; mip++) {
         const auto& mip_info = image.info.mips_layout[mip];
+        const u32 rel_offset = mip_info.offset - resident_offset;
         const u32 width = std::max(image.info.size.width >> mip, 1u);
         const u32 height = std::max(image.info.size.height >> mip, 1u);
         const u32 depth = std::max(image.info.size.depth >> mip, 1u);
-        if (arena_offset + mip_info.offset + mip_info.size > arena->size_bytes) {
+        if (arena_offset + rel_offset + mip_info.size > arena->size_bytes) {
             break;
         }
         buffer_copies.push_back(vk::BufferImageCopy{
-            .bufferOffset = mip_info.offset,
+            .bufferOffset = rel_offset,
             .bufferRowLength = mip_info.pitch,
             .bufferImageHeight = mip_info.height,
             .imageSubresource{

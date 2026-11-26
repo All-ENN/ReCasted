@@ -37,6 +37,40 @@ static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
 
 namespace {
+template <typename Vec>
+u32 AppendResidentMipCopies(const Image& image, Vec& out_copies) {
+    const auto& info = image.info;
+    const u32 base_mip = info.base_level;
+    const u32 num_mips = info.resources.levels;
+    const u32 num_layers = info.resources.layers;
+    const u32 resident_offset = info.resident_offset;
+    const vk::ImageAspectFlags aspect = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
+    u32 copy_size = 0;
+    for (u32 m = base_mip; m < num_mips; ++m) {
+        const u32 width = std::max(info.size.width >> m, 1u);
+        const u32 height = std::max(info.size.height >> m, 1u);
+        const u32 depth = info.props.is_volume ? std::max(info.size.depth >> m, 1u) : 1u;
+        const auto [mip_size, mip_pitch, mip_height, mip_offset] = info.mips_layout[m];
+        const u32 extent_width = mip_pitch ? std::min<u32>(mip_pitch, width) : width;
+        const u32 extent_height = mip_height ? std::min<u32>(mip_height, height) : height;
+        out_copies.push_back({
+            .bufferOffset = mip_offset - resident_offset,
+            .bufferRowLength = mip_pitch,
+            .bufferImageHeight = mip_height,
+            .imageSubresource{
+                .aspectMask = aspect,
+                .mipLevel = m,
+                .baseArrayLayer = 0,
+                .layerCount = num_layers,
+            },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {extent_width, extent_height, depth},
+        });
+        copy_size += mip_size;
+    }
+    return copy_size;
+}
+
 constexpr u32 ClampMemoWays(u32 v) {
     return v == 0 ? 0 : v >= 4 ? 4 : v >= 2 ? 2 : 1;
 }
@@ -173,41 +207,17 @@ void TextureCache::ProcessDownloadImages() {
         if (False(image.flags & ImageFlagBits::GpuModified)) {
             continue;
         }
-        const auto image_addr = image.info.guest_address;
+        const auto image_addr = image.info.ResidentAddress();
         if (image_addr == 0) {
             continue;
         }
-        const auto image_mips = image.info.resources.levels;
 
-        u32 copy_size = 0;
         boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
-        for (u32 mip = 0; mip < image_mips; ++mip) {
-            const u32 width = std::max(image.info.size.width >> mip, 1u);
-            const u32 height = std::max(image.info.size.height >> mip, 1u);
-            const u32 depth =
-                image.info.props.is_volume ? std::max(image.info.size.depth >> mip, 1u) : 1u;
-            const auto [mip_size, mip_pitch, mip_height, mip_offset] = image.info.mips_layout[mip];
-            const u32 extent_width = mip_pitch ? std::min<u32>(mip_pitch, width) : width;
-            const u32 extent_height = mip_height ? std::min<u32>(mip_height, height) : height;
-            buffer_copies.push_back(vk::BufferImageCopy{
-                .bufferOffset = mip_offset,
-                .bufferRowLength = mip_pitch,
-                .bufferImageHeight = mip_height,
-                .imageSubresource{
-                    .aspectMask = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
-                    .mipLevel = mip,
-                    .baseArrayLayer = 0,
-                    .layerCount = image.info.resources.layers,
-                },
-                .imageOffset = {0, 0, 0},
-                .imageExtent = {extent_width, extent_height, depth},
-            });
-            copy_size += mip_size;
-        }
+        const u32 copy_size = AppendResidentMipCopies(image, buffer_copies);
         if (buffer_copies.empty()) {
             continue;
         }
-        ASSERT(copy_size <= image.info.guest_size);
+        ASSERT(copy_size <= image.info.ResidentSize());
 
         const auto download =
             runtime.GetStagingPool().Request(copy_size, MemoryType::HostCached, 16, false);
@@ -244,43 +254,19 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
     if (False(image.flags & ImageFlagBits::GpuModified)) {
         return;
     }
-    const auto image_addr = image.info.guest_address;
-    const auto image_size = image.info.guest_size;
-    const auto image_mips = image.info.resources.levels;
+    const auto image_addr = image.info.ResidentAddress();
+    const auto image_size = image.info.ResidentSize();
     const auto is_sync = True(flags & DownloadMemoryFlags::Sync);
     const auto is_priority = True(flags & DownloadMemoryFlags::Priority);
     const auto discard_buffer_cache = True(flags & DownloadMemoryFlags::DiscardBufferCache);
     ASSERT(!(is_sync && is_priority));
 
-    u32 copy_size = 0;
     boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
-    for (u32 mip = 0; mip < image_mips; ++mip) {
-        const u32 width = std::max(image.info.size.width >> mip, 1u);
-        const u32 height = std::max(image.info.size.height >> mip, 1u);
-        const u32 depth =
-            image.info.props.is_volume ? std::max(image.info.size.depth >> mip, 1u) : 1u;
-        const auto [mip_size, mip_pitch, mip_height, mip_offset] = image.info.mips_layout[mip];
-        const u32 extent_width = mip_pitch ? std::min<u32>(mip_pitch, width) : width;
-        const u32 extent_height = mip_height ? std::min<u32>(mip_height, height) : height;
-        buffer_copies.push_back(vk::BufferImageCopy{
-            .bufferOffset = mip_offset,
-            .bufferRowLength = mip_pitch,
-            .bufferImageHeight = mip_height,
-            .imageSubresource{
-                .aspectMask = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
-                .mipLevel = mip,
-                .baseArrayLayer = 0,
-                .layerCount = image.info.resources.layers,
-            },
-            .imageOffset = {0, 0, 0},
-            .imageExtent = {extent_width, extent_height, depth},
-        });
-        copy_size += mip_size;
-    }
+    const u32 copy_size = AppendResidentMipCopies(image, buffer_copies);
     if (buffer_copies.empty()) {
         return;
     }
-    ASSERT(copy_size <= image.info.guest_size);
+    ASSERT(copy_size <= image_size);
     const auto download =
         runtime.GetStagingPool().Request(copy_size, MemoryType::HostCached, 16, !is_sync);
 
@@ -316,7 +302,7 @@ bool TextureCache::DownloadImageMemoryAsync(ImageId image_id) {
     Image& image = slot_images[image_id];
     // Copies into a buffer need a single-sample image.
     if (False(image.flags & ImageFlagBits::GpuModified) || image.info.guest_address == 0 ||
-        image.info.num_samples > 1) {
+        image.info.num_samples > 1 || image.info.base_level != 0) {
         return false;
     }
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
@@ -387,8 +373,8 @@ bool TextureCache::DownloadImageMemoryAsync(ImageId image_id) {
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     if (image.cpu_hash == 0) {
         // Initialize hash
-        const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-        const auto hash_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+        const u8* addr = std::bit_cast<u8*>(image.info.ResidentAddress());
+        const auto hash_size = image.mapped_size ? image.mapped_size : image.info.ResidentSize();
         image.cpu_hash = XXH3_64bits(addr, hash_size);
     }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
@@ -422,9 +408,9 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
         Image& image = slot_images[image_id];
         std::scoped_lock lk{image.mutex};
 
-        const auto image_begin = image.info.guest_address;
-        const auto eff_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
-        const auto image_end = image.info.guest_address + eff_size;
+        const auto image_begin = image.info.ResidentAddress();
+        const auto eff_size = image.mapped_size ? image.mapped_size : image.info.ResidentSize();
+        const auto image_end = image_begin + eff_size;
         if (image.Overlaps(addr, size)) {
             // Modified region overlaps image, so the image was definitely accessed by this fault.
             // Untrack the image, so that the range is unprotected and the guest can write freely.
@@ -461,7 +447,7 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, u64 w
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
         // Only consider images that match base address.
         // TODO: Maybe also consider subresources
-        if (image.info.guest_address != address) {
+        if (image.info.ResidentAddress() != address) {
             return;
         }
         // Ensure image is reuploaded when accessed again.
@@ -604,8 +590,20 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     const bool safe_to_delete =
         gc_tick - cache_image.gc_tick_accessed_last > NUM_FRAMES_BEFORE_REMOVAL;
 
-    // Equal address
-    if (image_info.guest_address == cache_image.info.guest_address) {
+    const VAddr new_addr = image_info.ResidentAddress();
+    const VAddr cache_addr = cache_image.info.ResidentAddress();
+
+    // Equal resident address
+    if (new_addr == cache_addr) {
+        if (image_info.guest_address != cache_image.info.guest_address ||
+            cache_image.info.base_level > image_info.base_level) {
+            // Virtual slot was reused from a different mip-0 base (different base_level)
+            // or the cached image lacks higher mips required by this request.
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
         const u32 lhs_block_size = image_info.num_bits * image_info.num_samples;
         const u32 rhs_block_size = cache_image.info.num_bits * cache_image.info.num_samples;
         if (image_info.BlockDim() != cache_image.info.BlockDim() ||
@@ -843,12 +841,13 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     }
 
     // Right overlap, the image requested is a possible subresource of the image from cache.
-    if (image_info.guest_address > cache_image.info.guest_address) {
+    if (new_addr > cache_addr) {
         // Sampled textures (BindingType::Texture) and depth targets (BindingType::DepthTarget / shadow maps)
         // are standalone resources; they are NEVER a subresource view of an older cached image at a lower address.
         if (binding != BindingType::Texture && binding != BindingType::DepthTarget &&
             !image_info.props.is_depth && !cache_image.info.props.is_depth) {
-            if (auto mip = image_info.MipOf(cache_image.info); mip >= 0) {
+            if (auto mip = image_info.MipOf(cache_image.info);
+                mip >= static_cast<s32>(cache_image.info.base_level)) {
                 if (auto slice = image_info.SliceOf(cache_image.info, mip); slice >= 0) {
                     return {cache_image_id, mip, slice};
                 }
@@ -865,7 +864,8 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         // Left overlap, the image from cache is a possible subresource of the image requested
         if (binding != BindingType::Texture && binding != BindingType::DepthTarget &&
             !image_info.props.is_depth && !cache_image.info.props.is_depth) {
-            if (auto mip = cache_image.info.MipOf(image_info); mip >= 0) {
+            if (auto mip = cache_image.info.MipOf(image_info);
+                mip >= static_cast<s32>(image_info.base_level)) {
                 if (auto slice = cache_image.info.SliceOf(image_info, mip); slice >= 0) {
                     // We have a larger image created and a separate one, representing a subres of it
                     // bound as render target. In this case we need to rebind render target.
@@ -1222,7 +1222,7 @@ ImageId TextureCache::FindImageMemoizedSlow(ImageDesc& desc, const AmdGpu::Image
             // generation certifies under the setting. FindImage engaged the
             // info above, and a registered image's range never moves.
             const auto& info = desc.Info();
-            memo_range_[slot] = MemoRangeOf(info.guest_address, info.guest_size);
+            memo_range_[slot] = MemoRangeOf(info.ResidentAddress(), info.ResidentSize());
         }
         if (MemoGenNow(sc, img_memo_gen_, findimg_range_inval) == tex_gen) {
             e.valid = true;
@@ -1243,23 +1243,27 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.Info();
     ASSERT(info.guest_address != 0);
 
-    // Exact-address fast path over the bucket of the base page, which holds every image
-    // based at the address. The filters below mirror the perfect-match loop exactly (last
-    // match wins, in registration order); any demotion or exact-format miss falls through
-    // to the walk.
-    if (info.guest_size > 0) {
-        if (const auto bucket = page_table.find(info.guest_address >> Traits::PAGE_BITS)) {
+    // Exact-address fast path over the bucket of the resident base page, which holds every image
+    // registered at that resident address. The filters below mirror the perfect-match loop (last
+    // match wins, in registration order); any demotion or exact-format miss falls through to the walk.
+    const VAddr lookup_addr = info.ResidentAddress();
+    const u32 lookup_size = info.ResidentSize();
+    if (lookup_size > 0) {
+        if (const auto bucket = page_table.find(lookup_addr >> Traits::PAGE_BITS)) {
             u32 cands = 0;
             ImageId match{};
             AddrFilter match_rec{};
-            const u32 want_type = static_cast<u32>(info.type);
+            const u16 want_type = static_cast<u16>(info.type);
             for (const BucketEntry& entry : bucket->entries) {
-                if (entry.Address() != info.guest_address) {
+                if (entry.Address() != lookup_addr) {
                     continue;
                 }
                 ++cands;
                 const AddrFilter rec = AddrFilterOf(entry.id.index);
                 if (rec.guest_size != info.guest_size) {
+                    continue;
+                }
+                if (rec.resident_offset != info.resident_offset || rec.base_level > info.base_level) {
                     continue;
                 }
                 if (rec.size != info.size) {
@@ -1280,9 +1284,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                 addr_filter_cands_ += cands;
                 if (match && match_rec.resources >= info.resources) {
                     Image& image = slot_images[match];
-                    DEBUG_ASSERT(image.info.guest_size == match_rec.guest_size &&
+                    DEBUG_ASSERT(image.info.guest_address == info.guest_address &&
+                                 image.info.guest_size == match_rec.guest_size &&
+                                 image.info.resident_offset == match_rec.resident_offset &&
+                                 image.info.base_level == match_rec.base_level &&
                                  image.info.pixel_format == match_rec.pixel_format &&
-                                 static_cast<u32>(image.info.type) == match_rec.type &&
+                                 static_cast<u16>(image.info.type) == match_rec.type &&
                                  image.info.resources == match_rec.resources &&
                                  image.info.size == match_rec.size);
                     ++addr_filter_fast_;
@@ -1297,7 +1304,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
 
     SmallVector<ImageId, 8> image_ids;
-    ForEachImageInRegion(info.guest_address, info.guest_size,
+    ForEachImageInRegion(lookup_addr, lookup_size,
                          [&](ImageId image_id, Image& image) { image_ids.push_back(image_id); });
 
     ImageId image_id{};
@@ -1306,6 +1313,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     for (const auto& cache_id : image_ids) {
         auto& cache_image = slot_images[cache_id];
         if (cache_image.info.guest_address != info.guest_address) {
+            continue;
+        }
+        if (cache_image.info.base_level > info.base_level) {
             continue;
         }
         if (cache_image.info.guest_size != info.guest_size) {
@@ -1381,7 +1391,8 @@ ImageId TextureCache::FindImageSlow(ImageDesc& desc, bool exact_fmt, ImageId ima
         if (exact_fmt && info.pixel_format != image_resolved.info.pixel_format) {
             // Cannot reuse this image as we need the exact requested format.
             image_id = {};
-        } else if (image_resolved.info.resources < info.resources) {
+        } else if (image_resolved.info.resources < info.resources ||
+                   image_resolved.info.base_level > info.base_level) {
             // The image was clearly picked up wrong.
             FreeImage(image_id);
             image_id = {};
@@ -1414,7 +1425,7 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
     if (!image_ids.empty()) {
         for (s32 i = 0; i < image_ids.size(); ++i) {
             Image& image = slot_images[image_ids[i]];
-            if (image.info.guest_size == size) {
+            if (image.info.ResidentSize() == size) {
                 TouchImage(image);
                 return image_ids[i];
             }
@@ -1450,7 +1461,7 @@ void TextureCache::FindTextureStorage(Image& image, ImageId image_id) {
     const bool was_valid = image.HasGpuValidData();
     image.flags |= ImageFlagBits::GpuModified;
     if (!was_valid && image.HasGpuValidData()) {
-        BumpTexelBuckets(image.info.guest_address, image.info.guest_size);
+        BumpTexelBuckets(image.info.ResidentAddress(), image.info.ResidentSize());
     }
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
         image.info.guest_address != 0) {
@@ -1525,7 +1536,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     const bool was_valid = image.HasGpuValidData();
     image.flags |= ImageFlagBits::GpuModified;
     if (!was_valid && image.HasGpuValidData()) {
-        BumpTexelBuckets(image.info.guest_address, image.info.guest_size);
+        BumpTexelBuckets(image.info.ResidentAddress(), image.info.ResidentSize());
     }
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
@@ -1573,7 +1584,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     const bool was_valid = image.HasGpuValidData();
     image.flags |= ImageFlagBits::GpuModified;
     if (!was_valid && image.HasGpuValidData()) {
-        BumpTexelBuckets(image.info.guest_address, image.info.guest_size);
+        BumpTexelBuckets(image.info.ResidentAddress(), image.info.ResidentSize());
     }
     image.usage.depth_target = 1u;
     UpdateImage(image, image_id, RefreshSite::DB);
@@ -1631,8 +1642,8 @@ void TextureCache::UpdateImageSlow(ImageId image_id, u64 now_tick, RefreshSite s
     // Verify tier: the check and the restamp hold the image mutex, which the fault
     // paths hold while they mark the image dirty, so no dirty mark is overwritten.
     const auto tracked_ok = [&] {
-        const VAddr begin = image.info.guest_address;
-        const auto track_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+        const VAddr begin = image.info.ResidentAddress();
+        const auto track_size = image.mapped_size ? image.mapped_size : image.info.ResidentSize();
         const VAddr end = begin + track_size;
         return !image.IsUntracked() && begin == image.track_addr && end == image.track_addr_end;
     };
@@ -1749,16 +1760,19 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
         return;
     }
 
+    const VAddr resident_addr = image.info.ResidentAddress();
+    const u32 resident_size = image.info.ResidentSize();
+
     RENDERER_TRACE;
-    TRACE_HINT(fmt::format("{:x}:{:x}", image.info.guest_address, image.info.guest_size));
+    TRACE_HINT(fmt::format("{:x}:{:x}", resident_addr, resident_size));
 
     if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
         False(image.flags & ImageFlagBits::CpuDirty)) {
         // The image size should be less than page size to be considered MaybeCpuDirty.
-        // Hash the full mapped/guest size (matching MarkAsMaybeDirty) to correctly detect
+        // Hash the full mapped/resident size (matching MarkAsMaybeDirty) to correctly detect
         // modifications anywhere in the image, such as 1D color palettes / LUTs.
-        const auto addr = std::bit_cast<u8*>(image.info.guest_address);
-        const auto hash_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+        const auto addr = std::bit_cast<u8*>(resident_addr);
+        const auto hash_size = image.mapped_size ? image.mapped_size : resident_size;
         const u64 hash = XXH3_64bits(addr, hash_size);
         if (image.cpu_hash == hash) {
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
@@ -1768,40 +1782,17 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
         image.gpu_hash = 0;
     }
 
-    const u32 num_layers = image.info.resources.layers;
-    const u32 num_mips = image.info.resources.levels;
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
 
     SmallVector<vk::BufferImageCopy, 14> image_copies;
-    for (u32 m = 0; m < num_mips; m++) {
-        const u32 width = std::max(image.info.size.width >> m, 1u);
-        const u32 height = std::max(image.info.size.height >> m, 1u);
-        const u32 depth =
-            image.info.props.is_volume ? std::max(image.info.size.depth >> m, 1u) : 1u;
-        const auto [mip_size, mip_pitch, mip_height, mip_offset] = image.info.mips_layout[m];
-        const u32 extent_width = mip_pitch ? std::min<u32>(mip_pitch, width) : width;
-        const u32 extent_height = mip_height ? std::min<u32>(mip_height, height) : height;
-        image_copies.push_back({
-            .bufferOffset = mip_offset,
-            .bufferRowLength = mip_pitch,
-            .bufferImageHeight = mip_height,
-            .imageSubresource{
-                .aspectMask = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
-                .mipLevel = m,
-                .baseArrayLayer = 0,
-                .layerCount = num_layers,
-            },
-            .imageOffset = {0, 0, 0},
-            .imageExtent = {extent_width, extent_height, depth},
-        });
-    }
+    AppendResidentMipCopies(image, image_copies);
 
     if (image_copies.empty()) {
         const bool was_valid = image.HasGpuValidData();
         image.flags &= ~ImageFlagBits::Dirty;
         if (!was_valid && image.HasGpuValidData()) {
-            BumpTexelBuckets(image.info.guest_address, image.info.guest_size);
+            BumpTexelBuckets(resident_addr, resident_size);
         }
         return;
     }
@@ -1812,7 +1803,7 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
     const ImageFlagBits pre_flags = record_prof ? image.flags : ImageFlagBits::Empty;
 
     const auto [in_buffer, in_offset] =
-        buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
+        buffer_cache.ObtainBufferForImage(resident_addr, resident_size);
     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
     for (auto& copy : image_copies) {
         copy.bufferOffset += offset;
@@ -1831,7 +1822,7 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
         const u8 tiled = image.info.props.is_tiled ? 1 : 0;
         const u8 gmod = True(pre_flags & ImageFlagBits::GpuModified) ? 1 : 0;
         const u8 gpubuf = in_buffer->mem_type == MemoryType::Sparse ? 1 : 0;
-        const u32 sz = image.info.guest_size;
+        const u32 sz = resident_size;
         auto& p = upimg_prof_cur_;
         ++p.count;
         p.total_bytes += sz;
@@ -1863,8 +1854,8 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
         const u16 h = static_cast<u16>(std::min<u32>(image.info.size.height, 0xFFFFu));
         bool merged = false;
         for (auto& e : upimg_trace_agg_) {
-            if (e.addr == image.info.guest_address && e.size == sz && e.cause == cause &&
-                e.site == site_u8 && e.writer_kind == writer_kind && e.writer_hash == writer_hash) {
+            if (e.addr == resident_addr && e.size == sz && e.cause == cause && e.site == site_u8 &&
+                e.writer_kind == writer_kind && e.writer_hash == writer_hash) {
                 ++e.count;
                 merged = true;
                 break;
@@ -1872,7 +1863,7 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
         }
         if (!merged) {
             upimg_trace_agg_.push_back(UpimgFrameProfile::TopItem{
-                .addr = image.info.guest_address,
+                .addr = resident_addr,
                 .writer_hash = writer_hash,
                 .size = sz,
                 .write_size = write_size,
@@ -2047,26 +2038,29 @@ void TextureCache::RegisterImage(ImageId image_id) {
     total_used_memory += Common::AlignUp(image.SizeBytes(), 1024);
     image_lru_cache.Insert(image, gc_tick);
     const auto& info = image.info;
-    ASSERT_MSG((info.guest_address & 0xff) == 0, "Trying to register an unaligned image");
+    const VAddr reg_addr = info.ResidentAddress();
+    const u32 reg_size = image.mapped_size ? image.mapped_size : info.ResidentSize();
+    ASSERT_MSG((reg_addr & 0xff) == 0, "Trying to register an unaligned image");
     // The record must exist before the id is reachable through the page table,
     // which unlocked readers walk.
     AddrFilterOf(image_id.index) = AddrFilter{
         .guest_size = image.info.guest_size,
         .pixel_format = image.info.pixel_format,
-        .type = static_cast<u32>(image.info.type),
+        .type = static_cast<u16>(image.info.type),
+        .base_level = static_cast<u16>(image.info.base_level),
         .resources = image.info.resources,
         .size = image.info.size,
+        .resident_offset = image.info.resident_offset,
     };
-    const u32 reg_size = image.mapped_size ? image.mapped_size : info.guest_size;
     {
         // The coverage bit precedes the page table entry, which the unlocked
         // fault probe relies on.
         std::scoped_lock lk{cover_mutex_};
-        CoverSet(info.guest_address, reg_size);
-        ForEachPage(info.guest_address, reg_size, [this, image_id, info](u64 page) {
+        CoverSet(reg_addr, reg_size);
+        ForEachPage(reg_addr, reg_size, [this, image_id, reg_addr, reg_size](u64 page) {
             page_table[page].entries.emplace_back(BucketEntry{
-                .key = u32(info.guest_address >> 8),
-                .size = info.guest_size,
+                .key = u32(reg_addr >> 8),
+                .size = reg_size,
                 .id = image_id,
             });
         });
@@ -2074,7 +2068,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     if (findimg_range_inval) {
         InvalidateMemoForImage(info);
     }
-    BumpTexelBuckets(info.guest_address, info.guest_size);
+    BumpTexelBuckets(reg_addr, info.ResidentSize());
     Skipcache::Framework::Instance().BumpTexGen();
     if (upimg_prof_active_.load(std::memory_order_relaxed)) [[unlikely]] {
         upimg_prof_created_.fetch_add(1, std::memory_order_relaxed);
@@ -2093,10 +2087,11 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     image.memory_usage_counter = nullptr;
     image_lru_cache.Free(image);
     total_used_memory -= Common::AlignUp(image.SizeBytes(), 1024);
-    const u32 reg_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+    const VAddr reg_addr = image.info.ResidentAddress();
+    const u32 reg_size = image.mapped_size ? image.mapped_size : image.info.ResidentSize();
     {
         std::scoped_lock lk{cover_mutex_};
-        ForEachPage(image.info.guest_address, reg_size, [this, image_id](u64 page) {
+        ForEachPage(reg_addr, reg_size, [this, image_id](u64 page) {
             const auto page_it = page_table.find(page);
             ASSERT_MSG(page_it, "Unregistering unregistered page={:#x}", page << Traits::PAGE_BITS);
             auto& entries = page_it->entries;
@@ -2105,7 +2100,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
                        page << Traits::PAGE_BITS);
             entries.erase(vector_it);
         });
-        CoverRecompute(image.info.guest_address, reg_size);
+        CoverRecompute(reg_addr, reg_size);
     }
     if (findimg_range_inval) {
         InvalidateMemoForImage(image.info);
@@ -2180,7 +2175,7 @@ void TextureCache::InvalidateMemoForImage(const ImageInfo& info) {
     // the memo probe reads. They bump the generation instead, after the page
     // table edit, so no entry certified before the edit outlives it.
     if (liverpool != nullptr && liverpool->OnGpuThread()) {
-        InvalidateMemoRange(info.guest_address, info.guest_size);
+        InvalidateMemoRange(info.ResidentAddress(), info.ResidentSize());
     } else {
         BumpImgMemoGen();
     }
@@ -2197,8 +2192,8 @@ void TextureCache::TrackImage(ImageId image_id) {
     if (False(image.flags & ImageFlagBits::Registered)) {
         return;
     }
-    const auto image_begin = image.info.guest_address;
-    const auto track_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
+    const auto image_begin = image.info.ResidentAddress();
+    const auto track_size = image.mapped_size ? image.mapped_size : image.info.ResidentSize();
     const auto image_end = image_begin + track_size;
     if (image_begin == image.track_addr && image_end == image.track_addr_end) {
         return;
@@ -2239,7 +2234,7 @@ void TextureCache::UntrackImage(ImageId image_id) {
 void TextureCache::UntrackImageHead(ImageId image_id) {
     auto& image = slot_images[image_id];
     image.MarkFastStateDirty();
-    const auto image_begin = image.info.guest_address;
+    const auto image_begin = image.info.ResidentAddress();
     if (image.IsUntracked() || image_begin < image.track_addr) {
         return;
     }
@@ -2259,8 +2254,8 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
 void TextureCache::UntrackImageTail(ImageId image_id) {
     auto& image = slot_images[image_id];
     image.MarkFastStateDirty();
-    const auto track_size = image.mapped_size ? image.mapped_size : image.info.guest_size;
-    const auto image_end = image.info.guest_address + track_size;
+    const auto track_size = image.mapped_size ? image.mapped_size : image.info.ResidentSize();
+    const auto image_end = image.info.ResidentAddress() + track_size;
     if (image.IsUntracked() || image.track_addr_end < image_end) {
         return;
     }

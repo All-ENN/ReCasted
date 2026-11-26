@@ -58,9 +58,17 @@ struct ImageInfo {
     s32 SliceOf(const ImageInfo& info, s32 mip) const;
 
     bool IsCompatible(const ImageInfo& info) const;
-    // Writes guest_size; runs only from the constructors, since the texture
-    // cache mirrors the field into a per-image record while it is registered.
+    // Writes guest_size and resident_offset; runs only from the constructors and overlap resolution,
+    // since the texture cache mirrors size/residency into per-image records while registered.
     void UpdateSize() noexcept;
+
+    VAddr ResidentAddress() const noexcept {
+        return guest_address + resident_offset;
+    }
+
+    u32 ResidentSize() const noexcept {
+        return guest_size - resident_offset;
+    }
 
     struct {
         VAddr cmask_addr;
@@ -83,6 +91,8 @@ struct ImageInfo {
     u32 micro_tiled_mips{};
     VAddr guest_address;
     u32 guest_size;
+    u32 base_level{};
+    u32 resident_offset{};
     u8 bank_swizzle{};
     bool alt_tile{};
     VAddr stencil_addr{};
