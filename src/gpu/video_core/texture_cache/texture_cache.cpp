@@ -188,10 +188,8 @@ void TextureCache::ProcessDownloadImages() {
                 .dstStageMask = vk::PipelineStageFlagBits2::eHost,
                 .dstAccessMask = vk::AccessFlagBits2::eHostRead,
             };
-            scheduler.CommandBuffer().pipelineBarrier2(vk::DependencyInfo{
-                .memoryBarrierCount = 1,
-                .pMemoryBarriers = &barrier,
-            });
+            scheduler.ResumeAsync();
+            scheduler.PipelineBarrier2(&barrier, {}, {});
         }
         return;
     }

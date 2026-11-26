@@ -219,7 +219,7 @@ Rasterizer::~Rasterizer() {
 
 void Rasterizer::BindPipelineDedup(vk::PipelineBindPoint point, vk::Pipeline handle) {
     if (!Skipcache::Framework::Instance().Active()) {
-        scheduler.CommandBuffer().bindPipeline(point, handle);
+        scheduler.BindPipeline(point, handle);
         return;
     }
     const u64 tick = scheduler.CurrentTick();
@@ -235,7 +235,7 @@ void Rasterizer::BindPipelineDedup(vk::PipelineBindPoint point, vk::Pipeline han
     }
     last_bound_pipeline_[idx] = handle;
     last_bound_pipeline_gen_[idx] = fgen;
-    scheduler.CommandBuffer().bindPipeline(point, handle);
+    scheduler.BindPipeline(point, handle);
 }
 
 bool Rasterizer::FilterDraw() {
@@ -699,6 +699,7 @@ struct ScopedCpBucket {
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
+    scheduler.ResumeAsync();
 
     const bool cp_prof = cp_prof_active_;
     u64 cp_t = 0;
@@ -839,15 +840,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     glue_arms_ += glue_.armed;
     glue_hits_ += glue;
 
-    const auto cmdbuf = scheduler.CommandBuffer();
     BindPipelineDedup(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
 
     if (is_indexed) {
-        cmdbuf.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), first_index,
-                           s32(vertex_offset), instance_offset);
+        scheduler.DrawIndexed(regs.num_indices, regs.num_instances.NumInstances(), first_index,
+                              s32(vertex_offset), instance_offset);
     } else {
-        cmdbuf.draw(regs.num_indices, regs.num_instances.NumInstances(), vertex_offset,
-                    instance_offset);
+        scheduler.Draw(regs.num_indices, regs.num_instances.NumInstances(), vertex_offset,
+                       instance_offset);
     }
     DebugState.IncDrawCall();
 
@@ -957,6 +957,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
+    scheduler.ResumeAsync();
 
     scheduler.PopPendingOperations();
 
@@ -1024,36 +1025,24 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         scheduler.ProfTagCurrentRenderPass(RenderPassTagHash(pipeline));
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
     BindPipelineDedup(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
 
     if (is_indexed) {
         ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
-
-        if (count_address != 0) {
-            cmdbuf.drawIndexedIndirectCount(buffer->Handle(), base, count_buffer->Handle(),
-                                            count_offset, max_count, stride);
-        } else {
-            cmdbuf.drawIndexedIndirect(buffer->Handle(), base, max_count, stride);
-        }
-        DebugState.IncDrawCall();
     } else {
         ASSERT(sizeof(VkDrawIndirectCommand) == stride);
-
-        if (count_address != 0) {
-            cmdbuf.drawIndirectCount(buffer->Handle(), base, count_buffer->Handle(), count_offset,
-                                     max_count, stride);
-        } else {
-            cmdbuf.drawIndirect(buffer->Handle(), base, max_count, stride);
-        }
-        DebugState.IncDrawCall();
     }
+    scheduler.DrawIndirect(is_indexed, count_address != 0, buffer->Handle(), base,
+                           count_address != 0 ? count_buffer->Handle() : vk::Buffer{},
+                           count_address != 0 ? count_offset : 0, max_count, stride);
+    DebugState.IncDrawCall();
 
     ResetBindings(false);
 }
 
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
+    scheduler.ResumeAsync();
 
     const bool cp_prof = cp_prof_active_;
     const u64 cp_t0 = cp_prof ? Common::FencedRDTSC() : 0;
@@ -1095,13 +1084,12 @@ void Rasterizer::DispatchDirect() {
     pipeline->BindResources({bind_writes_, bind_write_n_}, push_data, bind_buffer_n_,
                             bind_image_n_);
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+    scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     const u32 prof_zone = scheduler.IsGpuProfActive()
                               ? scheduler.ProfOpenZone(Scheduler::GpuProfKind::Compute, cs.pgm_hash,
                                                        cs_program.dim_x * cs_program.dim_y)
                               : Scheduler::kInvalidProfZone;
-    cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+    scheduler.Dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
     scheduler.ProfCloseZone(prof_zone);
     DebugState.IncDispatch();
 
@@ -1116,6 +1104,7 @@ void Rasterizer::DispatchDirect() {
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     RENDERER_TRACE;
+    scheduler.ResumeAsync();
 
     const bool cp_prof = cp_prof_active_;
     const u64 cp_t0 = cp_prof ? Common::FencedRDTSC() : 0;
@@ -1155,14 +1144,13 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     pipeline->BindResources({bind_writes_, bind_write_n_}, push_data, bind_buffer_n_,
                             bind_image_n_);
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+    scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     const u32 prof_zone = scheduler.IsGpuProfActive()
                               ? scheduler.ProfOpenZone(Scheduler::GpuProfKind::Compute, cs.pgm_hash,
                                                        0)
                               : Scheduler::kInvalidProfZone;
-    cmdbuf.dispatchIndirect(buffer->Handle(), base);
+    scheduler.DispatchIndirect(buffer->Handle(), base);
     scheduler.ProfCloseZone(prof_zone);
     DebugState.IncDispatch();
 
@@ -2221,8 +2209,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
              vertex_input_foreign_gen_ != foreign_gen ||
              !std::ranges::equal(input_bindings, vertex_input_bindings_) ||
              !std::ranges::equal(input_attributes, vertex_input_attributes_))) {
-            const auto cmdbuf = scheduler.CommandBuffer();
-            cmdbuf.setVertexInputEXT(input_bindings, input_attributes);
+            scheduler.SetVertexInput(input_bindings, input_attributes);
             ++vinput_sets_;
             vertex_input_valid_ = active;
             vertex_input_tick_ = tick;
@@ -2424,14 +2411,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
     }
 
     if (!vbuffer_match) {
-        const auto cmdbuf = scheduler.CommandBuffer();
-        const auto num_buffers = guest_buffers.size();
-        if (is_dyn) {
-            cmdbuf.bindVertexBuffers(0, num_buffers, host_buffers.data(), host_offsets.data());
-        } else {
-            cmdbuf.bindVertexBuffers2(0, num_buffers, host_buffers.data(), host_offsets.data(),
-                                      host_sizes.data(), host_strides.data());
-        }
+        scheduler.BindVertexBuffers(is_dyn, host_buffers, host_offsets, host_sizes, host_strides);
         vbuffer_valid_ = skipcache.Active();
         vbuffer_tick_ = tick;
         vbuffer_foreign_gen_ = foreign_gen;
@@ -2509,12 +2489,8 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
                                ibuffer_type_ == index_type;
 
     if (!ibuffer_match) {
-        const auto cmdbuf = scheduler.CommandBuffer();
-        if (instance.IsMaintenance5Supported()) {
-            cmdbuf.bindIndexBuffer2KHR(index_buffer, buffer_offset, index_buffer_size, index_type);
-        } else {
-            cmdbuf.bindIndexBuffer(index_buffer, buffer_offset, index_type);
-        }
+        scheduler.BindIndexBuffer(instance.IsMaintenance5Supported(), index_buffer, buffer_offset,
+                                  index_buffer_size, index_type);
         ibuffer_valid_ = skipcache.Active();
         ibuffer_tick_ = tick;
         ibuffer_foreign_gen_ = foreign_gen;
@@ -3905,6 +3881,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 }
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
+    scheduler.ResumeAsync();
     ScopedCpBucket cp_scope{cp_prof_active_, cp_prof_cur_.copy_fill_ticks};
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
@@ -3928,6 +3905,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    scheduler.ResumeAsync();
     ScopedCpBucket cp_scope{cp_prof_active_, cp_prof_cur_.copy_fill_ticks};
     if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes)) {
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
@@ -4220,7 +4198,7 @@ bool Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
             skipcache->RecordVerifyClean(CacheId::DynState);
         }
     }
-    dynamic_state.Commit(instance, scheduler.CommandBuffer());
+    scheduler.CommitDynamicState(instance);
 
     if (probing && !dyn_would_hit) {
         auto& ctr = skipcache->Counters(CacheId::DynState);

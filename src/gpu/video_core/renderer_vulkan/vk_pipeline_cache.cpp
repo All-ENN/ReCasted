@@ -2360,6 +2360,7 @@ u64 PipelineCache::ResolvePermutationSlow(HwStage stage, SwStage l_stage,
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                              std::span<const u32> spv_code) {
+    scheduler.Finish();
     std::optional<vk::ShaderModule> new_module{};
     for (const auto& [_, program] : program_cache) {
         for (auto& m : program->modules) {

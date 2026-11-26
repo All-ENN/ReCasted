@@ -117,6 +117,12 @@ public:
     bool IsGatherInputMemo() { return true; }
     u32 GetTrackerLockSpinRounds() { static const auto value = u32(Number("RC_TRACKER_SPIN", "BB_TRACKER_SPIN", 32)); return value; }
     bool IsGpuThreadCoreReserve() { static const auto value = Flag("RC_GPU_THREAD_CORE_RESERVE", "BB_GPU_THREAD_CORE_RESERVE", true); return value; }
+    bool IsVkBackendEnabled() { static const auto value = Flag("RC_VK_BACKEND", "BB_VK_BACKEND", true); return value; }
+    u32 GetVkBackendSpinUs() {
+        static const auto value =
+            static_cast<u32>(std::clamp(Number("RC_VK_BACKEND_SPIN_US", "BB_VK_BACKEND_SPIN_US", 150), 0L, 2000L));
+        return value;
+    }
     bool IsOneThreadPerCore() { return false; }
     bool IsVertexLayoutMemo() { return true; }
     bool IsCoveredRangeSkip() { return true; }

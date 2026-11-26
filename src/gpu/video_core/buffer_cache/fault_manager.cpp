@@ -142,28 +142,24 @@ void FaultManager::ProcessFaultBuffer() {
             .pBufferInfo = &download_info,
         },
     }};
+    scheduler.ResumeAsync();
     scheduler.EndRendering();
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .dependencyFlags = vk::DependencyFlagBits::eByRegion,
-        .bufferMemoryBarrierCount = 1,
-        .pBufferMemoryBarriers = &pre_barrier,
-    });
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fault_process_pipeline);
+    scheduler.PipelineBarrier2(nullptr, std::span<const vk::BufferMemoryBarrier2>{&pre_barrier, 1},
+                               {}, vk::DependencyFlagBits::eByRegion);
+    scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, *fault_process_pipeline);
     VideoCore::Skipcache::Framework::Instance().BumpForeignPushGen(1);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fault_process_pipeline_layout, 0,
-                                writes);
+    scheduler.PushDescriptors(false, vk::PipelineBindPoint::eCompute,
+                              *fault_process_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
+                              writes);
     // 1 bit per page, 32 pages per workgroup
     const u32 num_threads = sparse_num_pages / 32;
     const u32 num_workgroups = Common::DivCeil(num_threads, 64u);
-    cmdbuf.dispatch(num_workgroups, 1, 1);
+    scheduler.Dispatch(num_workgroups, 1, 1);
     g_perf_stats.fault_disp_cnt.fetch_add(1, std::memory_order_relaxed);
 
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .dependencyFlags = vk::DependencyFlagBits::eByRegion,
-        .bufferMemoryBarrierCount = 1,
-        .pBufferMemoryBarriers = &post_barrier,
-    });
+    scheduler.PipelineBarrier2(nullptr,
+                               std::span<const vk::BufferMemoryBarrier2>{&post_barrier, 1}, {},
+                               vk::DependencyFlagBits::eByRegion);
 
     scheduler.DeferOperation([this, mapped, area = current_area] {
         fault_ranges.Clear();

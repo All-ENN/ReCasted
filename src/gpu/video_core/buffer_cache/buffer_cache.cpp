@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <mutex>
 #include <magic_enum/magic_enum.hpp>
 
 #include "common/alignment.h"
@@ -1142,7 +1143,11 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     };
 
     info.AddWait(signal_sema, signal_tick);
-    auto submit_result = instance.GetGraphicsQueue().bindSparse(sparse_info);
+    vk::Result submit_result{};
+    {
+        std::scoped_lock lk{Vulkan::Scheduler::submit_mutex};
+        submit_result = instance.GetGraphicsQueue().bindSparse(sparse_info);
+    }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
     pending_binds.clear();

@@ -419,28 +419,6 @@ size_t CompactDescriptorWritesFlat(std::span<const vk::WriteDescriptorSet> in, c
 
 Pipeline::DescriptorWrites partial_scratch;
 
-// The maintenance6 entry points take the same arguments in a struct and skip
-// the runtime's forwarding wrapper (a struct build plus a tail call per push).
-SHAD_FORCE_INLINE void PushSet(vk::CommandBuffer cmdbuf, bool direct,
-                               vk::ShaderStageFlags stage_flags, vk::PipelineLayout layout,
-                               vk::PipelineBindPoint bind_point, u32 count,
-                               const vk::WriteDescriptorSet* writes) {
-    if (direct) {
-        const vk::PushDescriptorSetInfo info{
-            .pNext = nullptr,
-            .stageFlags = stage_flags,
-            .layout = layout,
-            .set = 0u,
-            .descriptorWriteCount = count,
-            .pDescriptorWrites = writes,
-        };
-        cmdbuf.pushDescriptorSet2(info);
-    } else {
-        cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0u,
-                                    vk::ArrayProxy<const vk::WriteDescriptorSet>(count, writes));
-    }
-}
-
 } // namespace
 
 // Out of line and externally linked: the header's inline Next() calls it from
@@ -505,6 +483,7 @@ Pipeline::~Pipeline() {
     // handle value to a layout of another shape: the heap forgets the sets
     // it cached under it, in the recycling ring and in the batch map alike.
     if (owned_desc_layout) {
+        scheduler.SyncBackendIfAny();
         desc_heap.Forget(*owned_desc_layout);
     }
 }
@@ -512,7 +491,6 @@ Pipeline::~Pipeline() {
 void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
                              const Shader::PushData& push_data, u32 buffer_info_n,
                              u32 image_info_n) const {
-    const auto cmdbuf = scheduler.CommandBuffer();
     const auto bind_point =
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
 
@@ -556,19 +534,7 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
         }
     }
     if (!push_same) {
-        if (direct_push) {
-            const vk::PushConstantsInfo info{
-                .pNext = nullptr,
-                .layout = pipeline_layout,
-                .stageFlags = stage_flags,
-                .offset = 0u,
-                .size = sizeof(push_data),
-                .pValues = &push_data,
-            };
-            cmdbuf.pushConstants2(info);
-        } else {
-            cmdbuf.pushConstants(pipeline_layout, stage_flags, 0u, sizeof(push_data), &push_data);
-        }
+        scheduler.PushConstants(direct_push, bind_point, pipeline_layout, stage_flags, push_data);
     }
 
     // Bind descriptor set.
@@ -714,8 +680,8 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
                     ++slot.split;
                 }
             }
-            PushSet(cmdbuf, direct_push, stage_flags, pipeline_layout, bind_point, push_count,
-                    push_writes);
+            scheduler.PushDescriptors(direct_push, bind_point, pipeline_layout, stage_flags,
+                                      {push_writes, push_count});
             VideoCore::g_perf_stats.desc_push_calls.fetch_add(1, std::memory_order_relaxed);
             if (timed_miss) {
                 ctr.miss_ns += sc.CorrectSample(sc.Now() - m0);
@@ -745,13 +711,12 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
             }
             return;
         }
-        PushSet(cmdbuf, direct_push, stage_flags, pipeline_layout, bind_point,
-                static_cast<u32>(set_writes.size()), set_writes.data());
+        scheduler.PushDescriptors(direct_push, bind_point, pipeline_layout, stage_flags,
+                                  set_writes);
         VideoCore::g_perf_stats.desc_push_calls.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
-    const auto desc_set = desc_heap.Commit(desc_layout);
     VideoCore::g_perf_stats.desc_heap_calls.fetch_add(1, std::memory_order_relaxed);
     auto& sc = Skipcache::Framework::Instance();
     const size_t idx = IsCompute() ? 1 : 0;
@@ -762,8 +727,7 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
     u32 descs = 0;
     u32 images = 0;
     u32 samplers = 0;
-    for (auto& set_write : set_writes) {
-        set_write.dstSet = desc_set;
+    for (const auto& set_write : set_writes) {
         descs += set_write.descriptorCount;
         if (set_write.descriptorType == vk::DescriptorType::eSampledImage ||
             set_write.descriptorType == vk::DescriptorType::eStorageImage) {
@@ -778,11 +742,8 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
     VideoCore::g_perf_stats.desc_heap_descs.fetch_add(descs, std::memory_order_relaxed);
     const u32 limit = instance.MaxPushDescriptors();
     ++hs.heap_hist[descs <= limit ? 0 : descs <= 40 ? 1 : descs <= 48 ? 2 : descs <= 64 ? 3 : 4];
-    instance.GetDevice().updateDescriptorSets(
-        vk::ArrayProxy<const vk::WriteDescriptorSet>(static_cast<uint32_t>(set_writes.size()),
-                                                     set_writes.data()),
-        {});
-    cmdbuf.bindDescriptorSets(bind_point, pipeline_layout, 0, desc_set, {});
+    scheduler.BindHeapDescSet(&desc_heap, desc_layout, pipeline_layout, bind_point,
+                              scheduler.CurrentTick(), set_writes);
     // The heap set replaces this bind point's set 0 behind the delta cache;
     // the bump makes its next probe miss.
     sc.BumpForeignPushGen(idx);
