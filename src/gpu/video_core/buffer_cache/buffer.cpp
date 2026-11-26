@@ -179,6 +179,7 @@ StreamBuffer::StreamBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& 
                            MemoryType mem_type, u64 size_bytes)
     : Buffer{instance, 0, size_bytes, mem_type}, scheduler{scheduler_},
       non_coherent_atom_size{instance.NonCoherentAtomSize()} {
+    is_stream_buffer = true;
     ReserveWatches(current_watches, WATCHES_INITIAL_RESERVE);
     ReserveWatches(previous_watches, WATCHES_INITIAL_RESERVE);
     Vulkan::SetObjectName(instance.GetDevice(), Handle(), "StreamBuffer({}):{:#x}",
@@ -205,6 +206,7 @@ bool StreamBuffer::PrepareMap(u64 size, u64 alignment, bool allow_wait) {
         invalidation_mark = current_watch_cursor;
         current_watch_cursor = 0;
         offset = 0;
+        ++wrap_epoch_;
 
         // Swap watches and reset waiting cursors.
         std::swap(previous_watches, current_watches);

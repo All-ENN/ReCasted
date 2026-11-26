@@ -126,6 +126,7 @@ struct Buffer {
     size_t size_bytes = 0;
     std::span<u8> mapped_data{};
     bool is_coherent{};
+    bool is_stream_buffer{};
     MemoryType mem_type{MemoryType::DeviceLocal};
     UniqueBuffer buffer;
     mutable u64 rt_bar_gen{0};
@@ -173,6 +174,11 @@ struct StreamBuffer : public Buffer {
     /// Tick of the most recent commit into this buffer, 0 if never used.
     [[nodiscard]] u64 LastTick() const noexcept {
         return last_tick;
+    }
+
+    /// Monotonically incremented whenever the stream ring wraps back to offset 0.
+    [[nodiscard]] u64 WrapEpoch() const noexcept {
+        return wrap_epoch_;
     }
 
     /// Maps and commits a memory region with user provided data
@@ -228,6 +234,7 @@ private:
     std::vector<Watch> previous_watches;
     std::size_t wait_cursor{};
     u64 wait_bound{};
+    u64 wrap_epoch_{1};
 };
 
 } // namespace VideoCore

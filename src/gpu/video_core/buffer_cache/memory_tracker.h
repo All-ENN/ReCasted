@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "core/memory.h"
 #include "video_core/buffer_cache/region_manager.h"
 
 namespace VideoCore {
@@ -30,7 +31,7 @@ public:
         }
         const u64 page_offset = cpu_addr & HIGHER_PAGE_MASK;
         if (size <= HIGHER_PAGE_SIZE - page_offset) [[likely]] {
-            auto* region = top_tier[cpu_addr >> HIGHER_PAGE_BITS];
+            auto* region = GetRegionFast(cpu_addr >> HIGHER_PAGE_BITS);
             return region && region->template IsRegionModified<Type::GPU>(page_offset, size);
         }
         return IteratePages(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
@@ -52,7 +53,7 @@ public:
         u64 page_offset = cpu_addr & HIGHER_PAGE_MASK;
         while (size > 0) {
             const u64 amount = std::min(HIGHER_PAGE_SIZE - page_offset, size);
-            auto* region = top_tier[page_index];
+            auto* region = GetRegionFast(page_index);
             if (!region || region->template IsRegionModified<Type::CPU>(page_offset, amount)) {
                 return false;
             }
@@ -220,6 +221,28 @@ private:
     std::deque<std::array<RegionManager, MANAGER_POOL_SIZE>> manager_pool;
     std::vector<RegionManager*> free_managers;
     std::array<RegionManager*, NUM_HIGH_PAGES> top_tier{};
+    static constexpr size_t kTopTierCacheSize = 64;
+    struct TopTierCacheEntry {
+        u64 page_index{~u64{0}};
+        RegionManager* region{nullptr};
+    };
+    std::array<TopTierCacheEntry, kTopTierCacheSize> top_tier_gpu_cache_{};
+
+    RegionManager* GetRegionFast(u64 page_index) noexcept {
+        if (Core::MemoryManager::OnGpuThreadFast()) [[likely]] {
+            auto& entry = top_tier_gpu_cache_[page_index & (kTopTierCacheSize - 1)];
+            if (entry.page_index == page_index) [[likely]] {
+                return entry.region;
+            }
+            RegionManager* const region = top_tier[page_index];
+            if (region) [[likely]] {
+                entry.page_index = page_index;
+                entry.region = region;
+            }
+            return region;
+        }
+        return top_tier[page_index];
+    }
 };
 
 } // namespace VideoCore

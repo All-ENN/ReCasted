@@ -924,6 +924,9 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         ++untracked_skips;
         return;
     }
+    if (handle->is_stream_buffer && !(src_access & WRITE_MASK)) {
+        return;
+    }
 
     MakeCurrent(handle);
 

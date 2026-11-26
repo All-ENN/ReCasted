@@ -124,14 +124,14 @@ public:
     bool IsStreamBarrierSkip() { return true; }
     bool IsCleanSyncPeek() { return true; }
     bool IsReadbackOffload() { static const auto value = Flag("RC_READBACK_OFFLOAD", "BB_READBACK_OFFLOAD", true); return value; }
-    u32 GetRingDrainFlushDraws() { return 64; }
+    u32 GetRingDrainFlushDraws() { static const auto value = u32(Number("RC_RING_DRAIN_FLUSH_DRAWS", "BB_RING_DRAIN_FLUSH_DRAWS", 256)); return value; }
     u32 GetPendingPopThrottle() { return 64; }
     u32 GetStreamCopyWorkers() { static const auto value = u32(Number("RC_STREAM_WORKERS", "BB_STREAM_WORKERS", 0)); return value; }
     bool IsSpecFpCache() { return true; }
     bool IsDynStateMemo() { return true; }
     bool IsRuntimeInfoStampGate() { return true; }
     bool IsOccludeAll() { static const auto value = Flag("RC_OCCLUDE_ALL", nullptr, false); return value; }
-    u32 GetFlushDrawInterval() { return 384; }
+    u32 GetFlushDrawInterval() { static const auto value = u32(Number("RC_FLUSH_DRAW_INTERVAL", "BB_FLUSH_DRAW_INTERVAL", 512)); return value; }
     bool IsPipelineKeyStampReuse() { return true; }
     bool IsShaderParamsMemo() { return true; }
     u32 GetSpecFpCanonical() { return 2; }

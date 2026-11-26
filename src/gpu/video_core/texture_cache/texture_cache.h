@@ -269,6 +269,10 @@ public:
 
     /// Per-bucket epoch over image/meta alias transitions (`false -> true` HasGpuValidData).
     /// Matches BufferCache's fine (256 KB) and super (32 MB) buckets; never returns 0.
+    u32 ReadTexelGlobalEpoch() const noexcept {
+        return texel_global_epoch_.load(std::memory_order_acquire);
+    }
+
     u32 ReadTexelAliasEpoch(u64 b0, size_t nb, bool use_super) const noexcept {
         const auto* arr = use_super ? texel_super_buckets_.data() : texel_alias_buckets_.data();
         const size_t mask = (use_super ? kTexelSuperBuckets : kTexelAliasBuckets) - 1;
@@ -1060,6 +1064,7 @@ private:
     UpimgFrameProfile upimg_prof_cur_{};
     std::array<std::atomic<u32>, kTexelAliasBuckets> texel_alias_buckets_{};
     std::array<std::atomic<u32>, kTexelSuperBuckets> texel_super_buckets_{};
+    std::atomic<u32> texel_global_epoch_{2};
 
     template <size_t NumBuckets>
     static void BumpAliasSpan(std::array<std::atomic<u32>, NumBuckets>& buckets, VAddr addr,
@@ -1076,8 +1081,10 @@ private:
         if (addr == 0 || size == 0) {
             return;
         }
+        texel_global_epoch_.fetch_add(1, std::memory_order_acq_rel);
         BumpAliasSpan(texel_alias_buckets_, addr, size, kTexelAliasShift);
         BumpAliasSpan(texel_super_buckets_, addr, size, kTexelSuperShift);
+        texel_global_epoch_.fetch_add(1, std::memory_order_release);
     }
 };
 DECLARE_ENUM_FLAG_OPERATORS(TextureCache::DownloadMemoryFlags)

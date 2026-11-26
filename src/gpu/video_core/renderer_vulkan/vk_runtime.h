@@ -105,7 +105,8 @@ public:
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access, vk::PipelineStageFlags2 dst_stage,
                           vk::AccessFlags2 dst_access) {
-        if (size == 0 || handle == untracked_buffer) {
+        if (size == 0 || handle == untracked_buffer ||
+            (!check_read_access && handle->is_stream_buffer)) {
             return false;
         }
         if (handle->rt_bar_gen != rt_bar_gen_) [[unlikely]] {

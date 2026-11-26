@@ -162,11 +162,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         const bool caches_on = skipcache.GetState(CacheId::PrepareRt) == State::Enabled &&
                                skipcache.GetState(CacheId::BeginRendering) == State::Enabled &&
                                skipcache.GetState(CacheId::DynState) == State::Enabled;
-        if (!forced || !dyn_memo_enabled_ || br_readback_gate_ || !liverpool->IsGfxStampActive() ||
-            !caches_on) {
+        if (!forced || !dyn_memo_enabled_ || !liverpool->IsGfxStampActive() || !caches_on) {
             LOG_WARNING(Render_Vulkan,
                         "draw_glue_memo needs adaptive_skipcaches_mode 2, dyn_state_memo, "
-                        "readback_linear_images off and an active register stamp; off");
+                        "and an active register stamp; off");
             glue_mode_ = 0;
         }
     }
@@ -2201,7 +2200,8 @@ bool Rasterizer::ReadVertexLayout(const GraphicsPipeline* pipeline,
 
 void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_vertex_limit) {
     const auto& regs = liverpool->regs;
-    VertexInputs<AmdGpu::Buffer> guest_buffers;
+    auto& guest_buffers = vtx_guest_buffers_;
+    guest_buffers.clear();
     const bool is_dyn = instance.IsVertexInputDynamicState();
     const bool layout_memo = vertex_layout_memo_ && is_dyn;
 
@@ -2253,16 +2253,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
         return;
     }
 
-    struct BufferRange {
-        VAddr base_address;
-        VAddr end_address;
-        const VideoCore::Buffer* buffer;
-        u64 offset;
-
-        [[nodiscard]] size_t GetSize() const {
-            return end_address - base_address;
-        }
-    };
+    using BufferRange = VtxBufferRange;
 
     bool can_clamp_auto = auto_vertex_limit > 0;
     if (can_clamp_auto) {
@@ -2298,8 +2289,10 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
     };
 
     // Deduplicate subset intervals inline before sorting/merging in-place.
-    VertexInputs<BufferRange> ranges{};
-    VertexInputs<u32> attr_sizes{};
+    auto& ranges = vtx_ranges_;
+    auto& attr_sizes = vtx_attr_sizes_;
+    ranges.clear();
+    attr_sizes.clear();
     for (const auto& buffer : guest_buffers) {
         const u32 bsize = clamped_size(buffer);
         attr_sizes.push_back(bsize);
@@ -2359,7 +2352,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
                 return buffer_cache.ObtainBufferResolved(range.base_address, size,
                                                          resolved_backing);
             });
-        if (range.buffer != untracked_buf) {
+        if (range.buffer != untracked_buf && !range.buffer->is_stream_buffer) {
             CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
                 needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size, false,
                                                           vk::PipelineStageFlagBits2::eAllGraphics,
@@ -2371,10 +2364,16 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
     }
 
     // Bind vertex buffers
-    VertexInputs<vk::Buffer> host_buffers;
-    VertexInputs<vk::DeviceSize> host_offsets;
-    VertexInputs<vk::DeviceSize> host_sizes;
-    VertexInputs<vk::DeviceSize> host_strides;
+    auto& host_buffers = vtx_host_buffers_;
+    auto& host_offsets = vtx_host_offsets_;
+    auto& host_sizes = vtx_host_sizes_;
+    auto& host_strides = vtx_host_strides_;
+    host_buffers.clear();
+    host_offsets.clear();
+    if (!is_dyn) {
+        host_sizes.clear();
+        host_strides.clear();
+    }
     size_t last_range = 0;
     for (size_t idx = 0; idx < guest_buffers.size(); ++idx) {
         const auto& buffer = guest_buffers[idx];
@@ -2476,7 +2475,7 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
             return buffer_cache.ObtainBufferResolved(index_address, index_buffer_size,
                                                      resolved_backing);
         });
-        if (buffer != runtime.GetUntrackedBuffer()) {
+        if (buffer != runtime.GetUntrackedBuffer() && !buffer->is_stream_buffer) {
             CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
                 needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size, false,
                                                           vk::PipelineStageFlagBits2::eAllGraphics,
@@ -2877,7 +2876,32 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
                 const u32 ubo_size = stage.srt_info.flattened_bufsize_dw * sizeof(u32);
-                const u64 offset = vk_buffer.Copy(stage.flat_ud, ubo_size, alignment, stream_tick);
+                u64 offset{};
+                if (ubo_size > 0 && ubo_size <= kFlatbufMemoMaxBytes) {
+                    const u32 dw = stage.srt_info.flattened_bufsize_dw;
+                    u64 h = u64{ubo_size} * 0x9e3779b97f4a7c15ULL;
+                    for (u32 d = 0; d < dw; ++d) {
+                        h ^= u64{stage.flat_ud[d]} + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                    }
+                    auto& slot = flatbuf_memo_[h & (kFlatbufMemoSlots - 1)];
+                    const u64 wrap_epoch = vk_buffer.WrapEpoch();
+                    if (slot.hash == h && slot.size == ubo_size && slot.align == alignment &&
+                        slot.tick == stream_tick && slot.wrap_epoch == wrap_epoch &&
+                        std::memcmp(slot.data.data(), stage.flat_ud, ubo_size) == 0) {
+                        offset = slot.offset;
+                    } else {
+                        offset = vk_buffer.Copy(stage.flat_ud, ubo_size, alignment, stream_tick);
+                        slot.hash = h;
+                        slot.tick = stream_tick;
+                        slot.wrap_epoch = vk_buffer.WrapEpoch();
+                        slot.offset = offset;
+                        slot.size = ubo_size;
+                        slot.align = static_cast<u32>(alignment);
+                        std::memcpy(slot.data.data(), stage.flat_ud, ubo_size);
+                    }
+                } else {
+                    offset = vk_buffer.Copy(stage.flat_ud, ubo_size, alignment, stream_tick);
+                }
                 buffer_infos[info_n++] =
                     vk::DescriptorBufferInfo{vk_buffer.Handle(), offset, ubo_size};
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
@@ -2964,7 +2988,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 buffer_infos[info_n++] =
                     vk::DescriptorBufferInfo{buffer->Handle(), offset_aligned, size + adjust};
                 CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
-                    if (buffer != untracked_buf || desc.is_written) {
+                    if ((buffer != untracked_buf && !buffer->is_stream_buffer) || desc.is_written) {
                         bound_buffers.emplace_back(buffer, offset, size, src_access);
                         needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size,
                                                                   desc.is_written, dst_stage,
@@ -3579,6 +3603,13 @@ void Rasterizer::BrPopulate(const RenderState& fresh, const VideoCore::Skipcache
         if (!image_id) {
             continue;
         }
+        if (br_readback_gate_) {
+            const auto& image = texture_cache.GetImage(image_id);
+            if (!image.info.props.is_tiled || image.info.size.width <= 8) {
+                ++ctr.populate_refused;
+                return;
+            }
+        }
         fill(g, image_id, desc, regs.color_buffers[cb].CmaskAddress());
     }
     br_cache_.has_db = bool(db_desc.image_id);
@@ -3620,8 +3651,7 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) 
     using VideoCore::Skipcache::CacheId;
     using VideoCore::Skipcache::DrawToken;
     auto& skipcache = VideoCore::Skipcache::Framework::Instance();
-    const bool br_probing =
-        skipcache.Active() && !br_readback_gate_ && skipcache.ShouldProbe(CacheId::BeginRendering);
+    const bool br_probing = skipcache.Active() && skipcache.ShouldProbe(CacheId::BeginRendering);
     DrawToken br_token{};
     bool br_would_hit = false;
     if (br_probing) {

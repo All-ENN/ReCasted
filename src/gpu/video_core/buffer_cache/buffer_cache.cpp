@@ -368,30 +368,46 @@ bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
     // A request still GPU modified after two rounds of its own takes the synchronous download,
     // which copies and unmarks in one GPU thread command.
     u32 attempts = 0;
-    while (attempts < 2) {
-        Readback job{.window = window};
-        const u64 s0 = Common::FencedRDTSC();
-        liverpool->SendCommand<true>([this, &job] { RecordReadback(job); });
-        g_perf_stats.dlbuf_off_send_ticks.fetch_add(Common::FencedRDTSC() - s0,
-                                                    std::memory_order_relaxed);
-        if (job.busy) {
-            g_perf_stats.dlbuf_off_busy_cnt.fetch_add(1, std::memory_order_relaxed);
-            const u64 w0 = Common::FencedRDTSC();
+    u32 total_rounds = 0;
+    while (attempts < 2 && total_rounds < 6) {
+        ++total_rounds;
+        bool waited_pending = false;
+        {
             std::unique_lock lk{readback_mutex};
-            readback_cv.wait(lk, [&] { return !IsReadbackPending(window, win_size); });
-            g_perf_stats.dlbuf_off_wait_ticks.fetch_add(Common::FencedRDTSC() - w0,
-                                                        std::memory_order_relaxed);
-        } else {
-            ++attempts;
-            if (!job.copies.empty()) {
-                g_perf_stats.dlbuf_off_cnt.fetch_add(1, std::memory_order_relaxed);
+            if (IsReadbackPending(window, win_size)) {
+                waited_pending = true;
+                g_perf_stats.dlbuf_off_busy_cnt.fetch_add(1, std::memory_order_relaxed);
                 const u64 w0 = Common::FencedRDTSC();
-                scheduler.GetWorkSemaphore()->Wait(job.tick);
+                readback_cv.wait(lk, [&] { return !IsReadbackPending(window, win_size); });
                 g_perf_stats.dlbuf_off_wait_ticks.fetch_add(Common::FencedRDTSC() - w0,
                                                             std::memory_order_relaxed);
-                FinishReadback(job);
+            }
+        }
+        if (!waited_pending) {
+            Readback job{.window = window};
+            const u64 s0 = Common::FencedRDTSC();
+            liverpool->SendCommand<true>([this, &job] { RecordReadback(job); });
+            g_perf_stats.dlbuf_off_send_ticks.fetch_add(Common::FencedRDTSC() - s0,
+                                                        std::memory_order_relaxed);
+            if (job.busy) {
+                g_perf_stats.dlbuf_off_busy_cnt.fetch_add(1, std::memory_order_relaxed);
+                const u64 w0 = Common::FencedRDTSC();
+                std::unique_lock lk{readback_mutex};
+                readback_cv.wait(lk, [&] { return !IsReadbackPending(window, win_size); });
+                g_perf_stats.dlbuf_off_wait_ticks.fetch_add(Common::FencedRDTSC() - w0,
+                                                            std::memory_order_relaxed);
             } else {
-                memory_tracker->UnmarkRegionAsGpuModified(window, win_size, false);
+                ++attempts;
+                if (!job.copies.empty()) {
+                    g_perf_stats.dlbuf_off_cnt.fetch_add(1, std::memory_order_relaxed);
+                    const u64 w0 = Common::FencedRDTSC();
+                    scheduler.GetWorkSemaphore()->Wait(job.tick);
+                    g_perf_stats.dlbuf_off_wait_ticks.fetch_add(Common::FencedRDTSC() - w0,
+                                                                std::memory_order_relaxed);
+                    FinishReadback(job);
+                } else {
+                    memory_tracker->UnmarkRegionAsGpuModified(window, win_size, false);
+                }
             }
         }
         bool resolved = true;
@@ -538,6 +554,42 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
         }
         return {&stream_buffer, offset};
     }
+    const bool fast_arena_eligible =
+        !is_written && (skip_stream_buffer || size > stream_threshold) && size > 0;
+    const size_t memo_set =
+        fast_arena_eligible
+            ? ((device_addr >> 4) ^ (device_addr >> 16) ^ (device_addr >> 28) ^ size) &
+                  (kCleanArenaSets - 1)
+            : 0;
+    const u64 pre_global_epoch = fast_arena_eligible ? ReadCleanGlobalEpoch() : 0;
+    const u32 pre_texel_global =
+        fast_arena_eligible ? texture_cache.ReadTexelGlobalEpoch() : 0;
+    const bool global_clean_valid = pre_global_epoch != 0 && (pre_texel_global & 1u) == 0;
+    if (global_clean_valid) {
+        if (pre_global_epoch != clean_fast_global_ || pre_texel_global != clean_fast_texel_) {
+            clean_fast_global_ = pre_global_epoch;
+            clean_fast_texel_ = pre_texel_global;
+            if (++clean_fast_gen_ == 0) {
+                for (auto& entry : clean_arena_memo_) {
+                    entry.fast_gen = 0;
+                }
+                clean_fast_gen_ = 1;
+            }
+        }
+        const size_t base = memo_set * kCleanArenaWays;
+        for (size_t w = 0; w < kCleanArenaWays; ++w) {
+            const auto& e = clean_arena_memo_[base + w];
+            if (e.fast_gen == clean_fast_gen_ && e.addr == device_addr && e.size == size &&
+                (!is_texel_buffer || e.texel_epoch != 0)) {
+                if (prof) [[unlikely]] {
+                    ++prof->obt_arena_cnt;
+                    ++prof->obt_arena_hit;
+                    prof->obt_arena_ticks += Common::FencedRDTSC() - t0;
+                }
+                return {e.arena, e.offset};
+            }
+        }
+    }
     u64 memo_b0 = 0;
     size_t memo_nb = 0;
     bool memo_super = false;
@@ -564,17 +616,18 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             ? texture_cache.ReadTexelAliasEpoch(memo_b0, memo_nb, memo_super)
             : 0;
     u64 arena_epoch = 0;
-    size_t memo_set = 0;
     if (allow_arena_memo) {
         arena_epoch = ReadCleanBucketEpoch(memo_b0, memo_nb, memo_super);
         if (arena_epoch != 0) {
-            memo_set = ((device_addr >> 4) ^ (device_addr >> 16) ^ (device_addr >> 28) ^ size) &
-                       (kCleanArenaSets - 1);
             const size_t base = memo_set * kCleanArenaWays;
             for (size_t w = 0; w < kCleanArenaWays; ++w) {
-                const auto& e = clean_arena_memo_[base + w];
+                auto& e = clean_arena_memo_[base + w];
                 if (e.epoch == arena_epoch && e.texel_epoch == req_texel_epoch &&
                     e.addr == device_addr && e.size == size) {
+                    if (global_clean_valid && ReadCleanGlobalEpoch() == clean_fast_global_ &&
+                        texture_cache.ReadTexelGlobalEpoch() == clean_fast_texel_) {
+                        e.fast_gen = clean_fast_gen_;
+                    }
                     if (prof) [[unlikely]] {
                         ++prof->obt_arena_cnt;
                         ++prof->obt_arena_hit;
@@ -607,6 +660,11 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
          texture_cache.IsRangeClearOfImagesAndMeta(device_addr, size));
     if (allow_arena_memo && arena_epoch != 0 && !synced_from_image &&
         texel_clear && ReadCleanBucketEpoch(memo_b0, memo_nb, memo_super) == arena_epoch) {
+        const u32 fast_gen =
+            (global_clean_valid && ReadCleanGlobalEpoch() == clean_fast_global_ &&
+             texture_cache.ReadTexelGlobalEpoch() == clean_fast_texel_)
+                ? clean_fast_gen_
+                : 0;
         const size_t way = (clean_arena_rr_[memo_set]++ & (kCleanArenaWays - 1));
         clean_arena_memo_[memo_set * kCleanArenaWays + way] = CleanArenaEntry{
             .addr = device_addr,
@@ -615,6 +673,7 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             .offset = arena_offset,
             .size = size,
             .texel_epoch = req_texel_epoch,
+            .fast_gen = fast_gen,
         };
     }
     if (prof) [[unlikely]] {

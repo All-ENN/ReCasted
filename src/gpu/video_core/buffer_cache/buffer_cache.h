@@ -227,6 +227,7 @@ private:
         u64 offset{0};
         u32 size{0};
         u32 texel_epoch{0};
+        u32 fast_gen{0};
     };
     static constexpr size_t kCleanEpochShift = 18; // 256 KB granularity (matches RC_FAULT_WINDOW)
     static constexpr size_t kCleanEpochBuckets = 1024;
@@ -243,13 +244,22 @@ private:
     struct CleanEpochState {
         std::array<CleanEpochBucket, kCleanEpochBuckets> fine{};
         std::array<CleanEpochBucket, kCleanSuperBuckets> super{};
+        std::atomic<u64> global_state{u64{2} << 16};
     };
     std::array<CleanArenaEntry, kCleanArenaSets * kCleanArenaWays> clean_arena_memo_{};
     u8 clean_arena_rr_[kCleanArenaSets]{};
+    u64 clean_fast_global_{0};
+    u32 clean_fast_texel_{0};
+    u32 clean_fast_gen_{1};
     CleanEpochState clean_epochs_{};
 
     static constexpr size_t CleanBucketIndex(VAddr addr) noexcept {
         return (addr >> kCleanEpochShift) & (kCleanEpochBuckets - 1);
+    }
+
+    u64 ReadCleanGlobalEpoch() const noexcept {
+        const u64 gs = clean_epochs_.global_state.load(std::memory_order_acquire);
+        return (gs & 0xFFFFULL) == 0 ? (gs >> 16) : 0;
     }
 
     static u64 ReadBucketSpanEpoch(const CleanEpochBucket* buckets, size_t num_buckets, u64 b0,
@@ -313,17 +323,24 @@ private:
         CleanEpochState& state;
         Span<kCleanEpochBuckets> fine_span{};
         Span<kCleanSuperBuckets> super_span{};
+        bool active{false};
 
         CleanMutationGuard(CleanEpochState& s, VAddr addr, u64 size) noexcept : state{s} {
             if (size == 0) {
                 return;
             }
+            active = true;
+            state.global_state.fetch_add((u64{1} << 16) + 1ULL, std::memory_order_acq_rel);
             fine_span.Begin(state.fine, addr, size, kCleanEpochShift);
             super_span.Begin(state.super, addr, size, kCleanSuperShift);
         }
         ~CleanMutationGuard() noexcept {
+            if (!active) {
+                return;
+            }
             fine_span.End(state.fine);
             super_span.End(state.super);
+            state.global_state.fetch_add((u64{1} << 16) - 1ULL, std::memory_order_release);
         }
     };
 

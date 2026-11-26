@@ -421,6 +421,23 @@ private:
     VertexInputs<vk::DeviceSize> vbuffer_offsets_;
     VertexInputs<vk::DeviceSize> vbuffer_sizes_;
     VertexInputs<vk::DeviceSize> vbuffer_strides_;
+    struct VtxBufferRange {
+        VAddr base_address;
+        VAddr end_address;
+        const VideoCore::Buffer* buffer;
+        u64 offset;
+
+        [[nodiscard]] size_t GetSize() const noexcept {
+            return end_address - base_address;
+        }
+    };
+    VertexInputs<AmdGpu::Buffer> vtx_guest_buffers_;
+    VertexInputs<VtxBufferRange> vtx_ranges_;
+    VertexInputs<u32> vtx_attr_sizes_;
+    VertexInputs<vk::Buffer> vtx_host_buffers_;
+    VertexInputs<vk::DeviceSize> vtx_host_offsets_;
+    VertexInputs<vk::DeviceSize> vtx_host_sizes_;
+    VertexInputs<vk::DeviceSize> vtx_host_strides_;
     u64 vbuffer_tick_{};
     u64 vbuffer_foreign_gen_{};
     bool vbuffer_valid_{};
@@ -620,6 +637,18 @@ private:
     std::array<MappedCacheEntry, kMappedCacheSize> mapped_gpu_cache_{};
     u64 mapped_gpu_gen_{~u64{0}};
     u32 mapped_gpu_last_{0};
+    static constexpr size_t kFlatbufMemoSlots = 16;
+    static constexpr u32 kFlatbufMemoMaxBytes = 512;
+    struct FlatbufMemoEntry {
+        u64 hash{};
+        u64 tick{};
+        u64 wrap_epoch{};
+        u64 offset{};
+        u32 size{};
+        u32 align{};
+        std::array<u8, kFlatbufMemoMaxBytes> data{};
+    };
+    std::array<FlatbufMemoEntry, kFlatbufMemoSlots> flatbuf_memo_{};
     bool needs_barrier{};
 };
 
