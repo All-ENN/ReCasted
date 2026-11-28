@@ -1820,6 +1820,7 @@ void Rasterizer::OnFence() {
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
         if (cp_async_sync_fence_) {
             RunOnCacheThreadSync([this] { texture_cache.ProcessDownloadImages(); });
+            front_pending_dma_copy_ = false;
             return;
         }
         cp_stage_stream_->BeginPacket(CpStageOp::OnFence, 0);
@@ -4511,7 +4512,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
             RunOnCacheThreadSync([&] { CopyBuffer(dst, src, num_bytes, dst_gds, src_gds); });
             return;
         }
-        if (!src_gds) {
+        if (!src_gds || !dst_gds) {
             front_pending_dma_copy_ = true;
         }
         u8* out = cp_stage_stream_->BeginPacket(CpStageOp::DmaCopyBuffer, sizeof(CpDmaCopyPayload));
@@ -5174,7 +5175,8 @@ void Rasterizer::WaitCacheIdle() {
 }
 
 void Rasterizer::OnBeforeCpWrite() {
-    if (front_pending_dma_copy_ && cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
+    if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast() &&
+        (front_pending_dma_copy_ || !cp_async_sync_fence_)) {
         DropCopyHold(hold_drops_wait_);
         cp_stage_stream_->WaitDrained();
         front_pending_dma_copy_ = false;

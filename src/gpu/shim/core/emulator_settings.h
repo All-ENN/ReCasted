@@ -129,7 +129,7 @@ public:
             static_cast<u32>(std::clamp(Number("RC_CP_ASYNC_SPIN_US", "BB_CP_ASYNC_SPIN_US", 150), 0L, 2000L));
         return value;
     }
-    bool IsCpAsyncSyncFence() { static const auto value = Flag("RC_CP_ASYNC_SYNC_FENCE", "BB_CP_ASYNC_SYNC_FENCE", false); return value; }
+    bool IsCpAsyncSyncFence() { static const auto value = Flag("RC_CP_ASYNC_SYNC_FENCE", "BB_CP_ASYNC_SYNC_FENCE", true); return value; }
     bool IsOneThreadPerCore() { return false; }
     bool IsVertexLayoutMemo() { return true; }
     bool IsCoveredRangeSkip() { return true; }

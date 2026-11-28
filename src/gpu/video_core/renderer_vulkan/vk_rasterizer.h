@@ -763,7 +763,7 @@ private:
     void FinishOnCacheThread();
 
     bool cp_async_{false};
-    bool cp_async_sync_fence_{false};
+    bool cp_async_sync_fence_{true};
     bool front_pending_dma_copy_{false};
     std::unique_ptr<VideoCore::FrontStreamBuffer> front_stream_buffer_;
 
