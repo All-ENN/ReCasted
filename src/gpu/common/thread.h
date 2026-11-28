@@ -34,6 +34,23 @@ bool SetCurrentThreadAffinityMask(u64 mask);
 /// every mask below reads 0 and the walk does nothing.
 void SetCoreReservationEnabled(bool enabled);
 
+/// Enables preferring performant P-cores on hybrid CPUs (e.g., avoiding Win10 E-core drift).
+void SetPreferPCoresEnabled(bool enabled);
+
+/// On Windows hybrid CPUs with >= 6 P-cores, pins the process to P-cores. No-op elsewhere.
+void ApplyPreferPCoresProcessAffinity();
+
+/// Mask of performant P-cores when hybrid P-core preference applies (>= 3 P-cores), or 0.
+u64 GetPreferredRenderCoreMask();
+
+/// Mask for render worker threads (preferring P-cores on hybrid CPUs, excluding reserved core),
+/// or 0 when unrestricted.
+u64 GetWorkerThreadAffinityMask();
+
+/// Mask for guest threads (preferring P-cores on >= 6 P-core hybrid CPUs, excluding reserved core),
+/// or 0 when unrestricted.
+u64 GetGuestThreadAffinityMask();
+
 /// Both logical CPUs of the physical core reserved for the GPU command thread, or 0.
 u64 GetReservedCoreMask();
 

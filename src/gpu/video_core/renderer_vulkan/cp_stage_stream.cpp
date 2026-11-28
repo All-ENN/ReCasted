@@ -215,8 +215,8 @@ void CpStageStream::DrainCacheCommands() {
 
 void CpStageStream::WorkerLoop(std::stop_token stoken) {
     Common::SetCurrentThreadName("rcgpu:CacheWorker");
-    if (const u64 strip_mask = Common::GetExclusionStripMask(); strip_mask != 0) {
-        Common::SetCurrentThreadAffinityMask(~strip_mask);
+    if (const u64 allowed = Common::GetWorkerThreadAffinityMask(); allowed != 0) {
+        Common::SetCurrentThreadAffinityMask(allowed);
     }
     VideoCore::RegionLock::default_spin_rounds = EmulatorSettings.GetTrackerLockSpinRounds();
     VideoCore::RegionLock::is_gpu_thread = true;

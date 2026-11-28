@@ -496,6 +496,8 @@ int rcgpu_init(const RcGpuConfig* config) {
     VideoCore::LoadRenderDoc();
     VideoCore::SetOutputDir(config->user_dir ? config->user_dir : "user/captures", "capture");
     Core::Emulator::FillElfInfo(*config);
+    Common::SetPreferPCoresEnabled(EmulatorSettings.IsPreferPCores());
+    Common::ApplyPreferPCoresProcessAffinity();
     const std::string title = config->title ? config->title : "Ratchet & Clank";
     const s32 width = config->width ? config->width : 1280;
     const s32 height = config->height ? config->height : 720;

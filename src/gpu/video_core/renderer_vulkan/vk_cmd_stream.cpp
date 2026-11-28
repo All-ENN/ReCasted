@@ -1428,6 +1428,9 @@ void VkCmdStream::ExecutePacket(const VkCmdHeader* header, const u8* payload) {
 
 void VkCmdStream::WorkerLoop(std::stop_token stoken) {
     Common::SetCurrentThreadName("rcgpu:VkBackend");
+    if (const u64 allowed = Common::GetWorkerThreadAffinityMask(); allowed != 0) {
+        Common::SetCurrentThreadAffinityMask(allowed);
+    }
     const auto spin_duration = std::chrono::microseconds(spin_us_);
     u64 at = 0;
 

@@ -244,6 +244,7 @@ Liverpool::Liverpool() {
     occlude_all_ = EmulatorSettings.IsOccludeAll();
     reg_run_ = EmulatorSettings.IsParserRegRun();
     Common::SetCoreReservationEnabled(EmulatorSettings.IsGpuThreadCoreReserve());
+    Common::SetPreferPCoresEnabled(EmulatorSettings.IsPreferPCores());
     process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
 }
 
@@ -304,6 +305,8 @@ void Liverpool::Process(std::stop_token stoken) {
         Common::SetCurrentThreadAffinityMask(reserved_mask);
         Common::ExcludeReservedCoresFromAllOtherThreads();
         Common::StartPeriodicAffinityRewalk();
+    } else if (const u64 pcores = Common::GetPreferredRenderCoreMask()) {
+        Common::SetCurrentThreadAffinityMask(pcores);
     }
     VideoCore::RegionLock::default_spin_rounds = EmulatorSettings.GetTrackerLockSpinRounds();
     Core::MemoryManager::RegisterGpuThread();
@@ -315,8 +318,7 @@ void Liverpool::Process(std::stop_token stoken) {
 
     const u64 tsc_hz = Common::EstimateRDTSCFrequency();
     const s64 spin_cfg_us = EmulatorSettings.GetCpIdleSpinUs();
-    const u64 spin_us = spin_cfg_us >= 0 ? static_cast<u64>(spin_cfg_us)
-                                         : (reserved_mask != 0 ? 2000ULL : 50ULL);
+    const u64 spin_us = spin_cfg_us > 0 ? static_cast<u64>(spin_cfg_us) : 0ULL;
     const u64 idle_spin_ticks = spin_us * tsc_hz / 1'000'000ULL;
 
     while (!stoken.stop_requested()) {

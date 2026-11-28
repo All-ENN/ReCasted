@@ -117,16 +117,17 @@ public:
     bool IsGatherInputMemo() { return true; }
     u32 GetTrackerLockSpinRounds() { static const auto value = u32(Number("RC_TRACKER_SPIN", "BB_TRACKER_SPIN", 32)); return value; }
     bool IsGpuThreadCoreReserve() { static const auto value = Flag("RC_GPU_THREAD_CORE_RESERVE", "BB_GPU_THREAD_CORE_RESERVE", true); return value; }
+    bool IsPreferPCores() { static const auto value = Flag("RC_PREFER_P_CORES", "BB_PREFER_P_CORES", true); return value; }
     bool IsVkBackendEnabled() { static const auto value = Flag("RC_VK_BACKEND", "BB_VK_BACKEND", true); return value; }
     u32 GetVkBackendSpinUs() {
         static const auto value =
-            static_cast<u32>(std::clamp(Number("RC_VK_BACKEND_SPIN_US", "BB_VK_BACKEND_SPIN_US", 150), 0L, 2000L));
+            static_cast<u32>(std::clamp(Number("RC_VK_BACKEND_SPIN_US", "BB_VK_BACKEND_SPIN_US", 0), 0L, 2000L));
         return value;
     }
     bool IsCpAsyncEnabled() { static const auto value = Flag("RC_CP_ASYNC", "BB_CP_ASYNC", true); return value; }
     u32 GetCpAsyncSpinUs() {
         static const auto value =
-            static_cast<u32>(std::clamp(Number("RC_CP_ASYNC_SPIN_US", "BB_CP_ASYNC_SPIN_US", 150), 0L, 2000L));
+            static_cast<u32>(std::clamp(Number("RC_CP_ASYNC_SPIN_US", "BB_CP_ASYNC_SPIN_US", 0), 0L, 2000L));
         return value;
     }
     bool IsCpAsyncSyncFence() { static const auto value = Flag("RC_CP_ASYNC_SYNC_FENCE", "BB_CP_ASYNC_SYNC_FENCE", true); return value; }
@@ -175,7 +176,7 @@ public:
     u32 GetStreamCopyIdleUs() { static const auto value = u32(Number("RC_STREAM_COPY_IDLE_US", "BB_STREAM_COPY_IDLE_US", 20)); return value; }
     u32 GetStreamCopyLaneThreads() { static const auto value = u32(Number("RC_STREAM_COPY_LANE_THREADS", "BB_STREAM_COPY_LANE_THREADS", 1)); return value; }
     u32 GetStreamCopySpinRounds() { static const auto value = u32(Number("RC_STREAM_COPY_SPIN_ROUNDS", "BB_STREAM_COPY_SPIN_ROUNDS", 4)); return value; }
-    s64 GetCpIdleSpinUs() { static const auto value = s64(Number("RC_CP_SPIN_US", "BB_CP_SPIN_US", -1)); return value; }
+    s64 GetCpIdleSpinUs() { static const auto value = s64(Number("RC_CP_SPIN_US", "BB_CP_SPIN_US", 0)); return value; }
     bool IsTextureInvalidateFilter() { return true; }
     bool IsRtStateStamp() { return true; }
     bool IsPushVpMemo() { return true; }
