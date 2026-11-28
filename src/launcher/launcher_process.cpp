@@ -6,6 +6,10 @@
 #include <cstring>
 
 #if defined(_WIN32)
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0601
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
@@ -14,6 +18,8 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <errno.h>
 #endif
 
 namespace rc {
@@ -194,67 +200,108 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     return ss.str();
 }
 
-bool ProcessManager::IsRunning() {
-    if (!is_running_.load()) return false;
-
+bool ProcessManager::CheckProcessExitedLocked() {
 #if defined(_WIN32)
-    if (process_handle_ != nullptr) {
-        DWORD exit_code = 0;
-        if (GetExitCodeProcess((HANDLE)process_handle_, &exit_code)) {
-            if (exit_code != STILL_ACTIVE) {
-                is_running_.store(false);
-                return false;
-            }
-            return true;
-        }
-    }
-#else
-    if (child_pid_ > 0) {
-        int status = 0;
-        pid_t res = waitpid(child_pid_, &status, WNOHANG);
-        if (res == child_pid_ || res == -1) {
-            is_running_.store(false);
-            child_pid_ = -1;
-            return false;
-        }
+    if (process_handle_ == nullptr) {
         return true;
     }
+    return WaitForSingleObject((HANDLE)process_handle_, 0) == WAIT_OBJECT_0;
+#else
+    if (child_pid_ <= 0) {
+        return true;
+    }
+    int status = 0;
+    pid_t res = waitpid(child_pid_, &status, WNOHANG);
+    if (res == child_pid_ || (res == -1 && errno == ECHILD)) {
+        child_pid_ = -1;
+        return true;
+    }
+    return false;
 #endif
-
-    return is_running_.load();
 }
 
-void ProcessManager::Terminate() {
-    bool was_running = is_running_.exchange(false);
+void ProcessManager::CleanupHandlesLocked() {
+    // Signal reader thread first and join before closing the read end of the pipe;
+    // closing a handle/fd while ReadFile()/read() is active causes hangs and handle races.
+    stop_reader_.store(true);
+    if (reader_thread_.joinable()) {
+        reader_thread_.join();
+    }
 
 #if defined(_WIN32)
-    if (process_handle_ != nullptr) {
-        TerminateProcess((HANDLE)process_handle_, 1);
-        CloseHandle((HANDLE)process_handle_);
-        process_handle_ = nullptr;
-    }
     if (stdout_read_handle_ != nullptr) {
         CloseHandle((HANDLE)stdout_read_handle_);
         stdout_read_handle_ = nullptr;
     }
-#else
-    if (child_pid_ > 0) {
-        kill(child_pid_, SIGTERM);
-        usleep(50000);
-        kill(child_pid_, SIGKILL);
-        int status = 0;
-        waitpid(child_pid_, &status, WNOHANG);
-        child_pid_ = -1;
+    if (process_handle_ != nullptr) {
+        CloseHandle((HANDLE)process_handle_);
+        process_handle_ = nullptr;
     }
+    if (job_handle_ != nullptr) {
+        CloseHandle((HANDLE)job_handle_);
+        job_handle_ = nullptr;
+    }
+#else
     if (stdout_pipe_fd_ >= 0) {
         close(stdout_pipe_fd_);
         stdout_pipe_fd_ = -1;
     }
+    child_pid_ = -1;
+#endif
+}
+
+bool ProcessManager::IsRunning() {
+    std::lock_guard<std::mutex> lock(proc_mutex_);
+    if (!is_running_.load()) return false;
+
+    if (CheckProcessExitedLocked()) {
+        CleanupHandlesLocked();
+        is_running_.store(false);
+        return false;
+    }
+    return true;
+}
+
+void ProcessManager::Terminate() {
+    bool was_running = false;
+    {
+        std::lock_guard<std::mutex> lock(proc_mutex_);
+        was_running = is_running_.exchange(false);
+
+#if defined(_WIN32)
+        if (job_handle_ != nullptr) {
+            TerminateJobObject((HANDLE)job_handle_, 1);
+        }
+        if (process_handle_ != nullptr) {
+            TerminateProcess((HANDLE)process_handle_, 1);
+            WaitForSingleObject((HANDLE)process_handle_, 3000);
+        }
+#else
+        if (child_pid_ > 0) {
+            kill(-child_pid_, SIGTERM);
+            bool exited = false;
+            for (int i = 0; i < 20; ++i) {
+                int status = 0;
+                pid_t res = waitpid(child_pid_, &status, WNOHANG);
+                if (res == child_pid_ || (res == -1 && errno == ECHILD)) {
+                    exited = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            // Kill the entire process group (including any sh -c / child processes) before final reap
+            kill(-child_pid_, SIGKILL);
+            if (!exited) {
+                int status = 0;
+                while (waitpid(child_pid_, &status, 0) < 0 && errno == EINTR) {}
+            }
+            child_pid_ = -1;
+        }
 #endif
 
-    if (reader_thread_.joinable()) {
-        reader_thread_.join();
+        CleanupHandlesLocked();
     }
+
     if (was_running) {
         AppendLog("[Launcher] Process terminated.");
     }
@@ -288,27 +335,48 @@ void ProcessManager::AppendLogs(const std::vector<std::string>& lines) {
     }
 }
 
-void ProcessManager::ReadPipeLoop() {
+static void FlushPipeBytes(
+    const char* data,
+    size_t len,
+    std::string& current_line,
+    std::vector<std::string>& batch)
+{
+    for (size_t i = 0; i < len; ++i) {
+        if (data[i] == '\n' || data[i] == '\r') {
+            if (!current_line.empty()) {
+                batch.push_back(std::move(current_line));
+                current_line.clear();
+            }
+        } else {
+            current_line += data[i];
+        }
+    }
+}
+
+#if defined(_WIN32)
+void ProcessManager::ReadPipeLoop(void* pipe_handle) {
+    HANDLE read_h = (HANDLE)pipe_handle;
     char buffer[65536];
     std::string current_line;
     std::vector<std::string> batch;
 
-#if defined(_WIN32)
-    HANDLE read_h = (HANDLE)stdout_read_handle_;
-    DWORD bytes_read = 0;
-    while (is_running_.load() && read_h != nullptr) {
-        if (ReadFile(read_h, buffer, sizeof(buffer) - 1, &bytes_read, NULL) && bytes_read > 0) {
-            buffer[bytes_read] = '\0';
-            for (DWORD i = 0; i < bytes_read; ++i) {
-                if (buffer[i] == '\n' || buffer[i] == '\r') {
-                    if (!current_line.empty()) {
-                        batch.push_back(std::move(current_line));
-                        current_line.clear();
-                    }
-                } else {
-                    current_line += buffer[i];
-                }
+    while (read_h != nullptr) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(read_h, NULL, 0, NULL, &avail, NULL)) {
+            break; // Write end closed and pipe drained
+        }
+        if (avail == 0) {
+            if (stop_reader_.load()) {
+                break;
             }
+            Sleep(15);
+            continue;
+        }
+
+        DWORD to_read = avail < (sizeof(buffer) - 1) ? avail : static_cast<DWORD>(sizeof(buffer) - 1);
+        DWORD bytes_read = 0;
+        if (ReadFile(read_h, buffer, to_read, &bytes_read, NULL) && bytes_read > 0) {
+            FlushPipeBytes(buffer, static_cast<size_t>(bytes_read), current_line, batch);
             if (!batch.empty()) {
                 AppendLogs(batch);
                 batch.clear();
@@ -317,31 +385,6 @@ void ProcessManager::ReadPipeLoop() {
             break;
         }
     }
-#else
-    int fd = stdout_pipe_fd_;
-    while (is_running_.load() && fd >= 0) {
-        ssize_t bytes_read = read(fd, buffer, sizeof(buffer) - 1);
-        if (bytes_read > 0) {
-            buffer[bytes_read] = '\0';
-            for (ssize_t i = 0; i < bytes_read; ++i) {
-                if (buffer[i] == '\n' || buffer[i] == '\r') {
-                    if (!current_line.empty()) {
-                        batch.push_back(std::move(current_line));
-                        current_line.clear();
-                    }
-                } else {
-                    current_line += buffer[i];
-                }
-            }
-            if (!batch.empty()) {
-                AppendLogs(batch);
-                batch.clear();
-            }
-        } else {
-            break;
-        }
-    }
-#endif
 
     if (!current_line.empty()) {
         batch.push_back(std::move(current_line));
@@ -349,22 +392,75 @@ void ProcessManager::ReadPipeLoop() {
     if (!batch.empty()) {
         AppendLogs(batch);
     }
-    is_running_.store(false);
 }
+#else
+void ProcessManager::ReadPipeLoop(int fd) {
+    char buffer[65536];
+    std::string current_line;
+    std::vector<std::string> batch;
+
+    while (fd >= 0) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int pr = poll(&pfd, 1, 50);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (stop_reader_.load()) break;
+                continue;
+            }
+            break;
+        }
+        if (pr == 0) {
+            if (stop_reader_.load()) break;
+            continue;
+        }
+
+        if (pfd.revents & POLLIN) {
+            ssize_t bytes_read = read(fd, buffer, sizeof(buffer) - 1);
+            if (bytes_read > 0) {
+                FlushPipeBytes(buffer, static_cast<size_t>(bytes_read), current_line, batch);
+                if (!batch.empty()) {
+                    AppendLogs(batch);
+                    batch.clear();
+                }
+                continue;
+            }
+            if (bytes_read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                if (stop_reader_.load()) break;
+                continue;
+            }
+            break; // EOF (0) or fatal error
+        }
+
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            break;
+        }
+    }
+
+    if (!current_line.empty()) {
+        batch.push_back(std::move(current_line));
+    }
+    if (!batch.empty()) {
+        AppendLogs(batch);
+    }
+}
+#endif
 
 bool ProcessManager::Launch(
     const LauncherConfig& config,
     const std::filesystem::path& base_dir,
     std::string* error_msg)
 {
-    if (IsRunning()) {
+    std::lock_guard<std::mutex> lock(proc_mutex_);
+    if (is_running_.load() && !CheckProcessExitedLocked()) {
         if (error_msg) *error_msg = "Process is already running.";
         return false;
     }
-
-    if (reader_thread_.joinable()) {
-        reader_thread_.join();
-    }
+    CleanupHandlesLocked();
+    is_running_.store(false);
 
     // Ensure portable 'user' directory exists to prevent shadPS4 fallback to %APPDATA%
     // which can fail on systems with non-ASCII / localized username paths.
@@ -422,13 +518,48 @@ bool ProcessManager::Launch(
     }
     SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOA si;
+    // Job object ensures Stop Game kills child processes too (e.g. cmd.exe /c custom commands)
+    HANDLE h_job = CreateJobObjectA(NULL, NULL);
+    if (h_job != NULL) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+            CloseHandle(h_job);
+            h_job = NULL;
+        }
+    }
+
+    STARTUPINFOEXA siex;
+    ZeroMemory(&siex, sizeof(siex));
+    siex.StartupInfo.cb = sizeof(STARTUPINFOEXA);
+    siex.StartupInfo.hStdOutput = h_write;
+    siex.StartupInfo.hStdError = h_write;
+    siex.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+
+    // Must remain alive and pointer-aligned until DeleteProcThreadAttributeList() after CreateProcessA.
+    HANDLE inherit_handles[1] = { h_write };
+    std::vector<ULONG_PTR> attr_buf;
+    bool has_attr_list = false;
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    if (attr_size > 0) {
+        attr_buf.resize((attr_size + sizeof(ULONG_PTR) - 1) / sizeof(ULONG_PTR));
+        LPPROC_THREAD_ATTRIBUTE_LIST attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+        if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+            if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                          inherit_handles, sizeof(inherit_handles), NULL, NULL)) {
+                siex.lpAttributeList = attr_list;
+                has_attr_list = true;
+            } else {
+                DeleteProcThreadAttributeList(attr_list);
+            }
+        }
+    }
+    if (!has_attr_list) {
+        siex.StartupInfo.cb = sizeof(STARTUPINFOA);
+    }
+
     PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.hStdOutput = h_write;
-    si.hStdError = h_write;
-    si.dwFlags |= STARTF_USESTDHANDLES;
     ZeroMemory(&pi, sizeof(pi));
 
     // Resolve binary path
@@ -439,35 +570,65 @@ bool ProcessManager::Launch(
     }
 
     std::string full_cmd;
-    if (config.manual_override.enabled && !config.manual_override.custom_command.empty()) {
+    if (use_custom_cmd) {
         full_cmd = "cmd.exe /c " + config.manual_override.custom_command;
     } else {
         std::string game_arg = config.game_path;
         for (char& c : game_arg) if (c == '/') c = '\\';
         std::string patch_path = "patches";
-    std::string patches_arg = config.graphics.use_binary_patches ? ("--patches " + patch_path) : "--no-patches";
-        full_cmd = bin_path.string() + " gamecore.so --app0 \"" + game_arg + "\" --content-profile content.bin " + patches_arg + " --user user --timeout 0";
+        std::string patches_arg = config.graphics.use_binary_patches ? ("--patches " + patch_path) : "--no-patches";
+        full_cmd = "\"" + bin_path.string() + "\" gamecore.so --app0 \"" + game_arg + "\" --content-profile content.bin " + patches_arg + " --user user --timeout 0";
     }
-
-    char cmd_buf[4096];
-    strncpy(cmd_buf, full_cmd.c_str(), sizeof(cmd_buf) - 1);
-    cmd_buf[sizeof(cmd_buf) - 1] = '\0';
 
     // Match run.bat (NORMAL_PRIORITY_CLASS) so busy-wait guest/CP loops do not starve
     // DWM, GPU driver workers, audio threads, or the launcher pipe reader.
-    DWORD creation_flags = 0;
-    if (!CreateProcessA(NULL, cmd_buf, NULL, NULL, TRUE, creation_flags, NULL, base_dir.string().c_str(), &si, &pi)) {
+    // CREATE_NO_WINDOW prevents an extra console window and prevents AttachConsole from
+    // detaching rcps4-probe.exe stdout/stderr away from the launcher pipe.
+    DWORD creation_flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    if (has_attr_list) {
+        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
+
+    BOOL created = CreateProcessA(
+        NULL,
+        full_cmd.data(),
+        NULL,
+        NULL,
+        TRUE,
+        creation_flags,
+        NULL,
+        base_dir.string().c_str(),
+        &siex.StartupInfo,
+        &pi);
+
+    if (has_attr_list) {
+        DeleteProcThreadAttributeList(siex.lpAttributeList);
+    }
+    CloseHandle(h_write); // parent doesn't write
+
+    if (!created) {
+        DWORD err_code = GetLastError();
         CloseHandle(h_read);
-        CloseHandle(h_write);
-        if (error_msg) *error_msg = "CreateProcess failed (error " + std::to_string(GetLastError()) + ")";
+        if (h_job != NULL) CloseHandle(h_job);
+        if (error_msg) *error_msg = "CreateProcess failed (error " + std::to_string(err_code) + ")";
         return false;
     }
 
-    CloseHandle(h_write); // parent doesn't write
-    process_handle_ = (void*)pi.hProcess;
-    stdout_read_handle_ = (void*)h_read;
+    if (h_job != NULL) {
+        if (!AssignProcessToJobObject(h_job, pi.hProcess)) {
+            CloseHandle(h_job);
+            h_job = NULL;
+        }
+    }
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
+
+    process_handle_ = (void*)pi.hProcess;
+    job_handle_ = (void*)h_job;
+    stdout_read_handle_ = (void*)h_read;
+    stop_reader_.store(false);
     is_running_.store(true);
+    reader_thread_ = std::thread(&ProcessManager::ReadPipeLoop, this, (void*)h_read);
 
 #else
     // Linux implementation
@@ -479,6 +640,10 @@ bool ProcessManager::Launch(
 #if defined(F_SETPIPE_SZ)
     fcntl(pipe_fds[0], F_SETPIPE_SZ, 1048576);
 #endif
+    int fd_flags = fcntl(pipe_fds[0], F_GETFL, 0);
+    if (fd_flags >= 0) {
+        fcntl(pipe_fds[0], F_SETFL, fd_flags | O_NONBLOCK);
+    }
 
     // Resolve binary path
     std::string bin_name = GetDefaultBinaryName(false);
@@ -496,7 +661,8 @@ bool ProcessManager::Launch(
     }
 
     if (pid == 0) {
-        // Child
+        // Child: place into its own process group so Terminate() kills the full tree
+        setpgid(0, 0);
         close(pipe_fds[0]);
         dup2(pipe_fds[1], STDOUT_FILENO);
         dup2(pipe_fds[1], STDERR_FILENO);
@@ -525,7 +691,7 @@ bool ProcessManager::Launch(
             std::cerr << "Failed to chdir\n";
         }
 
-        if (config.manual_override.enabled && !config.manual_override.custom_command.empty()) {
+        if (use_custom_cmd) {
             execl("/bin/sh", "sh", "-c", config.manual_override.custom_command.c_str(), NULL);
             std::cerr << "Failed to exec custom command via /bin/sh: " << config.manual_override.custom_command << "\n";
             _exit(127);
@@ -559,13 +725,15 @@ bool ProcessManager::Launch(
     }
 
     // Parent
+    setpgid(pid, pid);
     close(pipe_fds[1]);
     child_pid_ = pid;
     stdout_pipe_fd_ = pipe_fds[0];
+    stop_reader_.store(false);
     is_running_.store(true);
+    reader_thread_ = std::thread(&ProcessManager::ReadPipeLoop, this, pipe_fds[0]);
 #endif
 
-    reader_thread_ = std::thread(&ProcessManager::ReadPipeLoop, this);
     return true;
 }
 

@@ -40,19 +40,25 @@ public:
 
 private:
     std::atomic<bool> is_running_{false};
+    std::atomic<bool> stop_reader_{false};
+    std::mutex proc_mutex_;
     std::mutex log_mutex_;
     std::vector<std::string> logs_;
     std::thread reader_thread_;
 
 #if defined(_WIN32)
     void* process_handle_{nullptr};
+    void* job_handle_{nullptr};
     void* stdout_read_handle_{nullptr};
+    void ReadPipeLoop(void* pipe_handle);
 #else
     pid_t child_pid_{-1};
     int stdout_pipe_fd_{-1};
+    void ReadPipeLoop(int fd);
 #endif
 
-    void ReadPipeLoop();
+    bool CheckProcessExitedLocked();
+    void CleanupHandlesLocked();
 };
 
 } // namespace rc
