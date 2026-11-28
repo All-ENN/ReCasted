@@ -101,6 +101,7 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
         batch_start = batch_end;
     }
 
+    buffer_cache.SetWriteSourceDebug(5, info.pgm_hash);
     for (u32 i = 0; i < cs_program.dim_x; i++) {
         const auto& [dst_idx, src_idx, end] = ctl_buf[i];
         const VAddr dst_addr = dst_buf_sharp.base_address + (dst_idx * buf_stride);

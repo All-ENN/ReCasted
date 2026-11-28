@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -235,6 +237,106 @@ private:
     std::size_t wait_cursor{};
     u64 wait_bound{};
     u64 wrap_epoch_{1};
+};
+
+/// Chunked lock-free staging ring owned by CP-Front for pre-copying small read-only buffers.
+/// CP-Front bumps chunk_cursor_ sequentially with zero atomics per allocation; chunk retirement
+/// is tracked per 16 MiB chunk by CP-Cache on Scheduler flushes.
+class FrontStreamBuffer : public Buffer {
+public:
+    static constexpr u64 kChunkCount = 16;
+    static constexpr u64 kChunkSize = 16_MB;
+    static constexpr u64 kTotalSize = kChunkCount * kChunkSize;
+
+    struct Allocation {
+        u8* dst;
+        u64 offset;
+        u64 chunk_seq;
+    };
+
+    explicit FrontStreamBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler);
+
+    [[nodiscard]] u64 UniformAlignment() const noexcept {
+        return min_align_;
+    }
+
+    [[nodiscard]] bool TryReserveFast(u64 size, u64 alignment, Allocation& out) noexcept {
+        const u64 align = alignment > min_align_ ? alignment : min_align_;
+        const u64 aligned = (chunk_cursor_ + align - 1) & ~(align - 1);
+        if (aligned + size <= kChunkSize) [[likely]] {
+            chunk_cursor_ = aligned + size;
+            const u64 offset = chunk_base_ + aligned;
+            out = {mapped_data.data() + offset, offset, active_chunk_seq_};
+            return true;
+        }
+        return false;
+    }
+
+    void AdvanceAndReserve(u64 size, u64 alignment, Allocation& out,
+                           void (*before_wait_cb)(void*), void (*seal_cb)(void*, u64),
+                           void (*wake_cache_cb)(void*), void* ctx);
+
+    void Reserve(u64 size, u64 alignment, Allocation& out, void (*before_wait_cb)(void*),
+                 void (*seal_cb)(void*, u64), void (*wake_cache_cb)(void*), void* ctx) {
+        if (TryReserveFast(size, alignment, out)) [[likely]] {
+            return;
+        }
+        AdvanceAndReserve(size, alignment, out, before_wait_cb, seal_cb, wake_cache_cb, ctx);
+    }
+
+    void FlushPendingNonCoherent() {
+        if (!is_coherent && chunk_cursor_ > dirty_start_) {
+            Flush(chunk_base_ + dirty_start_, chunk_cursor_ - dirty_start_);
+            dirty_start_ = chunk_cursor_;
+        }
+    }
+
+    [[nodiscard]] u64 ActiveChunkSeq() const noexcept {
+        return active_chunk_seq_;
+    }
+
+    // --- CP-Cache side ---
+    void MarkChunkSealed(u64 closed_seq) noexcept {
+        if (closed_seq + 1 > cache_sealed_next_seq_) {
+            cache_sealed_next_seq_ = closed_seq + 1;
+        }
+    }
+
+    void RetireSealedChunksOnFlush(u64 signal_tick) noexcept {
+        const u64 end_seq = cache_sealed_next_seq_;
+        while (cache_retired_seq_ < end_seq) {
+            const u64 s = cache_retired_seq_;
+            const u64 slot = s & (kChunkCount - 1);
+            chunk_gpu_tick_[slot].store(signal_tick, std::memory_order_release);
+            chunk_done_seq_[slot].store(s + 1, std::memory_order_release);
+            chunk_done_seq_[slot].notify_all();
+            ++cache_retired_seq_;
+        }
+    }
+
+    [[nodiscard]] bool ShouldFlushForWaiter() const noexcept {
+        return chunk_flush_hint_seq_.load(std::memory_order_acquire) > cache_retired_seq_ &&
+               cache_sealed_next_seq_ > cache_retired_seq_;
+    }
+
+private:
+    Vulkan::Scheduler& scheduler_;
+    u64 min_align_{64};
+
+    // CP-Front exclusive state
+    u64 active_chunk_seq_{0};
+    u64 chunk_base_{0};
+    u64 chunk_cursor_{0};
+    u64 dirty_start_{0};
+
+    // CP-Cache exclusive state
+    u64 cache_sealed_next_seq_{0};
+    u64 cache_retired_seq_{0};
+
+    // Cross-thread chunk retirement state
+    std::array<std::atomic<u64>, kChunkCount> chunk_gpu_tick_{};
+    std::array<std::atomic<u64>, kChunkCount> chunk_done_seq_{};
+    std::atomic<u64> chunk_flush_hint_seq_{0};
 };
 
 } // namespace VideoCore

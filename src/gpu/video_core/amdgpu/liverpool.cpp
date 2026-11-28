@@ -18,6 +18,7 @@
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/amdgpu/regs_blocks.h"
 #include "video_core/buffer_cache/region_manager.h"
 #include "video_core/buffer_cache/stream_copy_lane.h"
 #include "video_core/perf_stats.h"
@@ -202,77 +203,14 @@ static void StoreRegBlock(void* dst, const void* src, size_t bytes) {
     }
 }
 
-namespace {
-
-// The register blocks the dynamic-state updaters in vk_rasterizer.cpp read;
-// that file is the source of truth for this table. Every block is a context
-// or uconfig register, so shader and config writes never move the dyn lane.
-struct DynRegBlock {
-    u32 word;
-    u32 count;
-};
-#define DYN_REG_BLOCK(member)                                                                      \
-    DynRegBlock {                                                                                  \
-        static_cast<u32>(offsetof(Regs, member) / sizeof(u32)),                                    \
-            static_cast<u32>(sizeof(Regs::member) / (sizeof(u32)))                                 \
-    }
-constexpr std::array kDynRegBlocks = {
-    DYN_REG_BLOCK(window_scissor),
-    DYN_REG_BLOCK(screen_scissor),
-    DYN_REG_BLOCK(generic_scissor),
-    DYN_REG_BLOCK(window_offset),
-    DYN_REG_BLOCK(polygon_control),
-    DYN_REG_BLOCK(viewport_control),
-    DYN_REG_BLOCK(viewports),
-    DYN_REG_BLOCK(viewport_depths),
-    DYN_REG_BLOCK(viewport_scissors),
-    DYN_REG_BLOCK(clipper_control),
-    DYN_REG_BLOCK(mode_control),
-    DYN_REG_BLOCK(depth_buffer),
-    DYN_REG_BLOCK(depth_control),
-    DYN_REG_BLOCK(depth_render_control),
-    DYN_REG_BLOCK(depth_bounds_min),
-    DYN_REG_BLOCK(depth_bounds_max),
-    DYN_REG_BLOCK(poly_offset),
-    DYN_REG_BLOCK(stencil_control),
-    DYN_REG_BLOCK(stencil_ref_front),
-    DYN_REG_BLOCK(stencil_ref_back),
-    DYN_REG_BLOCK(enable_primitive_restart),
-    DYN_REG_BLOCK(primitive_restart_index),
-    DYN_REG_BLOCK(primitive_type),
-    DYN_REG_BLOCK(line_control),
-    DYN_REG_BLOCK(blend_constants),
-};
-
-// The register blocks the render-target memo and the render-scope cache read.
-// depth_control and color_control are left out on purpose: those consumers
-// compare the bits they read themselves, so a change elsewhere in the two
-// words moves neither cache.
-constexpr std::array kRtRegBlocks = {
-    DYN_REG_BLOCK(color_buffers),         DYN_REG_BLOCK(color_target_mask),
-    DYN_REG_BLOCK(depth_buffer),          DYN_REG_BLOCK(depth_view),
-    DYN_REG_BLOCK(depth_htile_data_base), DYN_REG_BLOCK(depth_render_control),
-    DYN_REG_BLOCK(depth_clear),           DYN_REG_BLOCK(stencil_clear),
-};
-#undef DYN_REG_BLOCK
-consteval bool RegBlocksInRange(const auto& blocks) {
-    for (const auto& block : blocks) {
-        if (block.word < Regs::ContextRegWordOffset || block.word + block.count > Regs::NumRegs) {
-            return false;
-        }
-    }
-    return true;
-}
-static_assert(RegBlocksInRange(kDynRegBlocks));
-static_assert(RegBlocksInRange(kRtRegBlocks));
-
-} // namespace
-
 SHAD_FORCE_INLINE static void CpWriteOrCopy(Vulkan::Rasterizer* rasterizer, void* dst,
                                             const void* src, u64 size) {
     // A CP write lands in guest memory at parse time. On hardware every earlier draw has read
     // its inputs by then; here those reads may still be queued on the copy lanes, and the write
     // may also be a label the guest polls before reusing buffers. Drain first.
+    if (rasterizer) {
+        rasterizer->OnBeforeCpWrite();
+    }
     VideoCore::StreamCopyLane::Instance().DrainProducer();
     if (!rasterizer || !rasterizer->TryCpWriteBacking(std::bit_cast<VAddr>(dst), src, size)) {
         std::memcpy(dst, src, size);
@@ -333,6 +271,12 @@ void Liverpool::WakeVoWaiter() noexcept {
     }
 }
 
+void Liverpool::WaitRasterizerCacheIdle() noexcept {
+    if (rasterizer) {
+        rasterizer->WaitCacheIdle();
+    }
+}
+
 void Liverpool::DrainCommands() {
     // Process incoming commands with high priority
     while (num_commands) {
@@ -362,9 +306,12 @@ void Liverpool::Process(std::stop_token stoken) {
         Common::StartPeriodicAffinityRewalk();
     }
     VideoCore::RegionLock::default_spin_rounds = EmulatorSettings.GetTrackerLockSpinRounds();
-    VideoCore::RegionLock::is_gpu_thread = true;
-    VideoCore::RegionLock::SetGpuThread();
     Core::MemoryManager::RegisterGpuThread();
+    if (!EmulatorSettings.IsCpAsyncEnabled()) {
+        VideoCore::RegionLock::is_gpu_thread = true;
+        VideoCore::RegionLock::SetGpuThread();
+        Core::MemoryManager::RegisterCacheThread();
+    }
 
     const u64 tsc_hz = Common::EstimateRDTSCFrequency();
     const s64 spin_cfg_us = EmulatorSettings.GetCpIdleSpinUs();
@@ -403,8 +350,14 @@ void Liverpool::Process(std::stop_token stoken) {
                                     [this] { return num_commands || num_submits || submit_done; });
                 is_processing = !stoken.stop_requested();
             }
-            VideoCore::g_perf_stats.cp_sleep_ticks.fetch_add(Common::FencedRDTSC() - sleep_t0,
-                                                             std::memory_order_relaxed);
+            const bool rb_pre =
+                VideoCore::g_perf_stats.live_readback_waiters.load(std::memory_order_relaxed) != 0;
+            const u64 sleep_dt = Common::FencedRDTSC() - sleep_t0;
+            VideoCore::g_perf_stats.cp_sleep_ticks.fetch_add(sleep_dt, std::memory_order_relaxed);
+            if (rb_pre) {
+                VideoCore::g_perf_stats.cp_sleep_rb_ticks.fetch_add(sleep_dt,
+                                                                    std::memory_order_relaxed);
+            }
         }
         if (stoken.stop_requested()) {
             break;

@@ -96,14 +96,19 @@ public:
 
     Frame* PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                         VAddr cpu_address);
+    Frame* PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGroup& attribute,
+                            VAddr cpu_address);
 
     Frame* PrepareBlankFrame(bool present_thread);
+    Frame* PrepareBlankFrameImpl(bool present_thread);
 
     void Present(Frame* frame, bool is_reusing_frame = false, bool is_game_frame = true);
     void WaitRendered(const Frame* frame);
     Frame* PrepareLastFrame();
 
 private:
+    template <typename Fn>
+    Frame* DispatchCachePrepare(Fn&& fn);
     Frame* GetRenderFrame();
     void RecreateFrame(Frame* frame, u32 width, u32 height);
     void SetExpectedGameSize(s32 width, s32 height);

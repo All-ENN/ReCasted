@@ -90,14 +90,21 @@ public:
 
     /// Unmarks a range of one region as GPU modified and returns true if no GPU write was marked
     /// in it since GpuWriteSeq returned write_seq.
-    bool TryUnmarkRegionAsGpuModified(VAddr cpu_addr, u64 size, u64 write_seq) noexcept {
+    bool TryUnmarkRegionAsGpuModified(VAddr cpu_addr, u64 size, u64 write_seq,
+                                      bool mark_cpu = false) noexcept {
         auto* manager = top_tier[cpu_addr >> HIGHER_PAGE_BITS];
         const u64 offset = cpu_addr & HIGHER_PAGE_MASK;
         const auto bounds = manager->GetBounds(offset, size);
         manager->Lock(bounds);
         const bool unwritten = manager->GpuWriteSeq(offset, size) == write_seq;
         if (unwritten) {
-            manager->template ChangeRegionState<StateOp::None, StateOp::Clear, false>(offset, size);
+            if (mark_cpu) {
+                manager->template ChangeRegionState<StateOp::Set, StateOp::Clear, false>(offset,
+                                                                                        size);
+            } else {
+                manager->template ChangeRegionState<StateOp::None, StateOp::Clear, false>(offset,
+                                                                                         size);
+            }
         }
         manager->Unlock(bounds);
         return unwritten;
@@ -221,7 +228,7 @@ private:
     std::deque<std::array<RegionManager, MANAGER_POOL_SIZE>> manager_pool;
     std::vector<RegionManager*> free_managers;
     std::array<RegionManager*, NUM_HIGH_PAGES> top_tier{};
-    static constexpr size_t kTopTierCacheSize = 64;
+    static constexpr size_t kTopTierCacheSize = 256;
     struct TopTierCacheEntry {
         u64 page_index{~u64{0}};
         RegionManager* region{nullptr};
@@ -229,7 +236,7 @@ private:
     std::array<TopTierCacheEntry, kTopTierCacheSize> top_tier_gpu_cache_{};
 
     RegionManager* GetRegionFast(u64 page_index) noexcept {
-        if (Core::MemoryManager::OnGpuThreadFast()) [[likely]] {
+        if (Core::MemoryManager::OnCacheThreadFast()) [[likely]] {
             auto& entry = top_tier_gpu_cache_[page_index & (kTopTierCacheSize - 1)];
             if (entry.page_index == page_index) [[likely]] {
                 return entry.region;

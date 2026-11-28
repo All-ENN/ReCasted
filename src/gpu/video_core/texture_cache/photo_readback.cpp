@@ -26,9 +26,11 @@ bool PhotoReadback::Download(Frame& frame) {
     if (!presenter || !liverpool || liverpool->OnGpuThread()) {
         return false;
     }
+    auto& rasterizer = presenter->GetRasterizer();
     bool downloaded = false;
-    liverpool->SendCommand<true>(
-        [&] { downloaded = DownloadOnGpuThread(presenter->GetRasterizer(), frame); });
+    liverpool->SendCommand<true>([&] {
+        rasterizer.RunOnCacheThreadSync([&] { downloaded = DownloadOnGpuThread(rasterizer, frame); });
+    });
     return downloaded;
 }
 

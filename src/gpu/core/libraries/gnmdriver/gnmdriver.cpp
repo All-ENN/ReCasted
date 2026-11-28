@@ -1479,7 +1479,7 @@ s32 PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDoneForWorkload(u64 workload, u32* gp
     liverpool->SubmitGfx(dcb_span, {});
 
     if (!liverpool->IsGpuIdle()) {
-        submission_lock = true;
+        submission_lock = 1;
     }
     liverpool->SubmitDone();
     if (EmulatorSettings.IsSyncSubmit()) {
@@ -2486,7 +2486,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
     if (!liverpool->IsGpuIdle()) {
-        submission_lock = true;
+        submission_lock = 1;
     }
     liverpool->SubmitDone();
     if (EmulatorSettings.IsSyncSubmit()) {

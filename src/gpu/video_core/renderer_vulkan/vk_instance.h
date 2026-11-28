@@ -75,6 +75,22 @@ public:
         return present_queue;
     }
 
+    u32 GetAsyncCopyQueueFamilyIndex() const {
+        return async_copy_queue_family_index;
+    }
+
+    bool HasAsyncCopyQueue() const {
+        return static_cast<bool>(async_copy_queue);
+    }
+
+    bool HasDistinctAsyncCopyQueueFamily() const {
+        return has_distinct_async_copy_family;
+    }
+
+    vk::Queue GetAsyncCopyQueue() const {
+        return async_copy_queue;
+    }
+
     TracyVkCtx GetProfilerContext() const {
         return profiler_context;
     }
@@ -527,11 +543,14 @@ private:
     VmaAllocator allocator{};
     vk::Queue present_queue;
     vk::Queue graphics_queue;
+    vk::Queue async_copy_queue;
     std::vector<vk::PhysicalDevice> physical_devices;
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
     TracyVkCtx profiler_context{};
     u32 queue_family_index{0};
+    u32 async_copy_queue_family_index{0};
+    bool has_distinct_async_copy_family{false};
     u32 timestamp_valid_bits{0};
     bool custom_border_color{};
     bool fragment_shader_barycentric{};

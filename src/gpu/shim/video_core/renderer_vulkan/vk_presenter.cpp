@@ -312,8 +312,27 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
     return {};
 }
 
+template <typename Fn>
+Frame* Presenter::DispatchCachePrepare(Fn&& fn) {
+    if (rasterizer && rasterizer->IsCpAsync()) {
+        Frame* out = nullptr;
+        if (liverpool && liverpool->OnGpuThread()) {
+            rasterizer->RunOnCacheThreadSync([&] { out = fn(); });
+        } else {
+            rasterizer->SendCacheCommandSync([&] { out = fn(); });
+        }
+        return out;
+    }
+    return fn();
+}
+
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
+    return DispatchCachePrepare([&] { return PrepareFrameImpl(attribute, cpu_address); });
+}
+
+Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGroup& attribute,
+                                   VAddr cpu_address) {
     const u64 prep_t0 = Common::FencedRDTSC();
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
@@ -392,6 +411,13 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 }
 
 Frame* Presenter::PrepareBlankFrame(bool present_thread) {
+    if (!present_thread) {
+        return DispatchCachePrepare([&] { return PrepareBlankFrameImpl(false); });
+    }
+    return PrepareBlankFrameImpl(true);
+}
+
+Frame* Presenter::PrepareBlankFrameImpl(bool present_thread) {
     // Request a free presentation frame.
     Frame* frame = GetRenderFrame();
 

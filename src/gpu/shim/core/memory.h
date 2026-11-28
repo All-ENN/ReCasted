@@ -46,6 +46,29 @@ public:
 #endif
     }
 
+    static void RegisterCacheThread() noexcept {
+#if defined(_WIN32) && defined(__x86_64__)
+        cache_thread_token_.store(CurrentThreadToken(), std::memory_order_relaxed);
+#else
+        tls_is_cache_thread_ = true;
+#endif
+    }
+
+    [[nodiscard]] static bool OnCacheThreadFast() noexcept {
+#if defined(_WIN32) && defined(__x86_64__)
+        const uintptr_t tok = cache_thread_token_.load(std::memory_order_relaxed);
+        return tok != 0 && tok == CurrentThreadToken();
+#else
+        return tls_is_cache_thread_;
+#endif
+    }
+
+#if defined(_WIN32) && defined(__x86_64__)
+    inline static std::atomic<uintptr_t> cache_thread_token_{0};
+#else
+    inline static thread_local bool tls_is_cache_thread_{false};
+#endif
+
     [[nodiscard]] static bool OnGpuThreadFast() noexcept {
 #if defined(_WIN32) && defined(__x86_64__)
         const uintptr_t tok = gpu_thread_token_.load(std::memory_order_relaxed);
@@ -55,32 +78,46 @@ public:
 #endif
     }
 
+    enum class CopyScopeSlot : u8 { Gpu, Cache, Tls };
+
+    [[nodiscard]] static CopyScopeSlot DetectCopyScopeSlot() noexcept {
+        // Check GPU thread first: in M1 both tokens refer to the same thread.
+        if (OnGpuThreadFast()) [[likely]] {
+            return CopyScopeSlot::Gpu;
+        }
+        if (OnCacheThreadFast()) [[likely]] {
+            return CopyScopeSlot::Cache;
+        }
+        return CopyScopeSlot::Tls;
+    }
+
     [[nodiscard]] static bool InGuestCopyScope() noexcept {
         if (OnGpuThreadFast()) [[likely]] {
             return gpu_in_guest_copy_scope_;
+        }
+        if (OnCacheThreadFast()) [[likely]] {
+            return cache_in_guest_copy_scope_;
         }
         return ReadTlsGuestCopyScope();
     }
 
     class GuestCopyScope {
     public:
-        explicit GuestCopyScope(MemoryManager*) noexcept
-            : on_gpu_{OnGpuThreadFast()} {
-            if (on_gpu_) [[likely]] {
-                was_active_ = gpu_in_guest_copy_scope_;
-                if (!was_active_) {
-                    runtime_memory_copy_lock();
-                    gpu_in_guest_copy_scope_ = true;
-                }
+        explicit GuestCopyScope(MemoryManager*) noexcept : slot_{DetectCopyScopeSlot()} {
+            if (slot_ == CopyScopeSlot::Gpu) [[likely]] {
+                was_active_ = EnterFastGuestCopyScope(gpu_in_guest_copy_scope_);
+            } else if (slot_ == CopyScopeSlot::Cache) [[likely]] {
+                was_active_ = EnterFastGuestCopyScope(cache_in_guest_copy_scope_);
             } else {
                 was_active_ = EnterTlsGuestCopyScope();
             }
         }
         ~GuestCopyScope() noexcept {
             if (!was_active_) {
-                if (on_gpu_) [[likely]] {
-                    gpu_in_guest_copy_scope_ = false;
-                    runtime_memory_copy_unlock();
+                if (slot_ == CopyScopeSlot::Gpu) [[likely]] {
+                    LeaveFastGuestCopyScope(gpu_in_guest_copy_scope_);
+                } else if (slot_ == CopyScopeSlot::Cache) [[likely]] {
+                    LeaveFastGuestCopyScope(cache_in_guest_copy_scope_);
                 } else {
                     LeaveTlsGuestCopyScope();
                 }
@@ -90,28 +127,27 @@ public:
         GuestCopyScope& operator=(const GuestCopyScope&) = delete;
 
     private:
-        bool on_gpu_{};
+        CopyScopeSlot slot_{};
         bool was_active_{};
     };
 
     class PauseGuestCopyScope {
     public:
-        explicit PauseGuestCopyScope() noexcept : on_gpu_{OnGpuThreadFast()} {
-            if (on_gpu_) [[likely]] {
-                was_active_ = gpu_in_guest_copy_scope_;
-                if (was_active_) {
-                    gpu_in_guest_copy_scope_ = false;
-                    runtime_memory_copy_unlock();
-                }
+        explicit PauseGuestCopyScope() noexcept : slot_{DetectCopyScopeSlot()} {
+            if (slot_ == CopyScopeSlot::Gpu) [[likely]] {
+                was_active_ = SuspendFastGuestCopyScope(gpu_in_guest_copy_scope_);
+            } else if (slot_ == CopyScopeSlot::Cache) [[likely]] {
+                was_active_ = SuspendFastGuestCopyScope(cache_in_guest_copy_scope_);
             } else {
                 was_active_ = SuspendTlsGuestCopyScope();
             }
         }
         ~PauseGuestCopyScope() noexcept {
             if (was_active_) {
-                if (on_gpu_) [[likely]] {
-                    runtime_memory_copy_lock();
-                    gpu_in_guest_copy_scope_ = true;
+                if (slot_ == CopyScopeSlot::Gpu) [[likely]] {
+                    ResumeFastGuestCopyScope(gpu_in_guest_copy_scope_);
+                } else if (slot_ == CopyScopeSlot::Cache) [[likely]] {
+                    ResumeFastGuestCopyScope(cache_in_guest_copy_scope_);
                 } else {
                     ResumeTlsGuestCopyScope();
                 }
@@ -121,36 +157,49 @@ public:
         PauseGuestCopyScope& operator=(const PauseGuestCopyScope&) = delete;
 
     private:
-        bool on_gpu_{};
+        CopyScopeSlot slot_{};
         bool was_active_{};
     };
+
+    static bool EnterFastGuestCopyScope(bool& flag) noexcept {
+        const bool was = flag;
+        if (!was) {
+            runtime_memory_copy_lock();
+            flag = true;
+        }
+        return was;
+    }
+    static void LeaveFastGuestCopyScope(bool& flag) noexcept {
+        flag = false;
+        runtime_memory_copy_unlock();
+    }
+    static bool SuspendFastGuestCopyScope(bool& flag) noexcept {
+        const bool was = flag;
+        if (was) {
+            flag = false;
+            runtime_memory_copy_unlock();
+        }
+        return was;
+    }
+    static void ResumeFastGuestCopyScope(bool& flag) noexcept {
+        runtime_memory_copy_lock();
+        flag = true;
+    }
 
     [[gnu::noinline]] static bool ReadTlsGuestCopyScope() noexcept {
         return tls_in_guest_copy_scope;
     }
     [[gnu::noinline]] static bool EnterTlsGuestCopyScope() noexcept {
-        const bool was = tls_in_guest_copy_scope;
-        if (!was) {
-            runtime_memory_copy_lock();
-            tls_in_guest_copy_scope = true;
-        }
-        return was;
+        return EnterFastGuestCopyScope(tls_in_guest_copy_scope);
     }
     [[gnu::noinline]] static void LeaveTlsGuestCopyScope() noexcept {
-        tls_in_guest_copy_scope = false;
-        runtime_memory_copy_unlock();
+        LeaveFastGuestCopyScope(tls_in_guest_copy_scope);
     }
     [[gnu::noinline]] static bool SuspendTlsGuestCopyScope() noexcept {
-        const bool was = tls_in_guest_copy_scope;
-        if (was) {
-            tls_in_guest_copy_scope = false;
-            runtime_memory_copy_unlock();
-        }
-        return was;
+        return SuspendFastGuestCopyScope(tls_in_guest_copy_scope);
     }
     [[gnu::noinline]] static void ResumeTlsGuestCopyScope() noexcept {
-        runtime_memory_copy_lock();
-        tls_in_guest_copy_scope = true;
+        ResumeFastGuestCopyScope(tls_in_guest_copy_scope);
     }
 
 #if defined(_WIN32) && defined(__x86_64__)
@@ -164,6 +213,7 @@ public:
     static inline thread_local bool tls_is_gpu_thread_ = false;
 #endif
     static inline bool gpu_in_guest_copy_scope_ = false;
+    static inline bool cache_in_guest_copy_scope_ = false;
     static inline thread_local bool tls_in_guest_copy_scope = false;
 
     struct BackingSpan {

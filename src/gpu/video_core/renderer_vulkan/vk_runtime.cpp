@@ -921,7 +921,7 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         vk::AccessFlagBits2::eDepthStencilAttachmentWrite | vk::AccessFlagBits2::eTransferWrite |
         vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eTransformFeedbackWriteEXT;
 
-    if (handle == untracked_buffer) {
+    if (handle == untracked_buffer || handle == front_untracked_buffer) {
         ASSERT_MSG(!(src_access & WRITE_MASK), "Write reported for the untracked buffer");
         ++untracked_skips;
         return;

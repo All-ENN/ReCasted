@@ -14,6 +14,7 @@ struct PerfStats {
     // GPU Command Processor (Liverpool::Process)
     std::atomic<uint64_t> cp_active_ticks{0};
     std::atomic<uint64_t> cp_sleep_ticks{0};
+    std::atomic<uint64_t> cp_sleep_rb_ticks{0};
     std::atomic<uint64_t> cp_volabel_cnt{0};
     std::atomic<uint64_t> cp_volabel_ticks{0};
     std::atomic<uint64_t> cp_wait_cnt{0};
@@ -28,9 +29,36 @@ struct PerfStats {
 
     // Buffer readbacks (OffloadReadback + ReadMemory fallback)
     std::atomic<uint64_t> dlbuf_off_cnt{0};
+    std::atomic<uint64_t> dlbuf_off_calls{0};
+    std::atomic<uint64_t> dlbuf_off_wr_calls{0};
+    std::atomic<uint64_t> dlbuf_off_rounds{0};
     std::atomic<uint64_t> dlbuf_off_busy_cnt{0};
+    std::atomic<uint64_t> dlbuf_off_pre_busy_cnt{0};
+    std::atomic<uint64_t> dlbuf_off_pre_busy_ticks{0};
+    std::atomic<uint64_t> dlbuf_off_rec_busy_cnt{0};
+    std::atomic<uint64_t> dlbuf_off_rec_busy_ticks{0};
+    std::atomic<uint64_t> dlbuf_off_unsub_cnt{0};
     std::atomic<uint64_t> dlbuf_off_send_ticks{0};
+    std::atomic<uint64_t> dlbuf_off_sem_ticks{0};
+    std::atomic<uint64_t> dlbuf_off_fin_ticks{0};
+    std::atomic<uint64_t> dlbuf_off_empty_cnt{0};
+    std::atomic<uint64_t> dlbuf_off_veto_cnt{0};
+    std::atomic<uint64_t> dlbuf_off_retry_cnt{0};
+    std::atomic<uint64_t> dlbuf_off_fail_cnt{0};
+    std::atomic<uint64_t> dlbuf_off_bytes{0};
     std::atomic<uint64_t> dlbuf_off_wait_ticks{0};
+    std::atomic<uint64_t> dlbuf_async_ok_cnt{0};
+    std::atomic<uint64_t> dlbuf_async_free_cnt{0};
+    std::atomic<uint64_t> dlbuf_async_free_ticks{0};
+    std::atomic<uint64_t> dlbuf_async_wait_cnt{0};
+    std::atomic<uint64_t> dlbuf_async_wait_ticks{0};
+    std::atomic<uint64_t> dlbuf_async_b2_cnt{0};
+    std::atomic<uint64_t> dlbuf_async_b2_sub_ticks{0};
+    std::atomic<uint64_t> dlbuf_async_curr_cnt{0};
+    std::atomic<uint64_t> dlbuf_async_ovf_cnt{0};
+    std::atomic<uint64_t> dlbuf_async_sem_ticks{0};
+    std::atomic<uint64_t> dlbuf_ovlp_cnt{0};
+    std::atomic<uint64_t> dlbuf_disjoint_cnt{0};
     std::atomic<uint64_t> dlbuf_sync_cnt{0};
     std::atomic<uint64_t> dlbuf_sync_ticks{0};
 
@@ -87,9 +115,12 @@ struct PerfStats {
     // Kernel equeue small-timer spins
     std::atomic<uint64_t> equeue_small_yields{0};
 
+    std::atomic<uint32_t> live_readback_waiters{0};
+
     struct Snapshot {
         uint64_t cp_active_ticks{};
         uint64_t cp_sleep_ticks{};
+        uint64_t cp_sleep_rb_ticks{};
         uint64_t cp_volabel_cnt{};
         uint64_t cp_volabel_ticks{};
         uint64_t cp_wait_cnt{};
@@ -100,9 +131,36 @@ struct PerfStats {
         uint64_t gnm_submit_flips{};
         uint64_t gnm_submit_done{};
         uint64_t dlbuf_off_cnt{};
+        uint64_t dlbuf_off_calls{};
+        uint64_t dlbuf_off_wr_calls{};
+        uint64_t dlbuf_off_rounds{};
         uint64_t dlbuf_off_busy_cnt{};
+        uint64_t dlbuf_off_pre_busy_cnt{};
+        uint64_t dlbuf_off_pre_busy_ticks{};
+        uint64_t dlbuf_off_rec_busy_cnt{};
+        uint64_t dlbuf_off_rec_busy_ticks{};
+        uint64_t dlbuf_off_unsub_cnt{};
         uint64_t dlbuf_off_send_ticks{};
+        uint64_t dlbuf_off_sem_ticks{};
+        uint64_t dlbuf_off_fin_ticks{};
+        uint64_t dlbuf_off_empty_cnt{};
+        uint64_t dlbuf_off_veto_cnt{};
+        uint64_t dlbuf_off_retry_cnt{};
+        uint64_t dlbuf_off_fail_cnt{};
+        uint64_t dlbuf_off_bytes{};
         uint64_t dlbuf_off_wait_ticks{};
+        uint64_t dlbuf_async_ok_cnt{};
+        uint64_t dlbuf_async_free_cnt{};
+        uint64_t dlbuf_async_free_ticks{};
+        uint64_t dlbuf_async_wait_cnt{};
+        uint64_t dlbuf_async_wait_ticks{};
+        uint64_t dlbuf_async_b2_cnt{};
+        uint64_t dlbuf_async_b2_sub_ticks{};
+        uint64_t dlbuf_async_curr_cnt{};
+        uint64_t dlbuf_async_ovf_cnt{};
+        uint64_t dlbuf_async_sem_ticks{};
+        uint64_t dlbuf_ovlp_cnt{};
+        uint64_t dlbuf_disjoint_cnt{};
         uint64_t dlbuf_sync_cnt{};
         uint64_t dlbuf_sync_ticks{};
         uint64_t rt_flush_barriers{};
@@ -157,6 +215,7 @@ struct PerfStats {
         return Snapshot{
             .cp_active_ticks = take(cp_active_ticks),
             .cp_sleep_ticks = take(cp_sleep_ticks),
+            .cp_sleep_rb_ticks = take(cp_sleep_rb_ticks),
             .cp_volabel_cnt = take(cp_volabel_cnt),
             .cp_volabel_ticks = take(cp_volabel_ticks),
             .cp_wait_cnt = take(cp_wait_cnt),
@@ -167,9 +226,36 @@ struct PerfStats {
             .gnm_submit_flips = take(gnm_submit_flips),
             .gnm_submit_done = take(gnm_submit_done),
             .dlbuf_off_cnt = take(dlbuf_off_cnt),
+            .dlbuf_off_calls = take(dlbuf_off_calls),
+            .dlbuf_off_wr_calls = take(dlbuf_off_wr_calls),
+            .dlbuf_off_rounds = take(dlbuf_off_rounds),
             .dlbuf_off_busy_cnt = take(dlbuf_off_busy_cnt),
+            .dlbuf_off_pre_busy_cnt = take(dlbuf_off_pre_busy_cnt),
+            .dlbuf_off_pre_busy_ticks = take(dlbuf_off_pre_busy_ticks),
+            .dlbuf_off_rec_busy_cnt = take(dlbuf_off_rec_busy_cnt),
+            .dlbuf_off_rec_busy_ticks = take(dlbuf_off_rec_busy_ticks),
+            .dlbuf_off_unsub_cnt = take(dlbuf_off_unsub_cnt),
             .dlbuf_off_send_ticks = take(dlbuf_off_send_ticks),
+            .dlbuf_off_sem_ticks = take(dlbuf_off_sem_ticks),
+            .dlbuf_off_fin_ticks = take(dlbuf_off_fin_ticks),
+            .dlbuf_off_empty_cnt = take(dlbuf_off_empty_cnt),
+            .dlbuf_off_veto_cnt = take(dlbuf_off_veto_cnt),
+            .dlbuf_off_retry_cnt = take(dlbuf_off_retry_cnt),
+            .dlbuf_off_fail_cnt = take(dlbuf_off_fail_cnt),
+            .dlbuf_off_bytes = take(dlbuf_off_bytes),
             .dlbuf_off_wait_ticks = take(dlbuf_off_wait_ticks),
+            .dlbuf_async_ok_cnt = take(dlbuf_async_ok_cnt),
+            .dlbuf_async_free_cnt = take(dlbuf_async_free_cnt),
+            .dlbuf_async_free_ticks = take(dlbuf_async_free_ticks),
+            .dlbuf_async_wait_cnt = take(dlbuf_async_wait_cnt),
+            .dlbuf_async_wait_ticks = take(dlbuf_async_wait_ticks),
+            .dlbuf_async_b2_cnt = take(dlbuf_async_b2_cnt),
+            .dlbuf_async_b2_sub_ticks = take(dlbuf_async_b2_sub_ticks),
+            .dlbuf_async_curr_cnt = take(dlbuf_async_curr_cnt),
+            .dlbuf_async_ovf_cnt = take(dlbuf_async_ovf_cnt),
+            .dlbuf_async_sem_ticks = take(dlbuf_async_sem_ticks),
+            .dlbuf_ovlp_cnt = take(dlbuf_ovlp_cnt),
+            .dlbuf_disjoint_cnt = take(dlbuf_disjoint_cnt),
             .dlbuf_sync_cnt = take(dlbuf_sync_cnt),
             .dlbuf_sync_ticks = take(dlbuf_sync_ticks),
             .rt_flush_barriers = take(rt_flush_barriers),

@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include <atomic>
+#include <mutex>
+#include <thread>
+
 #include "common/assert.h"
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
@@ -10,6 +14,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/perf_stats.h"
+#include "video_core/renderer_vulkan/cp_stage_stream.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/skipcache/skipcache.h"
@@ -47,6 +52,17 @@ public:
 
     [[nodiscard]] VideoCore::BufferCache& GetBufferCache() noexcept {
         return buffer_cache;
+    }
+
+    void RunOnCacheThreadSync(Common::UniqueFunction<void> fn);
+    void SendCacheCommandSync(Common::UniqueFunction<void> fn);
+    void WaitCacheIdle();
+    void OnBeforeCpWrite();
+    void ExecuteCpStagePacket(const CpStageHeader& hdr, const u8* payload);
+    void OnCacheWorkerIdlePoll();
+    [[nodiscard]] bool HasCacheWaiterWork() const noexcept;
+    bool IsCpAsync() const noexcept {
+        return cp_async_;
     }
 
     [[nodiscard]] VideoCore::TextureCache& GetTextureCache() noexcept {
@@ -159,6 +175,10 @@ private:
 
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
+    std::pair<const VideoCore::Buffer*, u64> ObtainFallbackBufferResolved(
+        VAddr addr, u64 raw_size, bool pre_clamped, VideoCore::ObtainBufferFlags flags,
+        u64 stream_threshold, std::optional<Core::MemoryManager::GuestCopyScope>& copy_scope,
+        u64& out_size);
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
     bool BindResources(const Pipeline* pipeline);
 
@@ -650,6 +670,177 @@ private:
     };
     std::array<FlatbufMemoEntry, kFlatbufMemoSlots> flatbuf_memo_{};
     bool needs_barrier{};
+
+    // --- Module 2 (CP-Front -> CP-Cache) state ---
+    enum class FrontFilterKind : u8 {
+        Proceed = 0,
+        Skip,
+        EliminateFastClear,
+        FmaskDecompress,
+        Resolve,
+        DepthStencilCopy,
+    };
+    struct CpStageResourceView {
+        const CpPreBufferSlot* buf_slots{};
+        const CpPreImageSlot* img_slots{};
+        const CpPreSamplerSlot* smp_slots{};
+        u32 num_buf_slots{};
+        u32 num_img_slots{};
+        u32 num_smp_slots{};
+        u32 stage_buf_base{0};
+        u32 stage_img_base{0};
+        u32 stage_smp_base{0};
+        const CpVtxGuest* vtx_guest{};
+        u32 num_vtx_guest{0};
+        const CpVtxRange* vtx_ranges{};
+        u32 num_vtx_ranges{0};
+        const vk::VertexInputBindingDescription2EXT* vtx_bindings{};
+        u32 num_vtx_bindings{0};
+        const vk::VertexInputAttributeDescription2EXT* vtx_attribs{};
+        u32 num_vtx_attribs{0};
+        bool has_vtx_input{false};
+        const CpDrawPayload* draw_payload{};
+        const CpDrawIndirectPayload* draw_indir_payload{};
+        const AmdGpu::ComputeProgram* cs_program{};
+        const VideoCore::Buffer* front_stream_buf{};
+    };
+
+    AmdGpu::Regs& CacheRegs() noexcept {
+        return cp_async_ ? cache_regs_ : liverpool->regs;
+    }
+    const AmdGpu::Regs& CacheRegs() const noexcept {
+        return cp_async_ ? cache_regs_ : liverpool->regs;
+    }
+    u64 CacheGfxStamp() const noexcept {
+        return cp_async_ ? cache_gfx_stamp_ : liverpool->GetGfxStateStamp();
+    }
+    u64 CacheRtStamp() const noexcept {
+        return cp_async_ ? cache_rt_stamp_ : liverpool->GetRtStateStamp();
+    }
+    u64 CacheDynStamp() const noexcept {
+        return cp_async_ ? cache_dyn_stamp_ : liverpool->GetDynStateStamp();
+    }
+    const AmdGpu::CbDbExtent* CacheCbExtent() const noexcept {
+        return cp_async_ ? cache_cb_extent_.data() : liverpool->last_cb_extent.data();
+    }
+    const AmdGpu::CbDbExtent& CacheDbExtent() const noexcept {
+        return cp_async_ ? cache_db_extent_ : liverpool->last_db_extent;
+    }
+    const AmdGpu::ComputeProgram& ActiveCsRegs() const noexcept {
+        return (active_stage_view_ && active_stage_view_->cs_program)
+                   ? *active_stage_view_->cs_program
+                   : liverpool->GetCsRegs();
+    }
+
+    static void BeforeStageWaitThunk(void* ctx);
+    static void SealFrontChunkThunk(void* ctx, u64 chunk_seq);
+    static void WakeCacheFromFrontThunk(void* ctx);
+    void DropCopyHoldForStageWait();
+
+    FrontFilterKind ClassifyFilterDraw(bool& out_depth_copy, bool& out_stencil_copy) const noexcept;
+    void SyncFrontRtRegs();
+    void SyncFrontDynRegs();
+    void FrontExtractResources(const Pipeline* pipeline);
+    void FrontExtractVertexAndIndex(const GraphicsPipeline* pipeline, bool is_indexed,
+                                    bool is_indirect, u32 index_offset, u32 auto_vertex_limit,
+                                    bool& out_has_vtx_input, u64& out_idx_base,
+                                    u64& out_idx_clamped_addr, u32& out_idx_clamped_size,
+                                    u64& out_idx_front_off, bool& out_idx_ok, u32& out_max_idx,
+                                    u32& out_num_idx_reg, u32& out_idx_type_raw);
+    AmdGpu::Buffer GetStageBufferSharp(const Shader::Info& stage, u32 buf_idx) const;
+    const u8* GetStageBufferCpuPtr(u32 buf_idx);
+    void FrontDraw(bool is_indexed, u32 index_offset);
+    void FrontDrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
+                           u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
+                           u16 instance_sgpr_offset);
+    void FrontDispatchDirect();
+    void FrontDispatchIndirect(VAddr address, u32 offset, u32 size);
+
+    void ExecCacheDraw(const CpDrawPayload& p, const u8* trailing);
+    void ExecCacheDrawIndirect(const CpDrawIndirectPayload& p, const u8* trailing);
+    void ExecCacheDispatch(const CpDispatchPayload& p, const u8* trailing);
+    void ExecCacheDispatchIndirect(const CpDispatchIndirectPayload& p, const u8* trailing);
+    void FinishOnCacheThread();
+
+    bool cp_async_{false};
+    bool cp_async_sync_fence_{false};
+    bool front_pending_dma_copy_{false};
+    std::unique_ptr<VideoCore::FrontStreamBuffer> front_stream_buffer_;
+
+    // CP-Cache exclusive register & stamp mirror
+    AmdGpu::Regs cache_regs_{};
+    std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> cache_cb_extent_{};
+    AmdGpu::CbDbExtent cache_db_extent_{};
+    u64 cache_gfx_stamp_{0};
+    u64 cache_rt_stamp_{0};
+    u64 cache_dyn_stamp_{0};
+    CpStageResourceView* active_stage_view_{nullptr};
+
+    // CP-Front exclusive state sync cursors & scratch buffers
+    u64 front_gfx_stamp_{~u64{0}};
+    u64 front_rt_stamp_{~u64{0}};
+    u64 front_dyn_stamp_{~u64{0}};
+    u32 front_cb_ctl_{0};
+    u32 front_db_ctl_{0};
+    u32 front_db_ovr_{0};
+    u32 front_cb_mask_{0};
+    u64 front_ta_bc_raw_{0};
+    u32 front_step0_{0};
+    u32 front_step1_{0};
+    std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> front_cb_extent_{};
+    AmdGpu::CbDbExtent front_db_extent_{};
+    u64 front_memo_chunk_seq_{~u64{0}};
+
+    VertexInputs<vk::VertexInputBindingDescription2EXT> front_last_vtx_bindings_;
+    VertexInputs<vk::VertexInputAttributeDescription2EXT> front_last_vtx_attribs_;
+    bool front_vtx_input_valid_{false};
+
+    std::vector<CpPreBufferSlot> front_buf_slots_;
+    std::vector<CpPreImageSlot> front_img_slots_;
+    std::vector<CpPreSamplerSlot> front_smp_slots_;
+    std::vector<CpVtxGuest> front_vtx_guest_;
+    std::vector<CpVtxRange> front_vtx_ranges_;
+    std::vector<CpHleCopyCtrl> front_hle_ctrls_;
+    struct PendingC52fWrite {
+        VAddr start{0};
+        VAddr end{0};
+        u64 seq{0};
+    };
+    std::vector<PendingC52fWrite> front_c52f_pending_;
+    u64 front_c52f_seq_{0};
+    std::atomic<u64> cache_c52f_done_seq_{0};
+
+    bool FrontHasPendingC52fWrite(VAddr addr, u64 size);
+    u64 FrontRecordPendingC52fWrite(VAddr addr, u64 size);
+    VertexInputs<AmdGpu::Buffer> front_guest_vtx_tmp_;
+    VertexInputs<vk::VertexInputBindingDescription2EXT> cache_vtx_bindings_;
+    VertexInputs<vk::VertexInputAttributeDescription2EXT> cache_vtx_attribs_;
+
+    // Telemetry: CP-Front frame snapshot & CP-Cache counters
+    struct FrontProfStats {
+        u64 wall_ticks{};
+        u64 draws{};
+        u64 dispatches{};
+        u64 pipe_ticks{};
+        u64 res_ticks{};
+        u64 vtx_ticks{};
+        u64 precopy_cnt{};
+        u64 precopy_bytes{};
+        bool valid{false};
+    };
+    FrontProfStats front_prof_cur_{};
+    FrontProfStats front_prof_ready_{};
+    u64 front_prof_start_tsc_{0};
+    bool front_prof_active_{false};
+    u64 front_prof_next_start_tsc_{0};
+
+    u64 cache_precopy_hits_{0};
+    u64 cache_precopy_veto_{0};
+    u64 cache_precopy_hits_ready_{0};
+    u64 cache_precopy_veto_ready_{0};
+
+    // Kept last so worker is stopped & joined before caches/front_stream_buffer_ destroy.
+    std::unique_ptr<CpStageStream> cp_stage_stream_;
 };
 
 } // namespace Vulkan

@@ -2155,7 +2155,10 @@ SHAD_NO_INLINE void TextureCache::InvalidateMemoRange(VAddr addr, u64 size) {
     // The side array and the memo's valid bits are written by this walk and by
     // the populate, both on the GPU command thread; InvalidateMemoForImage
     // sends every other thread to a generation bump.
-    DEBUG_ASSERT_MSG(liverpool == nullptr || liverpool->OnGpuThread(),
+    DEBUG_ASSERT_MSG(
+        liverpool == nullptr || (EmulatorSettings.IsCpAsyncEnabled()
+                                     ? Core::MemoryManager::OnCacheThreadFast()
+                                     : liverpool->OnGpuThread()),
                      "image memo range invalidation off the GPU command thread");
     const MemoRange r = MemoRangeOf(addr, size);
     if (memo_range_batching_ && memo_range_batch_count_ < MemoRangeBatchMax) {
@@ -2172,7 +2175,9 @@ void TextureCache::InvalidateMemoForImage(const ImageInfo& info) {
     // registration route and UnmapMemory), which must not write the side array
     // the memo probe reads. They bump the generation instead, after the page
     // table edit, so no entry certified before the edit outlives it.
-    if (liverpool != nullptr && liverpool->OnGpuThread()) {
+    if (liverpool != nullptr &&
+        (EmulatorSettings.IsCpAsyncEnabled() ? Core::MemoryManager::OnCacheThreadFast()
+                                             : liverpool->OnGpuThread())) {
         InvalidateMemoRange(info.ResidentAddress(), info.ResidentSize());
     } else {
         BumpImgMemoGen();

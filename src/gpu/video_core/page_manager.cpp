@@ -489,12 +489,11 @@ struct SignalImpl : public PageManager::Impl {
         }
 
         const auto size = std::min<u64>(8, PageManager::GetNextPageAddr(addr) - addr);
-        const auto is_gpu_thread =
-            std::this_thread::get_id() == rasterizer->GetGpuCommandProcessorThread();
+        const bool is_cache_thread = Core::MemoryManager::OnCacheThreadFast();
         if (is_write) {
-            return rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
+            return rasterizer->InvalidateMemory(addr, size, is_cache_thread);
         } else {
-            return rasterizer->ReadMemory(addr, size, is_gpu_thread);
+            return rasterizer->ReadMemory(addr, size, is_cache_thread);
         }
         return false;
     }

@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <deque>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -55,7 +56,8 @@ protected:
 
 class CommandPool final : public ResourcePool {
 public:
-    explicit CommandPool(const Instance& instance, Semaphore* work_semaphore);
+    explicit CommandPool(const Instance& instance, Semaphore* work_semaphore,
+                         std::optional<u32> queue_family_override = std::nullopt);
     ~CommandPool() override;
 
     void Allocate(std::size_t begin, std::size_t end) override;

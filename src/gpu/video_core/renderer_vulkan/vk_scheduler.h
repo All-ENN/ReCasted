@@ -456,6 +456,15 @@ public:
             SyncBackend();
         }
     }
+    [[nodiscard]] const VkCmdStream* GetCmdStream() const noexcept {
+        return cmd_stream_.get();
+    }
+    [[nodiscard]] u64 PendingOpsCount() const noexcept {
+        return pending_ops_count.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool IsDirectMode() const noexcept {
+        return direct_mode_;
+    }
 
     /// Enables per-submit GPU timestamp queries on this scheduler (draw scheduler).
     void EnableTimestamps();
@@ -578,6 +587,12 @@ public:
 
     /// Waits for the given tick to trigger on the GPU.
     void Wait(u64 tick);
+
+    /// Waits only until the async VkBackend has submitted `tick` to the Vulkan queue.
+    void WaitSubmittedOnly(u64 tick) const;
+
+    /// Returns the highest tick handed to vkQueueSubmit (or CurrentTick when direct).
+    [[nodiscard]] u64 SubmittedTick() const noexcept;
 
     /// Attempts to execute operations whose tick the GPU has caught up with.
     void PopPendingOperations();

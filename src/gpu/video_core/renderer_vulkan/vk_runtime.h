@@ -51,6 +51,14 @@ public:
         return untracked_buffer;
     }
 
+    void SetFrontStreamBuffer(const VideoCore::Buffer* buffer) {
+        front_untracked_buffer = buffer;
+    }
+
+    const VideoCore::Buffer* GetFrontStreamBuffer() const noexcept {
+        return front_untracked_buffer;
+    }
+
     static constexpr size_t kTexelAliasShift = 18;
     static constexpr size_t kTexelAliasBuckets = 1024;
     static constexpr size_t kTexelSuperShift = 25;
@@ -105,7 +113,7 @@ public:
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access, vk::PipelineStageFlags2 dst_stage,
                           vk::AccessFlags2 dst_access) {
-        if (size == 0 || handle == untracked_buffer ||
+        if (size == 0 || handle == untracked_buffer || handle == front_untracked_buffer ||
             (!check_read_access && handle->is_stream_buffer)) {
             return false;
         }
@@ -198,6 +206,7 @@ private:
     u64 barrier_adds{};
     u64 barrier_skips{};
     const VideoCore::Buffer* untracked_buffer{};
+    const VideoCore::Buffer* front_untracked_buffer{};
     u64 untracked_skips{};
     std::atomic<u32>* texel_alias_buckets_{nullptr};
     std::atomic<u32>* texel_super_buckets_{nullptr};

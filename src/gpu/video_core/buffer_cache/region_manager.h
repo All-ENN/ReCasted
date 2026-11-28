@@ -511,8 +511,8 @@ private:
     VAddr cpu_addr{};
     u32 readbacks_mode;
     bool readback_offload{};
-    RegionBits cpu;
     RegionBits gpu;
+    RegionBits cpu;
     /// Advanced by every GPU mark of a word, including marks of pages already GPU modified.
     std::array<u64, NUM_REGION_WORDS> gpu_write_seq{};
     RegionLock mutex;

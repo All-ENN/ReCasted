@@ -25,6 +25,7 @@ Scheduler::Scheduler(const Instance& instance, bool async_backend)
 #endif
     pop_poll_throttle_ = std::max<u32>(EmulatorSettings.GetPendingPopThrottle(), 1u);
     BeginSession();
+    dynamic_state.Invalidate();
     if (async_backend) {
         cmd_stream_ = std::make_unique<VkCmdStream>(instance, *this,
                                                     EmulatorSettings.GetVkBackendSpinUs());
@@ -650,6 +651,16 @@ void Scheduler::Wait(u64 tick) {
         cmd_stream_->WaitSubmitted(tick);
     }
     work_semaphore.Wait(tick);
+}
+
+void Scheduler::WaitSubmittedOnly(u64 tick) const {
+    if (cmd_stream_) {
+        cmd_stream_->WaitSubmitted(tick);
+    }
+}
+
+u64 Scheduler::SubmittedTick() const noexcept {
+    return cmd_stream_ ? cmd_stream_->SubmittedTick() : work_semaphore.CurrentTick();
 }
 
 void Scheduler::PopPendingOperations() {

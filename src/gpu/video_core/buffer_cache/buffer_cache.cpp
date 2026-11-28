@@ -19,8 +19,10 @@
 #include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/buffer_cache/stream_copy_lane.h"
 #include "video_core/perf_stats.h"
+#include "video_core/veh_tracker.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/skipcache/skipcache.h"
@@ -81,13 +83,21 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
       memory_tracker{std::make_unique<MemoryTracker>(tracker)},
       stream_buffer{instance, scheduler, MemoryType::Stream, STREAM_BUFFER_SIZE},
       gds_buffer{instance, 0, GDS_BUFFER_SIZE, MemoryType::Stream, "GDS Buffer"},
-      memory_semaphore{instance} {
+      memory_semaphore{instance}, async_rb_semaphore_{instance} {
+    const std::array sparse_queue_families = {
+        instance.GetGraphicsQueueFamilyIndex(),
+        instance.GetAsyncCopyQueueFamilyIndex(),
+    };
+    const bool concurrent_sparse = instance.HasDistinctAsyncCopyQueueFamily();
     const vk::BufferCreateInfo probe_ci = {
         .flags =
             vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
         .size = ARENA_PAGE_SIZE,
         .usage = ARENA_USAGE,
-        .sharingMode = vk::SharingMode::eExclusive,
+        .sharingMode =
+            concurrent_sparse ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = concurrent_sparse ? 2u : 0u,
+        .pQueueFamilyIndices = concurrent_sparse ? sparse_queue_families.data() : nullptr,
     };
     const vk::DeviceBufferMemoryRequirements req_info = {
         .pCreateInfo = &probe_ci,
@@ -134,6 +144,11 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         EmulatorSettings.GetStreamCopyWorkers() != 0 && stream_buffer.is_coherent;
     stream_lane_min_bytes_ = EmulatorSettings.GetStreamCopyMinBytes();
     readback_offload = EmulatorSettings.IsReadbackOffload();
+    track_write_sources_ = EmulatorSettings.IsPerfLog();
+    if (track_write_sources_) {
+        gpu_write_fine_srcs_.resize(kFineWriteBuckets);
+        gpu_write_mid_srcs_.resize(kMidWriteBuckets);
+    }
     readback_window_size = EmulatorSettings.GetReadbackWindow();
     if (readback_window_size > 0) {
         ASSERT_MSG(readback_window_size <= HIGHER_PAGE_SIZE && (HIGHER_PAGE_SIZE % readback_window_size == 0),
@@ -141,9 +156,26 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         ASSERT_MSG(std::popcount(readback_window_size) == 1,
                    "Readback window size {} must be a power of 2", readback_window_size);
     }
+    async_rb_enabled_ = readback_offload && instance.HasAsyncCopyQueue();
+    if (async_rb_enabled_) {
+        async_rb_staging_ = std::make_unique<Buffer>(
+            instance, 0, u64{kAsyncStagingSlots} * kAsyncStagingSlotBytes,
+            MemoryType::HostCached, "AsyncReadback Staging Ring");
+        async_rb_cmd_pool_ = std::make_unique<Vulkan::CommandPool>(
+            instance, &async_rb_semaphore_, instance.GetAsyncCopyQueueFamilyIndex());
+    }
 }
 
-BufferCache::~BufferCache() = default;
+BufferCache::~BufferCache() {
+    if (async_rb_enabled_) {
+        std::scoped_lock lk{async_copy_mutex_};
+        if (instance.HasAsyncCopyQueue()) {
+            [[maybe_unused]] const auto wait_res = instance.GetAsyncCopyQueue().waitIdle();
+        }
+        async_rb_cmd_pool_.reset();
+        async_rb_staging_.reset();
+    }
+}
 
 void BufferCache::TickFrame() {
     if (std::exchange(fault_process_pending, false)) {
@@ -197,16 +229,17 @@ void BufferCache::DropGpuModified(VAddr device_addr, u64 size) {
         memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
         memory_tracker->MarkRegionAsCpuModified(device_addr, size);
     };
-    if (liverpool->OnGpuThread()) {
+    if (OnCacheThread()) {
         drop();
     } else {
-        liverpool->SendCommand<true>(drop);
+        SendCacheCommandSync(std::move(drop));
     }
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool async,
                              bool assume_locks) {
-    if (readback_offload && !assume_locks && OffloadReadback(device_addr, size, is_write)) {
+    const bool on_cache = assume_locks || OnCacheThread();
+    if (readback_offload && !on_cache && OffloadReadback(device_addr, size, is_write)) {
         return;
     }
     const auto flush_request = [this, device_addr, size, is_write, async] {
@@ -244,12 +277,12 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         }
         DownloadMemory(arena, window_start, window_end - window_start, is_write, async);
     };
-    if (assume_locks) {
+    if (on_cache) {
         flush_request();
     } else {
         g_perf_stats.dlbuf_sync_cnt.fetch_add(1, std::memory_order_relaxed);
         const u64 t0 = Common::FencedRDTSC();
-        liverpool->SendCommand<true>(std::move(flush_request));
+        SendCacheCommandSync(std::move(flush_request));
         g_perf_stats.dlbuf_sync_ticks.fetch_add(Common::FencedRDTSC() - t0,
                                                 std::memory_order_relaxed);
     }
@@ -284,7 +317,11 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     if (readback_offload) {
         // A pending readback owns the GPU modified pages of its window until it finishes.
         std::unique_lock lk{readback_mutex};
-        readback_cv.wait(lk, [&] { return !IsReadbackPending(device_addr, size); });
+        if (IsReadbackPending(device_addr, size)) {
+            g_perf_stats.live_readback_waiters.fetch_add(1, std::memory_order_relaxed);
+            readback_cv.wait(lk, [&] { return !IsReadbackPending(device_addr, size); });
+            g_perf_stats.live_readback_waiters.fetch_sub(1, std::memory_order_relaxed);
+        }
         MergeReadbackReturns();
     }
     DownloadCopies copies;
@@ -343,12 +380,27 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
 
 struct BufferCache::Readback {
     VAddr window{};
+    VAddr req_addr{};
+    u64 req_size{};
     DownloadCopies copies{};
     Vulkan::StagingBufferRef staging{};
     VAddr arena_base{};
+    const Buffer* arena{};
     u64 write_seq{};
     u64 tick{};
+    u64 wait_tick{};
+    s32 async_slot{-1};
+    bool is_write{};
+    bool async_queue{};
+    bool needs_async_submit{};
+    bool async_used_work_wait{};
     bool busy{};
+    u16 dbg_cp_off{0};
+    u16 dbg_cp_sz{0};
+    u8 dbg_wr_kind{0};
+    u64 dbg_wr_hash{0};
+    u64 dbg_wr_addr{0};
+    u64 dbg_wr_size{0};
 };
 
 bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
@@ -357,6 +409,20 @@ bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
     if (device_addr + size > window + win_size) {
         return false;
     }
+    const u64 call_t0 = Common::FencedRDTSC();
+    g_perf_stats.dlbuf_off_calls.fetch_add(1, std::memory_order_relaxed);
+    if (is_write) {
+        g_perf_stats.dlbuf_off_wr_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    u32 call_busy = 0;
+    u32 call_veto = 0;
+    u16 dbg_cp_off = 0;
+    u16 dbg_cp_sz = 0;
+    u8 dbg_wr_kind = 0;
+    u64 dbg_wr_hash = 0;
+    u64 dbg_wr_addr = 0;
+    u64 dbg_wr_size = 0;
+    const u16 req_off = static_cast<u16>(device_addr - window);
     // Guest signals stay pending until the readback is done: other threads that fault on the
     // window wait for this one, and a guest handler could wait for them.
     Libraries::Kernel::Sigset all_signals;
@@ -370,79 +436,299 @@ bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
     // which copies and unmarks in one GPU thread command.
     u32 attempts = 0;
     u32 total_rounds = 0;
+    const auto wait_window_busy = [&](std::unique_lock<std::mutex>& lk, bool check_claiming,
+                                      std::atomic<uint64_t>& bucket_cnt,
+                                      std::atomic<uint64_t>& bucket_ticks) {
+        ++call_busy;
+        g_perf_stats.dlbuf_off_busy_cnt.fetch_add(1, std::memory_order_relaxed);
+        bucket_cnt.fetch_add(1, std::memory_order_relaxed);
+        g_perf_stats.live_readback_waiters.fetch_add(1, std::memory_order_relaxed);
+        const u64 w0 = Common::FencedRDTSC();
+        readback_cv.wait(lk, [&] {
+            return !IsReadbackPending(window, win_size) &&
+                   (!check_claiming || !IsWindowListPending(claiming_windows, window, win_size));
+        });
+        const u64 dt = Common::FencedRDTSC() - w0;
+        g_perf_stats.live_readback_waiters.fetch_sub(1, std::memory_order_relaxed);
+        g_perf_stats.dlbuf_off_wait_ticks.fetch_add(dt, std::memory_order_relaxed);
+        bucket_ticks.fetch_add(dt, std::memory_order_relaxed);
+    };
     while (attempts < 2 && total_rounds < 6) {
         ++total_rounds;
+        g_perf_stats.dlbuf_off_rounds.fetch_add(1, std::memory_order_relaxed);
         bool waited_pending = false;
+        bool atomic_resolved = false;
         {
             std::unique_lock lk{readback_mutex};
-            if (IsReadbackPending(window, win_size)) {
+            if (IsReadbackPending(window, win_size) ||
+                IsWindowListPending(claiming_windows, window, win_size)) {
                 waited_pending = true;
-                g_perf_stats.dlbuf_off_busy_cnt.fetch_add(1, std::memory_order_relaxed);
-                const u64 w0 = Common::FencedRDTSC();
-                readback_cv.wait(lk, [&] { return !IsReadbackPending(window, win_size); });
-                g_perf_stats.dlbuf_off_wait_ticks.fetch_add(Common::FencedRDTSC() - w0,
-                                                            std::memory_order_relaxed);
+                wait_window_busy(lk, true, g_perf_stats.dlbuf_off_pre_busy_cnt,
+                                 g_perf_stats.dlbuf_off_pre_busy_ticks);
+            } else {
+                claiming_windows.push_back(window);
             }
         }
         if (!waited_pending) {
-            Readback job{.window = window};
+            Readback job{
+                .window = window,
+                .req_addr = device_addr,
+                .req_size = size,
+                .is_write = is_write,
+            };
             const u64 s0 = Common::FencedRDTSC();
-            liverpool->SendCommand<true>([this, &job] { RecordReadback(job); });
+            SendCacheCommandSync([this, &job] { RecordReadback(job); });
             g_perf_stats.dlbuf_off_send_ticks.fetch_add(Common::FencedRDTSC() - s0,
                                                         std::memory_order_relaxed);
             if (job.busy) {
-                g_perf_stats.dlbuf_off_busy_cnt.fetch_add(1, std::memory_order_relaxed);
-                const u64 w0 = Common::FencedRDTSC();
                 std::unique_lock lk{readback_mutex};
-                readback_cv.wait(lk, [&] { return !IsReadbackPending(window, win_size); });
-                g_perf_stats.dlbuf_off_wait_ticks.fetch_add(Common::FencedRDTSC() - w0,
-                                                            std::memory_order_relaxed);
+                wait_window_busy(lk, false, g_perf_stats.dlbuf_off_rec_busy_cnt,
+                                 g_perf_stats.dlbuf_off_rec_busy_ticks);
             } else {
                 ++attempts;
                 if (!job.copies.empty()) {
+                    dbg_cp_off = job.dbg_cp_off;
+                    dbg_cp_sz = job.dbg_cp_sz;
+                    dbg_wr_kind = job.dbg_wr_kind;
+                    dbg_wr_hash = job.dbg_wr_hash;
+                    dbg_wr_addr = job.dbg_wr_addr;
+                    dbg_wr_size = job.dbg_wr_size;
                     g_perf_stats.dlbuf_off_cnt.fetch_add(1, std::memory_order_relaxed);
-                    const u64 w0 = Common::FencedRDTSC();
-                    scheduler.GetWorkSemaphore()->Wait(job.tick);
-                    g_perf_stats.dlbuf_off_wait_ticks.fetch_add(Common::FencedRDTSC() - w0,
-                                                                std::memory_order_relaxed);
-                    FinishReadback(job);
+                    u64 copy_bytes = 0;
+                    for (const auto& c : job.copies) {
+                        copy_bytes += c.size;
+                    }
+                    g_perf_stats.dlbuf_off_bytes.fetch_add(copy_bytes, std::memory_order_relaxed);
+                    if (job.async_queue) {
+                        const u64 w0 = Common::FencedRDTSC();
+                        if (job.needs_async_submit) {
+                            scheduler.WaitSubmittedOnly(job.wait_tick);
+                            g_perf_stats.dlbuf_async_b2_sub_ticks.fetch_add(
+                                Common::FencedRDTSC() - w0, std::memory_order_relaxed);
+                            SubmitAsyncCopyJob(job);
+                            {
+                                std::scoped_lock lk{readback_mutex};
+                                async_slots_[job.async_slot].rb_tick = job.tick;
+                                async_slots_[job.async_slot].gpu_submitted = true;
+                            }
+                            readback_cv.notify_all();
+                        }
+                        g_perf_stats.live_readback_waiters.fetch_add(1, std::memory_order_relaxed);
+                        const u64 sem0 = Common::FencedRDTSC();
+                        async_rb_semaphore_.Wait(job.tick);
+                        const u64 w1 = Common::FencedRDTSC();
+                        g_perf_stats.live_readback_waiters.fetch_sub(1, std::memory_order_relaxed);
+                        g_perf_stats.dlbuf_off_wait_ticks.fetch_add(w1 - w0,
+                                                                    std::memory_order_relaxed);
+                        g_perf_stats.dlbuf_off_sem_ticks.fetch_add(w1 - w0,
+                                                                   std::memory_order_relaxed);
+                        g_perf_stats.dlbuf_async_ok_cnt.fetch_add(1, std::memory_order_relaxed);
+                        g_perf_stats.dlbuf_async_sem_ticks.fetch_add(w1 - w0,
+                                                                     std::memory_order_relaxed);
+                        if (job.async_used_work_wait) {
+                            g_perf_stats.dlbuf_async_wait_ticks.fetch_add(
+                                w1 - sem0, std::memory_order_relaxed);
+                        } else {
+                            g_perf_stats.dlbuf_async_free_ticks.fetch_add(
+                                w1 - sem0, std::memory_order_relaxed);
+                        }
+                        const bool unmarked = FinishReadback(job);
+                        g_perf_stats.dlbuf_off_fin_ticks.fetch_add(Common::FencedRDTSC() - w1,
+                                                                   std::memory_order_relaxed);
+                        if (!unmarked) {
+                            ++call_veto;
+                        } else if (is_write) {
+                            atomic_resolved = true;
+                        }
+                    } else {
+                        if (scheduler.SubmittedTick() < job.tick) {
+                            g_perf_stats.dlbuf_off_unsub_cnt.fetch_add(1,
+                                                                       std::memory_order_relaxed);
+                        }
+                        g_perf_stats.live_readback_waiters.fetch_add(1, std::memory_order_relaxed);
+                        const u64 w0 = Common::FencedRDTSC();
+                        scheduler.WaitSubmittedOnly(job.tick);
+                        scheduler.GetWorkSemaphore()->Wait(job.tick);
+                        const u64 w1 = Common::FencedRDTSC();
+                        g_perf_stats.live_readback_waiters.fetch_sub(1, std::memory_order_relaxed);
+                        g_perf_stats.dlbuf_off_wait_ticks.fetch_add(w1 - w0,
+                                                                    std::memory_order_relaxed);
+                        g_perf_stats.dlbuf_off_sem_ticks.fetch_add(w1 - w0,
+                                                                   std::memory_order_relaxed);
+                        const bool unmarked = FinishReadback(job);
+                        g_perf_stats.dlbuf_off_fin_ticks.fetch_add(Common::FencedRDTSC() - w1,
+                                                                   std::memory_order_relaxed);
+                        if (!unmarked) {
+                            ++call_veto;
+                        } else if (is_write) {
+                            atomic_resolved = true;
+                        }
+                    }
                 } else {
-                    memory_tracker->UnmarkRegionAsGpuModified(window, win_size, false);
+                    g_perf_stats.dlbuf_off_empty_cnt.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
         bool resolved = true;
-        if (is_write) {
-            // Marks the range CPU modified if it is GPU clean.
-            CleanMutationGuard guard{clean_epochs_, device_addr, size};
-            memory_tracker->InvalidateRegion(device_addr, size, [&resolved] { resolved = false; });
-        } else {
-            resolved = !memory_tracker->IsRegionGpuModified(device_addr, size);
+        if (!atomic_resolved) {
+            if (is_write) {
+                // Marks the range CPU modified if it is GPU clean.
+                CleanMutationGuard guard{clean_epochs_, device_addr, size};
+                memory_tracker->InvalidateRegion(device_addr, size,
+                                                 [&resolved] { resolved = false; });
+            } else {
+                resolved = !memory_tracker->IsRegionGpuModified(device_addr, size);
+            }
         }
         if (resolved) {
+            g_dlbuf_tracker.Record(window, Common::FencedRDTSC() - call_t0,
+                                   static_cast<uint32_t>(std::min<u64>(size, 0xFFFF'FFFFu)),
+                                   is_write, call_busy, call_veto, dbg_cp_off, dbg_cp_sz,
+                                   req_off, dbg_wr_kind, dbg_wr_hash, dbg_wr_addr, dbg_wr_size);
             return true;
         }
+        g_perf_stats.dlbuf_off_retry_cnt.fetch_add(1, std::memory_order_relaxed);
     }
+    g_perf_stats.dlbuf_off_fail_cnt.fetch_add(1, std::memory_order_relaxed);
+    g_dlbuf_tracker.Record(window, Common::FencedRDTSC() - call_t0,
+                           static_cast<uint32_t>(std::min<u64>(size, 0xFFFF'FFFFu)), is_write,
+                           call_busy, call_veto, dbg_cp_off, dbg_cp_sz, req_off, dbg_wr_kind,
+                           dbg_wr_hash, dbg_wr_addr, dbg_wr_size);
     return false;
 }
 
 void BufferCache::RecordReadback(Readback& job) {
     const u64 win_size = readback_window_size ? readback_window_size : BYTES_PER_PAGE;
     {
-        std::scoped_lock lk{readback_mutex};
-        if (IsReadbackPending(job.window, win_size)) {
-            job.busy = true;
+        bool already_pending = false;
+        {
+            std::scoped_lock lk{readback_mutex};
+            if (IsReadbackPending(job.window, win_size)) {
+                std::erase(claiming_windows, job.window);
+                job.busy = true;
+                already_pending = true;
+            } else {
+                MergeReadbackReturns();
+            }
+        }
+        if (already_pending) {
+            readback_cv.notify_all();
             return;
         }
-        MergeReadbackReturns();
     }
     const u64 block = job.window >> block_shift;
     const auto* arena = GetArena(block, block);
     const u64 total_size_bytes =
         CollectDownloads(arena, job.window, win_size, job.copies);
     if (total_size_bytes == 0) {
+        memory_tracker->UnmarkRegionAsGpuModified(job.window, win_size, false);
+        {
+            std::scoped_lock lk{readback_mutex};
+            std::erase(claiming_windows, job.window);
+        }
+        readback_cv.notify_all();
         return;
     }
+
+    if (job.req_size > 0) {
+        const VAddr req_end = job.req_addr + job.req_size;
+        const VAddr base = arena->cpu_addr;
+        bool overlaps = false;
+        for (const auto& c : job.copies) {
+            const VAddr c_start = base + c.srcOffset;
+            const VAddr c_end = c_start + c.size;
+            if (c_start < req_end && job.req_addr < c_end) {
+                overlaps = true;
+                break;
+            }
+        }
+        if (overlaps) {
+            g_perf_stats.dlbuf_ovlp_cnt.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_perf_stats.dlbuf_disjoint_cnt.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (track_write_sources_) {
+            const auto& first = job.copies[0];
+            const VAddr c_start = base + first.srcOffset;
+            job.dbg_cp_off = static_cast<u16>(c_start >= job.window ? (c_start - job.window) : 0);
+            job.dbg_cp_sz = static_cast<u16>(std::min<u64>(first.size, 0xFFFFu));
+            const auto src = QueryLatestWriteSource(job.window, win_size);
+            job.dbg_wr_kind = src.kind;
+            job.dbg_wr_hash = src.hash;
+            job.dbg_wr_addr = src.addr;
+            job.dbg_wr_size = src.size;
+        }
+    }
+
+    const u64 curr_tick = scheduler.CurrentTick();
+    const u64 write_tick = QueryMaxGpuWriteTick(job.window, win_size);
+    const bool size_ok = total_size_bytes <= kAsyncStagingSlotBytes;
+    if (async_rb_enabled_ && size_ok && write_tick >= curr_tick) {
+        g_perf_stats.dlbuf_async_curr_cnt.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (async_rb_enabled_ && size_ok && write_tick < curr_tick && !HasPendingBindFor(arena)) {
+        s32 slot_idx = -1;
+        {
+            std::scoped_lock lk{readback_mutex};
+            const u64 free_mask = ~async_slot_busy_mask_;
+            if (free_mask != 0) {
+                const u32 idx = static_cast<u32>(std::countr_zero(free_mask));
+                if (idx < kAsyncStagingSlots) {
+                    async_slot_busy_mask_ |= (u64{1} << idx);
+                    async_slot_busy_atomic_.store(async_slot_busy_mask_, std::memory_order_release);
+                    async_slots_[idx] = AsyncReadbackSlot{
+                        .window = job.window,
+                        .win_size = win_size,
+                        .rb_tick = 0,
+                        .gpu_submitted = false,
+                        .active = true,
+                    };
+                    slot_idx = static_cast<s32>(idx);
+                }
+            }
+        }
+        if (slot_idx >= 0) {
+            const u64 slot_off = static_cast<u64>(slot_idx) * kAsyncStagingSlotBytes;
+            job.async_queue = true;
+            job.async_slot = slot_idx;
+            job.arena = arena;
+            job.arena_base = arena->cpu_addr;
+            job.wait_tick = write_tick;
+            job.write_seq = memory_tracker->GpuWriteSeq(job.window, win_size);
+            job.staging = Vulkan::StagingBufferRef{
+                .buffer = async_rb_staging_.get(),
+                .offset = slot_off,
+                .size = total_size_bytes,
+                .mapped = async_rb_staging_->mapped_data.data() + slot_off,
+                .type = MemoryType::HostCached,
+            };
+            for (auto& copy : job.copies) {
+                copy.dstOffset += slot_off;
+            }
+            if (scheduler.SubmittedTick() >= write_tick || scheduler.IsFree(write_tick)) {
+                SubmitAsyncCopyJob(job);
+                {
+                    std::scoped_lock lk{readback_mutex};
+                    async_slots_[slot_idx].rb_tick = job.tick;
+                    async_slots_[slot_idx].gpu_submitted = true;
+                    std::erase(claiming_windows, job.window);
+                    pending_readbacks.push_back(job.window);
+                }
+                readback_cv.notify_all();
+            } else {
+                job.needs_async_submit = true;
+                g_perf_stats.dlbuf_async_b2_cnt.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::scoped_lock lk{readback_mutex};
+                    std::erase(claiming_windows, job.window);
+                    pending_readbacks.push_back(job.window);
+                }
+                readback_cv.notify_all();
+            }
+            return;
+        }
+    }
+
     // Held until FinishReadback releases it; the pool reuses it once the GPU passes that release.
     job.staging = staging_pool.Request(total_size_bytes, MemoryType::HostCached, 0, true);
     for (auto& copy : job.copies) {
@@ -454,10 +740,70 @@ void BufferCache::RecordReadback(Readback& job) {
     job.tick = scheduler.CurrentTick();
     scheduler.Flush(Vulkan::Scheduler::FlushReason::Readback);
     std::scoped_lock lk{readback_mutex};
+    std::erase(claiming_windows, job.window);
     pending_readbacks.push_back(job.window);
 }
 
-void BufferCache::FinishReadback(const Readback& job) {
+void BufferCache::SubmitAsyncCopyJob(Readback& job) {
+    std::scoped_lock lk{async_copy_mutex_};
+    const bool need_work_wait = job.wait_tick > 0 && !scheduler.IsFree(job.wait_tick);
+    job.async_used_work_wait = need_work_wait;
+    if (!need_work_wait) {
+        g_perf_stats.dlbuf_async_free_cnt.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_perf_stats.dlbuf_async_wait_cnt.fetch_add(1, std::memory_order_relaxed);
+    }
+    const vk::CommandBuffer cmd = async_rb_cmd_pool_->Commit();
+    static constexpr vk::CommandBufferBeginInfo begin_info = {
+        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+    };
+    const auto begin_res = cmd.begin(begin_info);
+    ASSERT_MSG(begin_res == vk::Result::eSuccess, "Failed to begin async readback cmdbuf: {}",
+               vk::to_string(begin_res));
+    cmd.copyBuffer(job.arena->Handle(), async_rb_staging_->Handle(), job.copies);
+    static constexpr vk::MemoryBarrier2 host_barrier = {
+        .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+    };
+    static constexpr vk::DependencyInfo dep_info = {
+        .memoryBarrierCount = 1u,
+        .pMemoryBarriers = &host_barrier,
+    };
+    cmd.pipelineBarrier2(dep_info);
+    const auto end_res = cmd.end();
+    ASSERT_MSG(end_res == vk::Result::eSuccess, "Failed to end async readback cmdbuf: {}",
+               vk::to_string(end_res));
+
+    const u64 signal_tick = async_rb_semaphore_.NextTick();
+    job.tick = signal_tick;
+
+    const vk::Semaphore work_sema = scheduler.GetWorkSemaphore()->Handle();
+    const vk::Semaphore rb_sema = async_rb_semaphore_.Handle();
+    static constexpr vk::PipelineStageFlags wait_stage = vk::PipelineStageFlagBits::eTransfer;
+    const vk::TimelineSemaphoreSubmitInfo timeline_si = {
+        .waitSemaphoreValueCount = need_work_wait ? 1u : 0u,
+        .pWaitSemaphoreValues = need_work_wait ? &job.wait_tick : nullptr,
+        .signalSemaphoreValueCount = 1u,
+        .pSignalSemaphoreValues = &signal_tick,
+    };
+    const vk::SubmitInfo submit_info = {
+        .pNext = &timeline_si,
+        .waitSemaphoreCount = need_work_wait ? 1u : 0u,
+        .pWaitSemaphores = need_work_wait ? &work_sema : nullptr,
+        .pWaitDstStageMask = need_work_wait ? &wait_stage : nullptr,
+        .commandBufferCount = 1u,
+        .pCommandBuffers = &cmd,
+        .signalSemaphoreCount = 1u,
+        .pSignalSemaphores = &rb_sema,
+    };
+    const vk::Result submit_res = instance.GetAsyncCopyQueue().submit(submit_info, vk::Fence{});
+    ASSERT_MSG(submit_res != vk::Result::eErrorDeviceLost,
+               "Device lost during async readback submit");
+}
+
+bool BufferCache::FinishReadback(const Readback& job) {
     const u64 win_size = readback_window_size ? readback_window_size : BYTES_PER_PAGE;
     job.staging.Invalidate();
     // The write-back runs ahead of the verdict: other downloads of the window wait while this one
@@ -467,8 +813,18 @@ void BufferCache::FinishReadback(const Readback& job) {
         memory->TryWriteBacking(
             dst_addr, job.staging.mapped + (copy.dstOffset - job.staging.offset), copy.size);
     }
-    const bool unmarked = memory_tracker->TryUnmarkRegionAsGpuModified(
-        job.window, win_size, job.write_seq);
+    bool unmarked = false;
+    {
+        std::optional<CleanMutationGuard> guard;
+        if (job.is_write) {
+            guard.emplace(clean_epochs_, job.window, win_size);
+        }
+        unmarked = memory_tracker->TryUnmarkRegionAsGpuModified(
+            job.window, win_size, job.write_seq, job.is_write);
+    }
+    if (!unmarked) {
+        g_perf_stats.dlbuf_off_veto_cnt.fetch_add(1, std::memory_order_relaxed);
+    }
     {
         std::scoped_lock lk{readback_mutex};
         if (!unmarked) {
@@ -476,23 +832,62 @@ void BufferCache::FinishReadback(const Readback& job) {
                 readback_returns.emplace_back(job.arena_base + copy.srcOffset, copy.size);
             }
         }
+        if (job.async_slot >= 0) {
+            async_slots_[job.async_slot].active = false;
+            async_slot_busy_mask_ &= ~(u64{1} << job.async_slot);
+            async_slot_busy_atomic_.store(async_slot_busy_mask_, std::memory_order_release);
+        }
         std::erase(pending_readbacks, job.window);
     }
     readback_cv.notify_all();
-    // The staging pool belongs to the GPU thread.
-    liverpool->SendCommand([this, staging = job.staging] { staging_pool.FreeDeferred(staging); });
+    if (!job.async_queue) {
+        // The staging pool belongs to the GPU thread.
+        SendCacheCommandAsync([this, staging = job.staging] { staging_pool.FreeDeferred(staging); });
+    }
+    return unmarked;
+}
+
+bool BufferCache::TryHleCpuWrite(VAddr dst_addr, const void* src_ptr, u64 size) {
+    if (!dst_addr || !src_ptr || size == 0) {
+        return false;
+    }
+    if (memory->ClampRangeSize(dst_addr, size) != size) {
+        return false;
+    }
+    {
+        std::scoped_lock lk{readback_mutex};
+        if (IsReadbackPending(dst_addr, size) ||
+            IsWindowListPending(claiming_windows, dst_addr, size)) {
+            return false;
+        }
+    }
+    CleanMutationGuard guard{clean_epochs_, dst_addr, size};
+    if (memory_tracker->IsRegionGpuModified(dst_addr, size)) {
+        return false;
+    }
+    if (!memory->TryWriteBacking(std::bit_cast<void*>(dst_addr), src_ptr, size)) {
+        return false;
+    }
+    memory_tracker->MarkRegionAsCpuModified(dst_addr, size);
+    return true;
+}
+
+bool BufferCache::IsWindowListPending(const std::vector<VAddr>& windows, VAddr addr,
+                                      u64 size) const {
+    const u64 win_size = readback_window_size ? readback_window_size : BYTES_PER_PAGE;
+    return std::ranges::any_of(windows, [&](VAddr window) {
+        return window < addr + size && addr < window + win_size;
+    });
 }
 
 bool BufferCache::IsReadbackPending(VAddr addr, u64 size) const {
-    const u64 win_size = readback_window_size ? readback_window_size : BYTES_PER_PAGE;
-    return std::ranges::any_of(pending_readbacks, [&](VAddr window) {
-        return window < addr + size && addr < window + win_size;
-    });
+    return IsWindowListPending(pending_readbacks, addr, size);
 }
 
 void BufferCache::MergeReadbackReturns() {
     for (const auto& [addr, size] : readback_returns) {
         gpu_modified_ranges.Add(addr, size);
+        BumpGpuCleanEpoch(addr, size);
     }
     readback_returns.clear();
 }
@@ -559,7 +954,8 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
         !is_written && (skip_stream_buffer || size > stream_threshold) && size > 0;
     const size_t memo_set =
         fast_arena_eligible
-            ? ((device_addr >> 4) ^ (device_addr >> 16) ^ (device_addr >> 28) ^ size) &
+            ? ((device_addr >> 4) ^ (device_addr >> 16) ^ (device_addr >> 28) ^ size ^
+               (size >> 12)) &
                   (kCleanArenaSets - 1)
             : 0;
     const u64 pre_global_epoch = fast_arena_eligible ? ReadCleanGlobalEpoch() : 0;
@@ -582,6 +978,9 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             const auto& e = clean_arena_memo_[base + w];
             if (e.fast_gen == clean_fast_gen_ && e.addr == device_addr && e.size == size &&
                 (!is_texel_buffer || e.texel_epoch != 0)) {
+                if ((clean_arena_rr_[memo_set] & (kCleanArenaWays - 1)) == w) {
+                    ++clean_arena_rr_[memo_set];
+                }
                 if (prof) [[unlikely]] {
                     ++prof->obt_arena_cnt;
                     ++prof->obt_arena_hit;
@@ -629,6 +1028,9 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
                         texture_cache.ReadTexelGlobalEpoch() == clean_fast_texel_) {
                         e.fast_gen = clean_fast_gen_;
                     }
+                    if ((clean_arena_rr_[memo_set] & (kCleanArenaWays - 1)) == w) {
+                        ++clean_arena_rr_[memo_set];
+                    }
                     if (prof) [[unlikely]] {
                         ++prof->obt_arena_cnt;
                         ++prof->obt_arena_hit;
@@ -652,6 +1054,8 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
                                                      is_texel_buffer, prof ? &uploaded_bytes : nullptr);
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
+        BumpGpuCleanEpoch(device_addr, size);
+        NoteGpuBufferWrite(device_addr, size);
     }
     const u64 arena_offset = arena->Offset(device_addr);
     const bool texel_clear =
@@ -707,7 +1111,7 @@ std::optional<u64> BufferCache::StreamViaLane(VAddr device_addr, u32 size) {
     // non-coherent rings copy inline, and the lane has a single producer, the GPU thread.
     auto& lane = StreamCopyLane::Instance();
     if (!lane.Enabled() || size < lane.MinLaneBytes() || !stream_buffer.is_coherent ||
-        !liverpool->OnGpuThread()) {
+        !OnCacheThread()) {
         return std::nullopt;
     }
     Core::MemoryManager::BackingSpan spans[2];
@@ -753,13 +1157,198 @@ bool BufferCache::IsRegionCpuModified(VAddr addr, size_t size) {
 }
 
 bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
-    return memory_tracker->IsRegionGpuModified(addr, size);
+    if (size == 0) [[unlikely]] {
+        return false;
+    }
+    if (!Core::MemoryManager::OnCacheThreadFast() || size > std::numeric_limits<u32>::max())
+        [[unlikely]] {
+        return memory_tracker->IsRegionGpuModified(addr, size);
+    }
+    const u32 sz32 = static_cast<u32>(size);
+    const u64 b0 = addr >> kGpuCleanShift;
+    const u64 b1 = (addr + size - 1) >> kGpuCleanShift;
+    const u32 key_epoch =
+        (b0 == b1) ? gpu_clean_buckets_[b0 & (kGpuCleanBuckets - 1)].epoch
+                   : (gpu_clean_multi_epoch_ | 0x8000'0000u);
+    const size_t set =
+        ((addr >> 4) ^ (addr >> 15) ^ (addr >> 26) ^ sz32 ^ (sz32 >> 10)) & (kGpuCleanMemoSets - 1);
+    const size_t base = set * kGpuCleanMemoWays;
+    if (gpu_clean_memo_[base].epoch == key_epoch && gpu_clean_memo_[base].addr == addr &&
+        gpu_clean_memo_[base].size == sz32) {
+        return false;
+    }
+    if (gpu_clean_memo_[base + 1].epoch == key_epoch && gpu_clean_memo_[base + 1].addr == addr &&
+        gpu_clean_memo_[base + 1].size == sz32) {
+        return false;
+    }
+    const bool modified = memory_tracker->IsRegionGpuModified(addr, size);
+    if (!modified) {
+        const size_t way = (gpu_clean_rr_[set] ^= 1u);
+        gpu_clean_memo_[base + way] = GpuCleanEntry{
+            .addr = addr,
+            .size = sz32,
+            .epoch = key_epoch,
+        };
+    }
+    return modified;
 }
 
 void BufferCache::MarkRegionAsGpuModified(VAddr addr, size_t size) {
     texture_cache.MarkAsMaybeGpuDirty(addr, size);
     memory_tracker->MarkRegionAsGpuModified(addr, size);
     gpu_modified_ranges.Add(addr, size);
+    BumpGpuCleanEpoch(addr, size);
+    NoteGpuBufferWrite(addr, size);
+}
+
+bool BufferCache::HasPendingBindFor(const Buffer* arena) const noexcept {
+    return std::ranges::any_of(pending_binds,
+                               [arena](const ArenaBinds& b) { return b.arena == arena; });
+}
+
+void BufferCache::RecordGpuWriteTick(VAddr addr, u64 size, u64 tick) noexcept {
+    if (size == 0) {
+        return;
+    }
+    const GpuWriteSourceInfo src_info{
+        .hash = cur_write_hash_,
+        .addr = addr,
+        .size = size,
+        .tick = tick,
+        .kind = cur_write_kind_,
+    };
+    const u64 first_page = addr >> 12;
+    const u64 last_page = (addr + size - 1) >> 12;
+    if (last_page - first_page < 16) {
+        for (u64 p = first_page; p <= last_page; ++p) {
+            const u64 idx = p & (kFineWriteBuckets - 1);
+            auto& slot = gpu_write_fine_ticks_[idx];
+            if (slot < tick) {
+                slot = tick;
+            }
+            if (track_write_sources_) {
+                gpu_write_fine_srcs_[idx] = src_info;
+            }
+        }
+        return;
+    }
+    const u64 first_mid = addr >> 16;
+    const u64 last_mid = (addr + size - 1) >> 16;
+    if (last_mid - first_mid < 64) {
+        for (u64 m = first_mid; m <= last_mid; ++m) {
+            const u64 idx = m & (kMidWriteBuckets - 1);
+            auto& slot = gpu_write_mid_ticks_[idx];
+            if (slot < tick) {
+                slot = tick;
+            }
+            if (track_write_sources_) {
+                gpu_write_mid_srcs_[idx] = src_info;
+            }
+        }
+        return;
+    }
+    const VAddr end = addr + size;
+    for (auto& entry : large_gpu_writes_) {
+        if (entry.start == addr && entry.end == end) {
+            if (entry.tick < tick) {
+                entry.tick = tick;
+            }
+            return;
+        }
+    }
+    auto& slot = large_gpu_writes_[large_gpu_write_cursor_++ & (kLargeWriteSlots - 1)];
+    if (slot.tick > 0) {
+        g_perf_stats.dlbuf_async_ovf_cnt.fetch_add(1, std::memory_order_relaxed);
+        if (slot.tick > large_gpu_write_overflow_tick_) {
+            large_gpu_write_overflow_tick_ = slot.tick;
+        }
+    }
+    slot = LargeWriteEntry{
+        .start = addr,
+        .end = end,
+        .tick = tick,
+    };
+}
+
+u64 BufferCache::QueryMaxGpuWriteTick(VAddr addr, u64 size) const noexcept {
+    if (size == 0) {
+        return 0;
+    }
+    u64 max_tick = large_gpu_write_overflow_tick_;
+    const u64 first_page = addr >> 12;
+    const u64 last_page = (addr + size - 1) >> 12;
+    for (u64 p = first_page; p <= last_page; ++p) {
+        max_tick = std::max(max_tick, gpu_write_fine_ticks_[p & (kFineWriteBuckets - 1)]);
+    }
+    const u64 first_mid = addr >> 16;
+    const u64 last_mid = (addr + size - 1) >> 16;
+    for (u64 m = first_mid; m <= last_mid; ++m) {
+        max_tick = std::max(max_tick, gpu_write_mid_ticks_[m & (kMidWriteBuckets - 1)]);
+    }
+    const VAddr end = addr + size;
+    for (const auto& entry : large_gpu_writes_) {
+        if (entry.tick > max_tick && entry.end > addr && end > entry.start) {
+            max_tick = entry.tick;
+        }
+    }
+    return max_tick;
+}
+
+BufferCache::GpuWriteSourceInfo BufferCache::QueryLatestWriteSource(VAddr addr,
+                                                                    u64 size) const noexcept {
+    GpuWriteSourceInfo best{};
+    if (!track_write_sources_ || size == 0) {
+        return best;
+    }
+    const u64 first_page = addr >> 12;
+    const u64 last_page = (addr + size - 1) >> 12;
+    for (u64 p = first_page; p <= last_page; ++p) {
+        const auto& s = gpu_write_fine_srcs_[p & (kFineWriteBuckets - 1)];
+        if (s.tick >= best.tick && s.addr < addr + size && addr < s.addr + s.size) {
+            best = s;
+        }
+    }
+    const u64 first_mid = addr >> 16;
+    const u64 last_mid = (addr + size - 1) >> 16;
+    for (u64 m = first_mid; m <= last_mid; ++m) {
+        const auto& s = gpu_write_mid_srcs_[m & (kMidWriteBuckets - 1)];
+        if (s.tick >= best.tick && s.addr < addr + size && addr < s.addr + s.size) {
+            best = s;
+        }
+    }
+    return best;
+}
+
+void BufferCache::FenceAsyncReadbacksForGpuWrite(VAddr addr, u64 size) {
+    std::unique_lock lk{readback_mutex};
+    u64 mask = async_slot_busy_mask_;
+    const VAddr end = addr + size;
+    while (mask != 0) {
+        const u32 idx = static_cast<u32>(std::countr_zero(mask));
+        mask &= mask - 1;
+        auto& slot = async_slots_[idx];
+        if (!slot.active) {
+            continue;
+        }
+        if (slot.window < end && addr < slot.window + slot.win_size) {
+            if (!slot.gpu_submitted) {
+                readback_cv.wait(lk, [&] { return !slot.active || slot.gpu_submitted; });
+            }
+            if (slot.active && slot.gpu_submitted) {
+                pending_async_rb_wait_tick_ = std::max(pending_async_rb_wait_tick_, slot.rb_tick);
+            }
+        }
+    }
+}
+
+void BufferCache::NoteGpuBufferWrite(VAddr addr, u64 size) {
+    if (size == 0) {
+        return;
+    }
+    if (async_slot_busy_atomic_.load(std::memory_order_acquire) != 0) {
+        FenceAsyncReadbacksForGpuWrite(addr, size);
+    }
+    RecordGpuWriteTick(addr, size, scheduler.CurrentTick());
 }
 
 void BufferCache::ReadEdgeImagePages(const Image& image) {
@@ -1035,6 +1624,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
                                std::span{&copies[batch_start], copy_idx - batch_start});
             batch_start = copy_idx;
         }
+        NoteGpuBufferWrite(device_addr, size);
     }
     if (uploaded_bytes) {
         *uploaded_bytes = total_size_bytes;
@@ -1050,6 +1640,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         if (meta->type == TextureCache::MetaType::HTile) {
             static constexpr u32 ZmaskUncompressed = 0xf;
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, ZmaskUncompressed);
+            NoteGpuBufferWrite(device_addr, size);
             return true;
         } else if (meta->type == TextureCache::MetaType::CMask) {
             const auto expanded_value = CmaskColorExpandedValue(meta->num_samples);
@@ -1062,6 +1653,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
                 return false;
             }
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, *expanded_value);
+            NoteGpuBufferWrite(device_addr, size);
             return true;
         } else {
             LOG_WARNING(Render_Vulkan, "Unhandled metadata type {}",
@@ -1111,6 +1703,19 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
 }
 
 void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
+    if (pending_async_rb_wait_tick_ > 0) {
+        if (!async_rb_semaphore_.IsFree(pending_async_rb_wait_tick_)) {
+            async_rb_semaphore_.Refresh();
+        }
+        if (!async_rb_semaphore_.IsFree(pending_async_rb_wait_tick_)) {
+            if (info.num_wait_semas < info.wait_semas.size()) {
+                info.AddWait(async_rb_semaphore_.Handle(), pending_async_rb_wait_tick_);
+            } else {
+                async_rb_semaphore_.Wait(pending_async_rb_wait_tick_);
+            }
+        }
+        pending_async_rb_wait_tick_ = 0;
+    }
     if (pending_binds.empty()) {
         return;
     }
@@ -1151,6 +1756,29 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
     pending_binds.clear();
+}
+
+bool BufferCache::OnCacheThread() const noexcept {
+    if (cache_cmd_sink_.ctx) {
+        return cache_cmd_sink_.on_thread(cache_cmd_sink_.ctx);
+    }
+    return liverpool->OnGpuThread();
+}
+
+void BufferCache::SendCacheCommandSync(Common::UniqueFunction<void> fn) const {
+    if (cache_cmd_sink_.ctx) {
+        cache_cmd_sink_.send_sync(cache_cmd_sink_.ctx, std::move(fn));
+        return;
+    }
+    liverpool->SendCommand<true>(std::move(fn));
+}
+
+void BufferCache::SendCacheCommandAsync(Common::UniqueFunction<void> fn) const {
+    if (cache_cmd_sink_.ctx) {
+        cache_cmd_sink_.send_async(cache_cmd_sink_.ctx, std::move(fn));
+        return;
+    }
+    liverpool->SendCommand(std::move(fn));
 }
 
 } // namespace VideoCore

@@ -132,10 +132,19 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
     : cpu_addr{cpu_addr_}, size_bytes{size_bytes_}, mem_type{mem_type_},
       buffer{instance.GetDevice(), instance.GetAllocator()} {
 
+    const std::array sparse_queue_families = {
+        instance.GetGraphicsQueueFamilyIndex(),
+        instance.GetAsyncCopyQueueFamilyIndex(),
+    };
+    const bool concurrent_sparse =
+        mem_type_ == MemoryType::Sparse && instance.HasDistinctAsyncCopyQueueFamily();
     vk::BufferCreateInfo buffer_ci = {
         .size = size_bytes,
         .usage = AllFlags,
-        .sharingMode = vk::SharingMode::eExclusive,
+        .sharingMode =
+            concurrent_sparse ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = concurrent_sparse ? 2u : 0u,
+        .pQueueFamilyIndices = concurrent_sparse ? sparse_queue_families.data() : nullptr,
     };
     VmaAllocationInfo alloc_info{};
     buffer.Create(buffer_ci, mem_type, &alloc_info);

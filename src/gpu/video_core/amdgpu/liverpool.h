@@ -96,7 +96,10 @@ public:
             });
         }
         idle_waiters_.fetch_sub(1, std::memory_order_release);
+        WaitRasterizerCacheIdle();
     }
+
+    void WaitRasterizerCacheIdle() noexcept;
 
     bool IsGpuIdle() const {
         return num_submits == 0 && num_commands == 0 && !is_processing;

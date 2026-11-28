@@ -123,6 +123,13 @@ public:
             static_cast<u32>(std::clamp(Number("RC_VK_BACKEND_SPIN_US", "BB_VK_BACKEND_SPIN_US", 150), 0L, 2000L));
         return value;
     }
+    bool IsCpAsyncEnabled() { static const auto value = Flag("RC_CP_ASYNC", "BB_CP_ASYNC", true); return value; }
+    u32 GetCpAsyncSpinUs() {
+        static const auto value =
+            static_cast<u32>(std::clamp(Number("RC_CP_ASYNC_SPIN_US", "BB_CP_ASYNC_SPIN_US", 150), 0L, 2000L));
+        return value;
+    }
+    bool IsCpAsyncSyncFence() { static const auto value = Flag("RC_CP_ASYNC_SYNC_FENCE", "BB_CP_ASYNC_SYNC_FENCE", false); return value; }
     bool IsOneThreadPerCore() { return false; }
     bool IsVertexLayoutMemo() { return true; }
     bool IsCoveredRangeSkip() { return true; }
@@ -187,6 +194,7 @@ public:
     bool IsSpecMruPermProbe() { static const auto value = Flag("RC_SPEC_MRU_PERM_PROBE", "BB_SPEC_MRU_PERM_PROBE", true); return value; }
     bool IsClampAutoVtx() { static const auto value = Flag("RC_CLAMP_AUTO_VTX", "BB_CLAMP_AUTO_VTX", true); return value; }
     bool IsPerfLog() { static const auto value = Flag("RC_PERF_LOG", "BB_PERF_LOG", false); return value; }
+    bool IsC52fCpuCopy() { static const auto value = Flag("RC_C52F_CPU_COPY", "BB_C52F_CPU_COPY", true); return value; }
     u64 GetReadbackWindow() {
         static const auto value = [] {
             const char* env = std::getenv("RC_READBACK_WINDOW");
