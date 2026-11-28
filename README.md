@@ -9,10 +9,10 @@ ReCasted is a minimal, lightweight High-Level Emulation (HLE) compatibility laye
 
 By bridging Sony Orbis OS system calls and the Liverpool GNM graphics pipeline directly into Win32/Linux POSIX APIs and Vulkan 1.3, ReCasted allows the unmodified game binary to execute as a native host process.
 
-**This repository is a mirror.** The main project lives at [GitLab](https://gitlab.com/AndyALRLabs/ReCasted/). Releases are published here as well.
+**This repository is a mirror.** The main project lives at [AndyALRLabs/GitLab](https://gitlab.com/AndyALRLabs/ReCasted/). Releases are published here as well.
 
-Platforms: Windows, Linux
+Platforms: Windows 10/11, X64 Linux
 
-Requirements: a legally obtained copy of the game (version 1.09). No game files are included in this project.
+Requirements: a legally obtained copy of the game (version 1.09), more details on GitLab. No game files are included in this project.
 
-Status and known issues: see the GitLab repository.
+Status and known issues: see the GitLab repository. You can also leave an issue on GitHub (but I rarely check there)
