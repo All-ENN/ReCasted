@@ -51,6 +51,7 @@ enum class ObtainBufferFlags {
     IsTexelBuffer = 1 << 1,
     IgnoreStreamBuffer = 1 << 2,
     InvalidateTextureCache = 1 << 3,
+    ReadbackWatch = 1 << 4,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ObtainBufferFlags)
 
@@ -162,6 +163,8 @@ public:
     /// Mark region as modified from the GPU
     void MarkRegionAsGpuModified(VAddr addr, size_t size);
 
+    static constexpr u64 kReadbackWatchMaxBytes = 64_KB;
+
     /// Synchronizes all buffers needed for DMA.
     void SynchronizeDmaBuffers();
 
@@ -190,6 +193,9 @@ public:
     }
     /// Performs an HLE CPU write directly to backing memory when destination pages are CPU-owned.
     bool TryHleCpuWrite(VAddr dst_addr, const void* src_ptr, u64 size);
+    bool ConsumePendingReadbackWatchFlush() noexcept {
+        return std::exchange(pending_readback_watch_flush_, false);
+    }
 
 private:
     struct ArenaBinds {
@@ -548,6 +554,7 @@ private:
     u64 async_slot_busy_mask_{0};
     std::atomic<u64> async_slot_busy_atomic_{0};
     u64 pending_async_rb_wait_tick_{0};
+    bool pending_readback_watch_flush_{false};
 };
 
 } // namespace VideoCore

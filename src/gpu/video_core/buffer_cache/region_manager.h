@@ -146,6 +146,7 @@ public:
           readback_offload{EmulatorSettings.IsReadbackOffload()} {
         cpu.Fill(true);
         gpu.Fill(false);
+        gpu_read.Fill(false);
     }
     explicit RegionManager() = default;
 
@@ -214,7 +215,7 @@ public:
                                                                 watcher_bounds, index, mask);
         });
         const auto write_op = GetPageOp<Type::CPU>(cpu_op);
-        const auto read_op = GetPageOp<Type::GPU>(gpu_op);
+        const auto read_op = ResolveGpuPageOp<gpu_op>();
         update_watchers &= write_op != PageOp::None || read_op != PageOp::None;
         if (update_watchers) {
             tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot, read_prot,
@@ -225,6 +226,60 @@ public:
         if constexpr (locked) {
             mutex.unlock();
         }
+    }
+
+    /// Marks [offset, offset + size) as GPU-modified and arms targeted CPU read-watch on its
+    /// pages even in Relaxed readbacks mode, so pure-CPU reads of copy-to-CPU targets trigger
+    /// readback downloads without enabling global Precise tracking.
+    void MarkReadWatch(u64 offset, u64 size) {
+        if (size == 0 || readbacks_mode == GpuReadbacksMode::Disabled) {
+            return;
+        }
+        if (readbacks_mode == GpuReadbacksMode::Precise) {
+            ChangeRegionState<StateOp::Clear, StateOp::Set>(offset, size);
+            return;
+        }
+        const auto bounds = GetBounds(offset, size);
+        RegionBits write_prot;
+        RegionBits read_prot;
+        Bounds watcher_bounds = MIN_BOUNDS;
+        bool has_write_prot = false;
+        bool has_read_prot = false;
+
+        mutex.lock();
+        IterateWords(bounds, [&](u64 index, u64 mask) {
+            const u64 w_delta = cpu[index] & mask;
+            const u64 r_delta = (~gpu_read[index]) & mask;
+            write_prot[index] = w_delta;
+            read_prot[index] = r_delta;
+            has_write_prot |= (w_delta != 0);
+            has_read_prot |= (r_delta != 0);
+            const u64 prot_word = w_delta | r_delta;
+            if (prot_word) {
+                ExtendBounds(watcher_bounds, index, prot_word);
+            }
+            // Update state under mutex before arming PROT_NONE so concurrent lock-free
+            // IsRegionGpuModified checks after a read fault observe gpu == 1.
+            if (w_delta) {
+                cpu[index] &= ~w_delta;
+                UpdateSummaries(cpu, index);
+            }
+            gpu[index] |= mask;
+            ++gpu_write_seq[index];
+            UpdateSummaries(gpu, index);
+            if (r_delta) {
+                gpu_read[index] |= r_delta;
+                UpdateSummaries(gpu_read, index);
+            }
+        });
+
+        const PageOp write_op = has_write_prot ? PageOp::Track : PageOp::None;
+        const PageOp read_op = has_read_prot ? PageOp::Track : PageOp::None;
+        if (write_op != PageOp::None || read_op != PageOp::None) {
+            tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot, read_prot,
+                                                 write_op, read_op);
+        }
+        mutex.unlock();
     }
 
     template <Type type, StateOp cpu_op, StateOp gpu_op, bool locked = true>
@@ -265,7 +320,7 @@ public:
             func(cpu_addr + start_page * BYTES_PER_PAGE, (end_page - start_page) * BYTES_PER_PAGE);
         }
         const auto write_op = GetPageOp<Type::CPU>(cpu_op);
-        const auto read_op = GetPageOp<Type::GPU>(gpu_op);
+        const auto read_op = ResolveGpuPageOp<gpu_op>();
         update_watchers &= write_op != PageOp::None || read_op != PageOp::None;
         if (update_watchers) {
             tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot, read_prot,
@@ -339,21 +394,11 @@ public:
             if (!target) continue;
 
             write_prot[i] = target;
-            if (i <= watcher_bounds.start_word) {
-                watcher_bounds.start_word = i;
-                watcher_bounds.start_page = std::countr_zero(target);
-            }
-            if (i >= watcher_bounds.end_word) {
-                watcher_bounds.end_word = i;
-                watcher_bounds.end_page = PAGES_PER_WORD - std::countl_zero(target) - 1;
-            }
+            ExtendBounds(watcher_bounds, i, target);
             update_watchers = true;
 
             cpu[i] |= target;
-            const u64 summary_bit = u64{1} << i;
-            cpu.set_summary = cpu[i] ? (cpu.set_summary | summary_bit) : (cpu.set_summary & ~summary_bit);
-            cpu.clear_summary = cpu[i] != ~u64{0} ? (cpu.clear_summary | summary_bit)
-                                                  : (cpu.clear_summary & ~summary_bit);
+            UpdateSummaries(cpu, i);
         }
 
         if (update_watchers) {
@@ -364,6 +409,38 @@ public:
     }
 
 private:
+    static constexpr void ExtendBounds(Bounds& bounds, u64 index, u64 prot_word) noexcept {
+        if (index <= bounds.start_word) {
+            bounds.start_word = index;
+            bounds.start_page = std::countr_zero(prot_word);
+        }
+        if (index >= bounds.end_word) {
+            bounds.end_word = index;
+            bounds.end_page = PAGES_PER_WORD - std::countl_zero(prot_word) - 1;
+        }
+    }
+
+    static constexpr void UpdateSummaries(RegionBits& bits, u64 index) noexcept {
+        const u64 summary_bit = u64{1} << index;
+        bits.set_summary =
+            bits[index] ? (bits.set_summary | summary_bit) : (bits.set_summary & ~summary_bit);
+        bits.clear_summary = bits[index] != ~u64{0} ? (bits.clear_summary | summary_bit)
+                                                    : (bits.clear_summary & ~summary_bit);
+    }
+
+    template <StateOp gpu_op>
+    constexpr PageOp ResolveGpuPageOp() const noexcept {
+        if (readbacks_mode == GpuReadbacksMode::Precise) {
+            return GetPageOp<Type::GPU>(gpu_op);
+        }
+        if constexpr (gpu_op == StateOp::Clear) {
+            if (readbacks_mode == GpuReadbacksMode::Relaxed && gpu_read.set_summary != 0) {
+                return PageOp::Untrack;
+            }
+        }
+        return PageOp::None;
+    }
+
     template <StateOp op>
     constexpr static u64 Apply(u64 word, u64 mask) {
         if constexpr (op == StateOp::Clear) {
@@ -386,20 +463,21 @@ private:
             prot_word |= write_prot[index];
         }
         if constexpr (gpu_op != StateOp::None) {
-            const u64 prev = gpu[index];
-            const u64 next = Apply<gpu_op>(prev, mask);
-            read_prot[index] = (next ^ prev) & mask;
-            prot_word |= read_prot[index];
+            if (readbacks_mode == GpuReadbacksMode::Precise) {
+                const u64 prev = gpu[index];
+                const u64 next = Apply<gpu_op>(prev, mask);
+                read_prot[index] = (next ^ prev) & mask;
+                prot_word |= read_prot[index];
+            } else if constexpr (gpu_op == StateOp::Clear) {
+                const u64 clear_rw = gpu_read[index] & mask;
+                read_prot[index] = clear_rw;
+                prot_word |= clear_rw;
+            } else {
+                read_prot[index] = 0;
+            }
         }
         if (prot_word) {
-            if (index <= bounds.start_word) {
-                bounds.start_word = index;
-                bounds.start_page = std::countr_zero(prot_word);
-            }
-            if (index >= bounds.end_word) {
-                bounds.end_word = index;
-                bounds.end_page = PAGES_PER_WORD - std::countl_zero(prot_word) - 1;
-            }
+            ExtendBounds(bounds, index, prot_word);
             return true;
         }
         return false;
@@ -407,23 +485,22 @@ private:
 
     template <StateOp cpu_op, StateOp gpu_op>
     constexpr void UpdateState(u64 index, u64 mask) {
-        const u64 summary_bit = u64{1} << index;
         if constexpr (cpu_op != StateOp::None) {
             cpu[index] = Apply<cpu_op>(cpu[index], mask);
-            cpu.set_summary =
-                cpu[index] ? (cpu.set_summary | summary_bit) : (cpu.set_summary & ~summary_bit);
-            cpu.clear_summary = cpu[index] != ~u64{0} ? (cpu.clear_summary | summary_bit)
-                                                      : (cpu.clear_summary & ~summary_bit);
+            UpdateSummaries(cpu, index);
         }
         if constexpr (gpu_op != StateOp::None) {
             gpu[index] = Apply<gpu_op>(gpu[index], mask);
             if constexpr (gpu_op == StateOp::Set) {
                 ++gpu_write_seq[index];
             }
-            gpu.set_summary =
-                gpu[index] ? (gpu.set_summary | summary_bit) : (gpu.set_summary & ~summary_bit);
-            gpu.clear_summary = gpu[index] != ~u64{0} ? (gpu.clear_summary | summary_bit)
-                                                      : (gpu.clear_summary & ~summary_bit);
+            UpdateSummaries(gpu, index);
+            if constexpr (gpu_op == StateOp::Clear) {
+                if (gpu_read[index] & mask) {
+                    gpu_read[index] &= ~mask;
+                    UpdateSummaries(gpu_read, index);
+                }
+            }
         }
     }
 
@@ -472,7 +549,7 @@ private:
             // gpu_write_seq, so it is never skipped.
             return readback_offload || any_clear(gpu);
         } else if constexpr (gpu_op == StateOp::Clear) {
-            return any_set(gpu);
+            return any_set(gpu) || (gpu_read.set_summary != 0 && any_set(gpu_read));
         } else {
             return false;
         }
@@ -480,7 +557,7 @@ private:
 
     template <Type type>
         requires(std::popcount(std::to_underlying(type)) == 1)
-    constexpr PageOp GetPageOp(StateOp state_op) {
+    constexpr PageOp GetPageOp(StateOp state_op) const noexcept {
         if constexpr (type == Type::CPU) {
             if (state_op == StateOp::Set) {
                 return PageOp::Untrack;
@@ -512,6 +589,7 @@ private:
     u32 readbacks_mode;
     bool readback_offload{};
     RegionBits gpu;
+    RegionBits gpu_read;
     RegionBits cpu;
     /// Advanced by every GPU mark of a word, including marks of pages already GPU modified.
     std::array<u64, NUM_REGION_WORDS> gpu_write_seq{};

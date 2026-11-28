@@ -761,10 +761,13 @@ private:
     void ExecCacheDispatch(const CpDispatchPayload& p, const u8* trailing);
     void ExecCacheDispatchIndirect(const CpDispatchIndirectPayload& p, const u8* trailing);
     void FinishOnCacheThread();
+    void FrontMarkComputeFenceSync(const Shader::Info& cs) noexcept;
+    void FlushAfterComputeDispatch(bool check_interval);
 
     bool cp_async_{false};
     bool cp_async_sync_fence_{true};
     bool front_pending_dma_copy_{false};
+    bool front_pending_fence_sync_{false};
     std::unique_ptr<VideoCore::FrontStreamBuffer> front_stream_buffer_;
 
     // CP-Cache exclusive register & stamp mirror

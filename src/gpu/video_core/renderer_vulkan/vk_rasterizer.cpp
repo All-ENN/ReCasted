@@ -42,6 +42,8 @@ namespace Vulkan {
 
 namespace Skipcache = VideoCore::Skipcache;
 
+static constexpr u64 kLinearCopyShaderHash = 0xc52f5136ULL;
+
 // Every log site expands to a logger map lookup, a shared pointer round trip,
 // a thread name query and a format pack; the bind path's cold sites stay out
 // of its lines behind these.
@@ -1202,9 +1204,7 @@ void Rasterizer::DispatchDirect() {
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    if (flush_draw_interval_ != 0) {
-        MaybeIntervalFlush(false);
-    }
+    FlushAfterComputeDispatch(true);
     if (cp_prof) [[unlikely]] {
         cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
     }
@@ -1267,6 +1267,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
+    FlushAfterComputeDispatch(false);
     if (cp_prof) [[unlikely]] {
         cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
     }
@@ -1816,11 +1817,27 @@ void Rasterizer::OnSubmit() {
     runtime.TickFrame();
 }
 
+void Rasterizer::FlushAfterComputeDispatch(bool check_interval) {
+    if (front_stream_buffer_ && front_stream_buffer_->ShouldFlushForWaiter()) {
+        buffer_cache.ConsumePendingReadbackWatchFlush();
+        scheduler.Flush(Scheduler::FlushReason::Drain);
+    } else if (buffer_cache.ConsumePendingReadbackWatchFlush()) {
+        // Submit ReadbackWatch compute copies right away so EventWriteEop and subsequent CPU
+        // reads observe an already-submitted write_tick and stay on the async readback path.
+        scheduler.Flush(Scheduler::FlushReason::Writer);
+    } else if (check_interval && flush_draw_interval_ != 0) {
+        MaybeIntervalFlush(false);
+    }
+}
+
 void Rasterizer::OnFence() {
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
-        if (cp_async_sync_fence_) {
+        if (cp_async_sync_fence_ &&
+            (front_pending_dma_copy_ || front_pending_fence_sync_ ||
+             texture_cache.HasPendingDownloads())) {
             RunOnCacheThreadSync([this] { texture_cache.ProcessDownloadImages(); });
             front_pending_dma_copy_ = false;
+            front_pending_fence_sync_ = false;
             return;
         }
         cp_stage_stream_->BeginPacket(CpStageOp::OnFence, 0);
@@ -3478,6 +3495,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 if (desc.is_written) {
                     flags |= VideoCore::ObtainBufferFlags::IsWritten;
                     buffer_cache.SetWriteSourceDebug(is_compute_stage ? 2 : 1, stage.pgm_hash);
+                    if (is_compute_stage && stage.pgm_hash == kLinearCopyShaderHash &&
+                        raw_size > 0 && raw_size <= VideoCore::BufferCache::kReadbackWatchMaxBytes) {
+                        flags |= VideoCore::ObtainBufferFlags::ReadbackWatch;
+                    }
                 }
                 if (desc.is_formatted) {
                     flags |= VideoCore::ObtainBufferFlags::IsTexelBuffer;
@@ -5176,10 +5197,11 @@ void Rasterizer::WaitCacheIdle() {
 
 void Rasterizer::OnBeforeCpWrite() {
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast() &&
-        (front_pending_dma_copy_ || !cp_async_sync_fence_)) {
+        (front_pending_dma_copy_ || front_pending_fence_sync_ || !cp_async_sync_fence_)) {
         DropCopyHold(hold_drops_wait_);
         cp_stage_stream_->WaitDrained();
         front_pending_dma_copy_ = false;
+        front_pending_fence_sync_ = false;
     }
 }
 
@@ -6138,14 +6160,15 @@ void Rasterizer::FrontDispatchDirect() {
         front_prof_cur_.res_ticks += Common::FencedRDTSC() - t1;
     }
 
+    FrontMarkComputeFenceSync(cs);
     u64 c52f_seq = 0;
-    static constexpr u64 kLinearCopyShaderHash = 0xc52f5136ULL;
     if (cs.pgm_hash == kLinearCopyShaderHash && EmulatorSettings.IsC52fCpuCopy()) {
         LinearCopyMatch m{};
         if (MatchSmallLinearCopyC52f(cs, cs_program, front_buf_slots_.data(),
                                      static_cast<u32>(front_buf_slots_.size()),
                                      buffer_cache.GetStreamThreshold(), m)) {
             c52f_seq = FrontRecordPendingC52fWrite(m.dst->address, m.copy_size);
+            front_pending_fence_sync_ = true;
         }
     }
 
@@ -6184,6 +6207,19 @@ void Rasterizer::FrontDispatchDirect() {
     cp_stage_stream_->CommitPacket(!in_packet_run_);
 }
 
+void Rasterizer::FrontMarkComputeFenceSync(const Shader::Info& cs) noexcept {
+    if (cs.pgm_hash != kLinearCopyShaderHash) {
+        return;
+    }
+    for (const auto& slot : front_buf_slots_) {
+        if (slot.is_written && slot.size > 0 &&
+            slot.size <= VideoCore::BufferCache::kReadbackWatchMaxBytes) {
+            front_pending_fence_sync_ = true;
+            return;
+        }
+    }
+}
+
 void Rasterizer::FrontDispatchIndirect(VAddr address, u32 offset, u32 size) {
     const bool prof = front_prof_active_;
     const u64 t0 = prof ? Common::FencedRDTSC() : 0;
@@ -6214,6 +6250,7 @@ void Rasterizer::FrontDispatchIndirect(VAddr address, u32 offset, u32 size) {
     if (owned_hold && !in_packet_run_) {
         DropCopyHold(hold_drops_cmd_);
     }
+    FrontMarkComputeFenceSync(pipeline->GetStage(Shader::SwStage::Compute));
     if (prof) {
         front_prof_cur_.res_ticks += Common::FencedRDTSC() - t1;
     }
@@ -6760,11 +6797,7 @@ void Rasterizer::ExecCacheDispatch(const CpDispatchPayload& p, const u8* trailin
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    if (front_stream_buffer_ && front_stream_buffer_->ShouldFlushForWaiter()) {
-        scheduler.Flush(Scheduler::FlushReason::Drain);
-    } else if (flush_draw_interval_ != 0) {
-        MaybeIntervalFlush(false);
-    }
+    FlushAfterComputeDispatch(true);
     if (cp_prof) [[unlikely]] {
         cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
     }
@@ -6834,9 +6867,7 @@ void Rasterizer::ExecCacheDispatchIndirect(const CpDispatchIndirectPayload& p, c
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    if (front_stream_buffer_ && front_stream_buffer_->ShouldFlushForWaiter()) {
-        scheduler.Flush(Scheduler::FlushReason::Drain);
-    }
+    FlushAfterComputeDispatch(false);
     if (cp_prof) [[unlikely]] {
         cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
     }

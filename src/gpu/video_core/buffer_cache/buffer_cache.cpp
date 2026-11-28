@@ -1053,6 +1053,10 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
     const bool synced_from_image = SynchronizeMemory(arena, device_addr, size, is_written,
                                                      is_texel_buffer, prof ? &uploaded_bytes : nullptr);
     if (is_written) {
+        if (True(flags & ObtainBufferFlags::ReadbackWatch)) {
+            memory_tracker->MarkRegionAsGpuReadWatch(device_addr, size);
+            pending_readback_watch_flush_ = true;
+        }
         gpu_modified_ranges.Add(device_addr, size);
         BumpGpuCleanEpoch(device_addr, size);
         NoteGpuBufferWrite(device_addr, size);

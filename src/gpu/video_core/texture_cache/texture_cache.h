@@ -192,10 +192,10 @@ public:
         return tile_manager;
     }
 
-    /// Whether a storage image download is queued; read on the GPU thread,
-    /// which is the only writer of the queue.
+    /// Whether a storage/render-target linear image download is queued; atomic so CP-Front
+    /// can query it without locking download_images_mutex.
     bool HasPendingDownloads() const noexcept {
-        return !download_images.empty();
+        return has_pending_downloads_.load(std::memory_order_acquire);
     }
 
     /// Invalidates any image in the logical page range.
@@ -921,6 +921,7 @@ private:
     u64 findimg_evictions_{};
     u64 findimg_touch_seq_{};
     std::mutex download_images_mutex;
+    std::atomic<bool> has_pending_downloads_{false};
     std::unordered_map<VAddr, MetaDataInfo> surface_metas;
     // Exact-address filter fields, dense and indexed by ImageId: a copy of what
     // the filter otherwise read from the cold lines of the candidate's Image

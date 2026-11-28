@@ -180,6 +180,7 @@ void TextureCache::ProcessDownloadImages() {
             recorded |= DownloadImageMemoryAsync(image_id);
         }
         download_images.clear();
+        has_pending_downloads_.store(false, std::memory_order_release);
         if (recorded) {
             // Makes the copies visible to the background writer's host reads.
             const vk::MemoryBarrier2 barrier = {
@@ -229,6 +230,7 @@ void TextureCache::ProcessDownloadImages() {
         });
     }
     download_images.clear();
+    has_pending_downloads_.store(false, std::memory_order_release);
 
     if (pending_writes.empty()) {
         return;
@@ -1465,6 +1467,7 @@ void TextureCache::FindTextureStorage(Image& image, ImageId image_id) {
         image.info.guest_address != 0) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
+        has_pending_downloads_.store(true, std::memory_order_release);
     }
     UpdateImage(image, image_id, RefreshSite::Stor);
     PhotoReadback::Track(image, image_id);
@@ -1539,6 +1542,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
+        has_pending_downloads_.store(true, std::memory_order_release);
     }
     image.usage.render_target = 1u;
     UpdateImage(image, image_id, RefreshSite::RT);
@@ -2465,6 +2469,7 @@ void TextureCache::DeleteImage(ImageId image_id) {
         std::unique_lock lk{download_images_mutex};
         if (download_images.contains(image_id)) {
             download_images.erase(image_id);
+            has_pending_downloads_.store(!download_images.empty(), std::memory_order_release);
         }
     }
 
