@@ -7,7 +7,7 @@ echo          ReCasted - Ratchet and Clank PS4 Loader
 echo =======================================================
 echo.
 
-:: Language: 1=English (US), 8=Russian, 2=French, 3=Spanish, 4=German, 5=Italian, 7=Portuguese, 16=Polish, 19=Turkish, etc.
+:: Language: 1=English (US), 8=Russian, 2=French, 3=Spanish, 4=German, 5=Italian, 7=Portuguese, 16=Polish, 17=Portuguese (BR), 19=Turkish, 20=Spanish (LA), 22=French (CA), etc.
 if not defined RC_LANGUAGE set "RC_LANGUAGE=1"
 
 :: Red Zone AOT Protection: 0=disabled (default, high FPS), 1=enabled (for Intel 11th+ Gen CPU stability)

@@ -122,9 +122,12 @@ static const LanguageEntry kLanguages[] = {
     { 14, "14 - Danish (Dansk)",           "Danish",          "Danish (14)" },
     { 15, "15 - Norwegian (Norsk)",         "Norwegian",       "Norwegian (15)" },
     { 16, "16 - Polish (Polski)",           "Polish",          "Polish (16)" },
+    { 17, "17 - Portuguese (Brazil)",       "Portuguese (BR)", "Portuguese (Brazil) (17)" },
     { 18, "18 - English (United Kingdom)",  "English (UK)",    "English (UK) (18)" },
     { 19, "19 - Turkish (T\xC3\xBCrk\xC3\xA7\x65)", "Turkish",    "Turkish (19)" },
-    { 21, "21 - Arabic",                    "Arabic",          "Arabic (21)" }
+    { 20, "20 - Spanish (Latin America)",   "Spanish (LA)",    "Spanish (Latin America) (20)" },
+    { 21, "21 - Arabic",                    "Arabic",          "Arabic (21)" },
+    { 22, "22 - French (Canada)",           "French (CA)",     "French (Canada) (22)" }
 };
 static const int kLanguageCount = sizeof(kLanguages) / sizeof(kLanguages[0]);
 

@@ -212,11 +212,10 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             cfg.language = j["language"].get<int>();
         }
 
-        // Migrate legacy language IDs
+        // Migrate legacy v0.1 custom language IDs to PS4 SCE IDs
         if (cfg.language == 9)  cfg.language = 16; // Polish
         if (cfg.language == 10) cfg.language = 7;  // Portuguese
         if (cfg.language == 11) cfg.language = 19; // Turkish
-        if (cfg.language == 17) cfg.language = 7;  // Brazilian Portuguese fallback to PT
 
         if (j.contains("user_dir")) {
             cfg.user_dir = j["user_dir"].get<std::string>();
