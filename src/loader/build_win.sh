@@ -73,6 +73,7 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/common/trophy_db.cpp \
          "$ROOT"/src/loader/redzone_aot.cpp \
          "$ROOT"/src/runtime/runtime_occlusion_static.cpp \
+         "$ROOT"/src/runtime/runtime_mouse_camera.cpp \
          "$ROOT"/src/loader/patch_engine.cpp; do cxxob "$s"; done
 
 echo "== Linking rcps4-probe.exe =="

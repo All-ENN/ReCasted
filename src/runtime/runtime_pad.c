@@ -28,6 +28,7 @@
  * BB_PAD_CENTER_CAL=0 disables the measurement. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "runtime_mouse_camera.h"
 #include "gpu/bbgpu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -608,7 +609,7 @@ static void sample_host(PadData *d) {
     int wheel_up=0, wheel_down=0;
     bbgpu_mouse_take(&mouse_dx,&mouse_dy,&wheel_up,&wheel_down);
     const int captured=bbgpu_mouse_captured();
-    if (bbgpu_overlay_captures_input()) { apply_mouse_look(d,0,0,d->timestamp,0); return; } /* menu open: neutral input */
+    if (bbgpu_overlay_captures_input()) { runtime_mouse_camera_reset(); apply_mouse_look(d,0,0,d->timestamp,0); return; } /* menu open: neutral input */
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     mouse_buttons=captured && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(NULL,NULL) : 0;
     mouse_wheel_step(d->timestamp,captured ? wheel_up : 0,captured ? wheel_down : 0);
@@ -646,7 +647,18 @@ static void sample_host(PadData *d) {
         if (touch_right) touch_click(d,1);
     }
     apply_keyboard(d,k); /* the bound mouse buttons too */
-    apply_mouse_look(d,mouse_dx,mouse_dy,d->timestamp,captured);
+    const int pad_look_active = (abs((int)d->right_x - 128) > 4 || abs((int)d->right_y - 128) > 4) ? 1 : 0;
+    if (!captured || !mouse_look) {
+        runtime_mouse_camera_reset();
+    }
+    if (runtime_mouse_camera_is_active(d->timestamp)) {
+        if (captured && mouse_look) {
+            runtime_mouse_camera_feed(mouse_dx,mouse_dy,mouse_sensitivity,mouse_invert_y,pad_look_active,d->timestamp);
+        }
+        apply_mouse_look(d,0,0,d->timestamp,0);
+    } else {
+        apply_mouse_look(d,mouse_dx,mouse_dy,d->timestamp,captured);
+    }
 }
 
 /* BB_PAD_FILE=<file>: scripted input for automated runs. The file holds whitespace-separated
