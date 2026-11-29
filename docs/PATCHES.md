@@ -70,7 +70,7 @@ Patch payloads support variable substitution from parameters and arithmetic eval
 | Patch File | Description | Options & Requirements |
 |---|---|---|
 | `patches/fps_target.toml` | Framerate scale unlock (native 60 FPS is configured in Settings) | 90 FPS, 120 FPS, 144 FPS, 240 FPS.<br>**Requires:** Disable VBLANK (`disable_vblank`). |
-| `patches/ultrawide.toml` | 21:9 ultrawide with pillarbox/letterbox bypass, aspect ratio clamp bypass, and G-Buffer resolution unlock | 2560x1080, 3440x1440, 3840x1440.<br>**Requires:** Unlock Allocation Limits (`unlock_alloc_limits`).<br>**Incompatible with:** `resolution.toml`, PS4 Pro / Neo Mode (`neo_mode`). |
+| `patches/ultrawide.toml` | 21:9 / 32:9 ultrawide with pillarbox/letterbox bypass, aspect ratio clamp bypass, G-Buffer resolution unlock, Hor+ camera/aim projection, and fit-to-screen Bink cutscene centering | 2560x1080, 3440x1440, 3840x1440, 3840x1080, 5120x1440.<br>**Requires:** Unlock Allocation Limits (`unlock_alloc_limits`).<br>**Incompatible with:** `resolution.toml`, PS4 Pro / Neo Mode (`neo_mode`). |
 | `patches/resolution.toml` | Custom swapchain resolution override for 1440p and 4K displays (native 1080p is default game resolution) | 1440p (2K), 4K.<br>**Requires:** Unlock Allocation Limits (`unlock_alloc_limits`).<br>**Incompatible with:** `ultrawide.toml`, PS4 Pro / Neo Mode (`neo_mode`). |
 | `patches/dlc_bouncer.toml` | Bypasses PSN entitlement checks to unlock the pre-order bonus weapon "The Bouncer" in the Gadgetron vendor | Works across all regions (CUSA01073 & CUSA01047). |
 | `patches/debug_menu.toml` | Enables the internal developer debug menu | By Lance McDonald (manfightdragon). Works on CUSA01073 & CUSA01047. |

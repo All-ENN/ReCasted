@@ -1,8 +1,8 @@
 [meta]
-title = "Ultrawide (21:9)"
+title = "Ultrawide (21:9 / 32:9)"
 author = "ALR Labs"
-description = "Removes pillarboxing, unlocks the gameplay aspect ratio clamp, and resizes internal G-Buffers for 21:9 ultrawide displays."
-version = "1.0.0"
+description = "Removes pillarboxing, unlocks the gameplay aspect ratio clamp, resizes internal G-Buffers, switches camera projection and aim rays from Vert- to Hor+, and centers/proportional-scales Bink cutscenes with black pillarboxes on 21:9, 24:10, and 32:9 ultrawide displays."
+version = "1.1.0"
 builds = ["CUSA01073", "CUSA01047"]
 requires = ["unlock_alloc_limits"]
 incompatible = ["resolution.toml", "neo_mode"]
@@ -25,10 +25,13 @@ constants = { width = 3440, height = 1440 }
 label = "3840x1440 (24:10)"
 constants = { width = 3840, height = 1440 }
 
-# 32:9 is experimental (vert- framing crops character view in gameplay)
-# [param.resolution.options."5120x1440 (32:9)"]
-# label = "5120x1440 (32:9)"
-# constants = { width = 5120, height = 1440 }
+[param.resolution.options."3840x1080 (32:9)"]
+label = "3840x1080 (32:9)"
+constants = { width = 3840, height = 1080 }
+
+[param.resolution.options."5120x1440 (32:9)"]
+label = "5120x1440 (32:9)"
+constants = { width = 5120, height = 1440 }
 
 [[patch]]
 name = "letterbox_bypass"
@@ -61,3 +64,212 @@ pattern = "72 0E 48 B8 00 0F 00 00 70 08 00 00"
 offset = 0
 expect = "72 0E 48 B8 00 0F 00 00 70 08 00 00"
 write = { hex = "90 90 48 B8", u32_pair = ["{width}", "{height}"] }
+
+# ==============================================================================
+# Hor+ Ultrawide Camera Projection & Aim Ray Scaling (21:9 / 32:9)
+# Luna Engine natively treats camera FOV as fixed horizontal FOV (Vert- when
+# aspect > 16:9), which crops 25% of vertical view at 21:9 and 50% at 32:9.
+# These rules preserve 16:9 vertical FOV and expand horizontal FOV (Hor+)
+# whenever aspect > 16:9 (1.7778) on gameplay/cutscene camera projections and
+# screen-space reticle aim rays, leaving 1:1 cubemaps/UI previews and copy-only
+# world-to-screen helpers untouched.
+# ==============================================================================
+
+[[patch]]
+name = "hor_plus_proj_spill_cave"
+# address = 0x026f18e3 (Ghidra VA; 13-byte alignment cave before FUN_026f18f0)
+# Spills param_7 (xmm7 -> [rsp+8]) and param_6 (xmm6 -> [rsp]) directly into outgoing call slots
+pattern = "E9 ?? ?? ?? ?? 90 90 90 90 90 90 90 90 90 90 90 90 90 55 48 89 E5 41 57 41 56 53 48 83 EC 38 C5 FA 11 7D D4 C5 FA 11 75 D8 C5 FA 11 6D E4"
+offset = 5
+expect = "90 90 90 90 90 90 90 90 90 90 90 90 90"
+write  = "C5 FA 11 7C 24 08 C5 FA 11 34 24 EB 17"
+
+[[patch]]
+name = "hor_plus_proj_spill_hook"
+# address = 0x026f18fd (Ghidra VA; FUN_026f18f0)
+pattern = "55 48 89 E5 41 57 41 56 53 48 83 EC 38 C5 FA 11 7D D4 C5 FA 11 75 D8 C5 FA 11 6D E4"
+offset = 13
+expect = "C5 FA 11 7D D4 C5 FA 11 75 D8"
+write  = "EB E4 90 90 90 90 90 90 90 90"
+
+[[patch]]
+name = "hor_plus_proj_cave"
+# address = 0x026f19c4 (Ghidra VA; 12-byte alignment cave after FUN_026f18f0)
+# Computes tan_v = tan_h / (16/9), tan_h = tan_v * aspect, then returns to FUN_026f18f0
+pattern = "48 89 DF 4C 89 F6 48 83 C4 38 5B 41 5E 41 5F 5D E9 ?? ?? ?? ?? 90 90 90 90 90 90 90 90 90 90 90 90"
+offset = 21
+expect = "90 90 90 90 90 90 90 90 90 90 90 90"
+write  = "C5 FA 5E C9 C5 F2 59 45 D0 EB A4 90"
+
+[[patch]]
+name = "hor_plus_proj_tail"
+# address = 0x026f197e (Ghidra VA; FUN_026f18f0)
+pattern = "C5 F8 10 0D ?? ?? ?? ?? C5 E0 57 D1 C5 D0 57 E1 C5 FA 10 4D D4 C5 FA 11 4C 24 08"
+offset = 8
+expect = "C5 E0 57 D1 C5 D0 57 E1 C5 FA 10 4D D4 C5 FA 11 4C 24 08 C5 FA 10 4D D8 C5 FA 11 0C 24 C5 FA 10 4D DC C5 FA 10 75 E0 C5 FA 10 7D E4"
+write  = "48 89 DF C5 FA 59 DA C5 F8 28 C2 C5 F2 59 EA C5 F0 57 C9 C5 F2 5C D3 C5 F2 5C E5 C5 FA 10 4D DC C5 FA 10 75 E0 C5 FA 10 7D E4 90 90"
+
+[[patch]]
+name = "hor_plus_proj_rel32"
+# address = 0x026f197a (Ghidra VA; FUN_026f18f0, replaces old RIP-relative sign-mask displacement)
+pattern = "C5 FA 5E 4D D0 C5 FA 10 55 CC 41 0F B6 D7 31 F6 48 89 DF C5 FA 59 DA C5 F8 28 C2 C5 F2 59 EA C5 F8 10 0D ?? ?? ?? ?? 48 89 DF C5 FA 59 DA"
+offset = 35
+write  = "B6 D7 31 F6"
+
+[[patch]]
+name = "hor_plus_proj_head"
+# address = 0x026f1957 (Ghidra VA; FUN_026f18f0)
+# Checks flag bit 8 (r15d & 0x100) and aspect > 16/9 (0x3fe38e39) after tanf()
+pattern = "C5 FA 5E 4D D0 C5 FA 10 55 CC 41 0F B6 D7 31 F6 48 89 DF C5 FA 59 DA C5 F8 28 C2 C5 F2 59 EA C5 F8 10 0D B6 D7 31 F6"
+offset = 0
+expect = "C5 FA 5E 4D D0 C5 FA 10 55 CC 41 0F B6 D7 31 F6 48 89 DF C5 FA 59 DA C5 F8 28 C2 C5 F2 59 EA C5 F8 10 0D"
+write  = "B8 39 8E E3 3F C5 F9 6E C8 41 0F BA E7 08 73 07 C5 F8 2E 4D D0 72 56 C5 FA 5E 4D D0 C5 FA 10 55 CC 41 0F"
+
+[[patch]]
+name = "hor_plus_main_camera"
+# address = 0x028388f3 (Ghidra VA; FUN_028387b0)
+# Passes edx=0x100 (Hor+ flag, bit 8) to FUN_026f18f0 for primary gameplay/cutscene camera
+pattern = "48 8D BD D0 FB FF FF C5 D8 57 E4 C5 D0 57 ED 31 D2 48 89 DE E8 ?? ?? ?? ?? EB"
+offset = 0
+expect = "48 8D BD D0 FB FF FF C5 D8 57 E4 C5 D0 57 ED 31 D2 48 89 DE"
+write  = "48 8D 7B 40 C5 D8 57 E4 C5 D0 57 ED BA 00 01 00 00 48 89 DE"
+
+[[patch]]
+name = "hor_plus_stream_camera"
+# address = 0x02833031 (Ghidra VA; FUN_02832f30)
+# Passes edx=0x100 (Hor+ flag, bit 8) to FUN_026f18f0 for texture streaming frustum prefetch
+pattern = "C5 FA 10 85 C8 FB FF FF C5 FA 10 8D C4 FB FF FF C5 FA 10 95 CC FB FF FF C5 FA 10 9D C0 FB FF FF 48 8D BD D0 FB FF FF C5 D8 57 E4 C5 D0 57 ED C5 C8 57 F6 C5 C0 57 FF 31 D2 4C 89 FE 49 89 C4"
+offset = 0
+expect = "C5 FA 10 85 C8 FB FF FF C5 FA 10 8D C4 FB FF FF C5 FA 10 95 CC FB FF FF C5 FA 10 9D C0 FB FF FF 48 8D BD D0 FB FF FF C5 D8 57 E4 C5 D0 57 ED C5 C8 57 F6 C5 C0 57 FF 31 D2 4C 89 FE 49 89 C4"
+write  = "C5 FA 10 44 24 08 C5 FA 10 4C 24 04 C5 FA 10 54 24 0C C5 FA 10 1C 24 48 8D 7C 24 10 C5 D8 57 E4 C5 D0 57 ED C5 C8 57 F6 C5 C0 57 FF BA 00 01 00 00 4C 89 FE 49 89 C4 90 90 90 90 90 90 90 90"
+
+[[patch]]
+name = "hor_plus_aim_cave_b"
+# address = 0x013aedf1 (Ghidra VA; 15-byte alignment cave before FUN_013aee00)
+# Computes aspect = width / height and loads 16/9 (0x3fe38e39) for reticle ray unprojection
+pattern = "E8 ?? ?? ?? ?? 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 55 48 89 E5 41 57 41 56 41 54 53 48 83 EC 60 4C 8B 25 ?? ?? ?? ?? 49 89 FE 48 8D BE 84 00 00 00"
+offset = 5
+expect = "90 90 90 90 90 90 90 90 90 90 90 90 90 90 90"
+write  = "C5 F2 5E DA B8 39 8E E3 3F C5 F9 6E E0 EB 79"
+
+[[patch]]
+name = "hor_plus_aim_cave_a"
+# address = 0x013aee43 (Ghidra VA; FUN_013aee00)
+# Skips redundant [rbp-0x6c]/[rbp-0x80] stack copies and reuses freed 18 bytes as aspect cave
+pattern = "FF 90 88 00 00 00 C5 FA 10 45 B8 48 8B 03 48 89 DF C5 FA 11 45 94 C5 FA 7E 45 BC C5 F9 7F 45 80 FF 90 C0 00 00 00"
+offset = 6
+expect = "C5 FA 10 45 B8 48 8B 03 48 89 DF C5 FA 11 45 94 C5 FA 7E 45 BC C5 F9 7F 45 80"
+write  = "48 8B 03 48 89 DF EB 12 48 8B 40 10 C5 FA 2A C8 48 C1 E8 20 C5 FA 2A D0 EB 94"
+
+[[patch]]
+name = "hor_plus_aim_body_tail"
+# address = 0x013aee84 (Ghidra VA; FUN_013aee00)
+pattern = "C5 F8 10 25 ?? ?? ?? ?? C5 FA 7E 75 9C 48 8B 40 10 C5 E0 57 EC C5 E2 59 5D 98"
+offset = 8
+expect = "C5 FA 7E 75 9C 48 8B 40 10 C5 E0 57 EC C5 E2 59 5D 98 C5 FA 2A C8 48 C1 E8 20 C5 FA 12 ED C5 FA 2A D0 C5 C8 59 ED C5 FA 10 75 94 C5 D0 58 6D 80 C5 EA 5E C9 C5 FA 7E 55 AC C5 CA 5C DB C5 FA 59 C1 C4 C1 7A 59 47 04 C5 F8 57 CC C5 FA 59 45 A8 C5 FA 12 C9 C5 E8 59 C9"
+write  = "F2 59 C3 EB 04 C5 FA 5E CB C4 C1 7A 59 1F C5 C0 57 FF C5 FA 7E 75 9C C5 C2 5C EB C5 E2 59 5D 98 C5 FA 12 ED C5 C8 59 ED C5 FA 10 75 B8 C5 FA 7E 65 BC C5 D0 58 EC C5 FA 7E 55 AC C5 CA 5C DB C4 C1 72 59 47 04 C5 C2 5C C8 C5 FA 59 45 A8 C5 FA 12 C9 C5 E8 59 C9 90 90"
+
+[[patch]]
+name = "hor_plus_aim_body_mid"
+# address = 0x013aee7f (Ghidra VA; FUN_013aee00, replaces RIP-rel abs/neg mask load + 1 byte)
+pattern = "48 8D 05 ?? ?? ?? ?? C4 C1 7A 59 1F C5 F8 10 ?? ?? ?? ?? ?? F2 59 C3 EB 04"
+offset = 15
+write  = "C5 FA 5E CC C5"
+
+[[patch]]
+name = "hor_plus_aim_body_head"
+# address = 0x013aee77 (Ghidra VA; FUN_013aee00)
+pattern = "48 8D 05 ?? ?? ?? ?? C4 C1 7A 59 1F C5 F8 10 C5 FA 5E CC C5"
+offset = 7
+expect = "C4 C1 7A 59 1F C5 F8 10"
+write  = "EB D2 C5 F8 2E E3 73 0A"
+
+# ==============================================================================
+# Bink Cutscene Proportional Fit & Pillarboxing (21:9 / 32:9)
+# By default, Luna Engine Bink renderer FUN_026f7a10 (opcode 0x5d) scales all
+# fullscreen videos by (screen_w / 1920.0f) starting at (0, 0), ignoring screen_h.
+# On 21:9 and 32:9 resolutions (e.g. 3440x1440, 5120x1440), 1080p cutscenes are
+# stretched to 2880px height and cropped at the bottom edge.
+#
+# These rules:
+# 1. Scale video by min(screen_w / video_w, screen_h / video_h) to fit inside screen
+# 2. Center video at ((screen_w - new_w) * 0.5f, (screen_h - new_h) * 0.5f)
+# 3. For opaque cutscenes (alpha_plane == NULL && alpha >= 0.999), draw black
+#    pillarbox bars on the left (0, 0, x, screen_h) and right (x+w, 0, screen_w, screen_h)
+# ==============================================================================
+
+[[patch]]
+name = "bink_scale_slot1_tail"
+# address = 0x026f7c04 (Ghidra VA; FUN_026f7a10, store dimensions + draw_helper)
+pattern = "89 83 E0 01 00 00 C4 C1 7A 10 0F C4 C1 7A 10 57 04 41 83 7F 14 00 48 8B 41 10"
+offset = 89
+expect = "C5 FA 59 C9 C5 FA 59 D2 C5 FA 59 E4 C5 FA 59 DB C5 FA 11 4D A8 C5 FA 11 55 A4 C5 FA 11 65 A0 C5 FA 11 5D AC EB 20 66 66 66 2E 0F 1F 84 00 00 00 00 00 C5 FA 11 65 A0 C5 FA 11 5D AC C5 FA 11 55 A4 C5 FA 11 4D A8"
+write  = "C5 F8 28 E0 C5 F9 70 F6 B1 C5 F8 13 75 A4 C5 FA 11 65 A0 C5 FA 16 E4 C5 FA 11 65 AC EB 1D C5 D8 57 E4 C5 D0 57 ED B8 00 00 80 3F C5 F9 6E F0 C5 F8 28 FE 48 89 DF E9 B7 4E FF FF 90 90 90 90 90 90 90 90 90 90 90"
+
+[[patch]]
+name = "bink_scale_slot1_rel32"
+# address = 0x026f7c00 (Ghidra VA; FUN_026f7a10, replaces RIP-rel 1/1920 constant offset)
+pattern = "89 83 E0 01 00 00 C4 C1 7A 10 0F C4 C1 7A 10 57 04 41 83 7F 14 00 48 8B 41 10"
+offset = 85
+write  = "C1 7A 7E 37"
+
+[[patch]]
+name = "bink_scale_slot1_head"
+# address = 0x026f7bab (Ghidra VA; FUN_026f7a10, computes scale = min(sw/vw, sh/vh), x, y)
+pattern = "89 83 E0 01 00 00 C4 C1 7A 10 0F C4 C1 7A 10 57 04 41 83 7F 14 00 48 8B 41 10"
+offset = 6
+expect = "C4 C1 7A 10 0F C4 C1 7A 10 57 04 41 83 7F 14 00 48 8B 41 10 C5 F8 57 C0 C5 FA 2A C0 74 17 C4 C1 7A 10 67 08 C4 C1 7A 10 5F 0C EB 18 66 0F 1F 84 00 00 00 00 00 48 89 C1 C5 F8 28 E0 48 C1 E9 20 C5 FA 2A D9 3D 81 07 00 00 7C 3A C5 FA 59 05"
+write  = "C5 FA 7E 41 10 C5 F8 5B C0 C5 F8 13 45 90 41 83 7F 14 00 74 39 C4 C1 7A 7E 67 08 C5 F8 5E D4 C5 FA 16 DA C5 EA 5D D3 C5 FA 12 D2 C5 D8 59 E2 C5 F8 5C F4 C5 E8 57 D2 C5 C8 5F F2 B8 00 00 00 3F C5 F9 6E D0 C5 FA 12 D2 C5 C8 59 F2 EB 09 C4"
+
+[[patch]]
+name = "bink_pillarbox_check_tail"
+# address = 0x026f7cf7 (Ghidra VA; FUN_026f7a10, checks [rbx+0x1e0] == 0 and x > 0)
+pattern = "48 89 48 38 E8 77 4A FF FF 41 83 7F 14 00 74 60"
+offset = 23
+expect = "C5 FA 10 4D AC C5 FA 2A 40 14 C5 F8 2E C8 73 49"
+write  = "83 BB E0 01 00 00 00 75 50 83 7D A8 00 7E 4A 90"
+
+[[patch]]
+name = "bink_pillarbox_check_rel32"
+# address = 0x026f7cf3 (Ghidra VA; FUN_026f7a10, replaces RIP-rel screen dims LEA offset)
+pattern = "48 89 48 38 E8 77 4A FF FF 41 83 7F 14 00 74 60"
+offset = 19
+write  = "30 00 75 59"
+
+[[patch]]
+name = "bink_pillarbox_check_head"
+# address = 0x026f7ce9 (Ghidra VA; FUN_026f7a10, checks [r15+0x14] != 0 and [r15+0x30] == 0)
+pattern = "48 89 48 38 E8 77 4A FF FF 41 83 7F 14 00 74 60"
+offset = 9
+expect = "41 83 7F 14 00 74 60 48 8D 05"
+write  = "41 83 7F 14 00 74 60 49 83 7F"
+
+[[patch]]
+name = "bink_pillarbox_draw_tail"
+# address = 0x026f7d4c (Ghidra VA; FUN_026f7a10, replaces rel32 to FUN_026ecaf0 with call disp tail + nop)
+pattern = "C5 FA 58 5D A4 C5 FA 10 35"
+offset = 62
+write  = "FE FF FF 90"
+
+[[patch]]
+name = "bink_pillarbox_draw_mid"
+# address = 0x026f7d1b (Ghidra VA; FUN_026f7a10, draws left bar + calls draw_helper, right bar + call)
+pattern = "C5 FA 58 5D A4 C5 FA 10 35"
+offset = 13
+expect = "C5 FA 10 45 A8 C5 FA 10 4D 9C C5 FA 10 55 A0 C5 D8 57 E4 C5 D0 57 ED 48 89 DF 48 8B 80 80 00 00 00 C5 F8 28 FE 48 8B 40 10 48 89 83 D0 01 00 00 E8"
+write  = "83 D0 01 00 00 C5 F8 57 C0 C5 F0 57 C9 C5 FA 10 55 A8 C5 FA 10 5D 94 E8 E5 FE FF FF C5 FA 10 45 A0 C5 F0 57 C9 C5 FA 10 55 90 C5 FA 10 5D 94 E8 CD"
+
+[[patch]]
+name = "bink_pillarbox_draw_rel32"
+# address = 0x026f7d17 (Ghidra VA; FUN_026f7a10, replaces RIP-rel 1.0f constant offset)
+pattern = "C5 FA 58 5D A4 C5 FA 10 35"
+offset = 9
+write  = "40 10 48 89"
+
+[[patch]]
+name = "bink_pillarbox_draw_head"
+# address = 0x026f7d0e (Ghidra VA; FUN_026f7a10, loads black texture into [rbx+0x1d0])
+pattern = "C5 FA 58 5D A4 C5 FA 10 35"
+offset = 0
+expect = "C5 FA 58 5D A4 C5 FA 10 35"
+write  = "48 8B 80 80 00 00 00 48 8B"
