@@ -183,10 +183,12 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     }
 
     process_manager_.AppendLog("[" + t + "] Platform: Linux / Windows x86-64 (Vulkan GPU translation).");
-    std::string preset_desc = "Original 1080p 30 FPS (PS4 Base experience)";
-    if (config_.preset == "neo_60") preset_desc = "Neo 60 fps (1440p -> 4K Reconstructed, RC_NEO_MODE=1)";
-    else if (config_.preset == "1080p_60") preset_desc = "1080p 60 FPS (Native 1080p, Forced 60 FPS)";
-    else if (config_.preset == "deck_720") preset_desc = "Steam Deck 720p (Forced 60 FPS, Capped Streaming)";
+    const std::string active_preset = config_.DetectMatchingPreset();
+    std::string preset_desc = "Custom configuration";
+    if (active_preset == "neo_60") preset_desc = "Neo 60 fps (1440p -> 4K Reconstructed, RC_NEO_MODE=1)";
+    else if (active_preset == "1080p_60") preset_desc = "1080p 60 FPS (Native 1080p, Forced 60 FPS)";
+    else if (active_preset == "1080p_30") preset_desc = "Original 1080p 30 FPS (PS4 Base experience)";
+    else if (active_preset == "deck_720") preset_desc = "Steam Deck 720p (30 FPS, Blur=off, Bloom=off)";
     process_manager_.AppendLog("[" + t + "] Active profile: " + preset_desc + ".");
 }
 
@@ -1033,6 +1035,12 @@ bool LauncherUI::LaunchGame() {
         return false;
     }
 
+    SaveConfig();
+    if (config_.graphics.use_binary_patches) {
+        RefreshPatches();
+        SaveActivePatches();
+    }
+
     // Apply engine file modifications
     std::filesystem::path game_dir = app_dir_ / config_.game_path;
     std::string err;
@@ -1061,17 +1069,23 @@ bool LauncherUI::LaunchGame() {
         }
     }
 
-    if (config_.graphics.resolution_mode == "1440p_neo") {
-        process_manager_.AppendLog("[" + t + "] [Environment] RC_NEO_MODE=1 (PS4 Pro / Neo, 6GB Direct Memory)");
-    }
-    if (config_.experimental.occlude_all) {
-        process_manager_.AppendLog("[" + t + "] [Environment] RC_OCCLUDE_ALL=1 (Freeze occlusion counter / no flare wall-bleed)");
-    }
-    if (config_.experimental.red_zone) {
-        process_manager_.AppendLog("[" + t + "] [Environment] RC_RED_ZONE=1 (AOT Red Zone trampolines enabled for Intel 11th+ Gen)");
-    }
-    if (config_.experimental.sync_readbacks) {
-        process_manager_.AppendLog("[" + t + "] [Environment] RC_READBACK_LINEAR_ASYNC=0 (Synchronous linear readbacks enabled)");
+    if (config_.manual_override.enabled && !config_.manual_override.custom_command.empty()) {
+        process_manager_.AppendLog("[" + t + "] [Manual Override] Custom command line active; launcher environment overrides bypassed.");
+    } else {
+        if (config_.graphics.resolution_mode == "1440p_neo") {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_NEO_MODE=1 (PS4 Pro / Neo)");
+        }
+        process_manager_.AppendLog("[" + t + "] [Environment] RC_DMEM_MB=" + std::to_string(config_.graphics.direct_memory_gb * 1024) +
+                                   " (" + std::to_string(config_.graphics.direct_memory_gb) + " GiB Direct Memory)");
+        if (config_.experimental.occlude_all) {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_OCCLUDE_ALL=1 (Freeze occlusion counter / no flare wall-bleed)");
+        }
+        if (config_.experimental.red_zone) {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_RED_ZONE=1 (AOT Red Zone trampolines enabled for Intel 11th+ Gen)");
+        }
+        if (config_.experimental.sync_readbacks) {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_READBACK_LINEAR_ASYNC=0 (Synchronous linear readbacks enabled)");
+        }
     }
 
     // Execute game binary
@@ -1089,19 +1103,69 @@ bool LauncherUI::LaunchGame() {
 // TAB 1: PLAY (Presets Cards, Launch Button, Console Output)
 // =============================================================================
 void LauncherUI::RenderPlayTab() {
+    const std::string matched_preset = config_.DetectMatchingPreset();
+    const bool is_custom_profile = matched_preset.empty();
+
     // 1. Presets Section Panel (Auto-sizes height)
-    BeginSectionPanel("PlayPresetsPanel", "PRESETS", nullptr);
+    BeginSectionPanel("PlayPresetsPanel", nullptr, nullptr);
+
+    // Custom header row with "PRESETS" on left and "CUSTOM" / preset indicator badge on right
+    {
+        if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
+        ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
+        ImGui::TextUnformatted("PRESETS");
+        ImGui::PopStyleColor();
+        if (LauncherFonts::Regular) ImGui::PopFont();
+
+        ImGui::SameLine();
+        const char* badge_txt = is_custom_profile ? "CUSTOM" : "PRESET ACTIVE";
+        if (matched_preset == "neo_60") badge_txt = "NEO 60 FPS";
+        else if (matched_preset == "1080p_60") badge_txt = "1080P 60 FPS";
+        else if (matched_preset == "1080p_30") badge_txt = "1080P 30 FPS";
+        else if (matched_preset == "deck_720") badge_txt = "DECK 720P";
+
+        if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+        ImVec2 txt_sz = ImGui::CalcTextSize(badge_txt);
+        float pad_x = 10.0f * scale_;
+        float badge_w = txt_sz.x + pad_x * 2.0f;
+        float badge_h = 22.0f * scale_;
+        float avail_right = ImGui::GetContentRegionAvail().x;
+        if (avail_right > badge_w) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail_right - badge_w);
+        }
+
+        ImVec2 bp = ImGui::GetCursorScreenPos();
+        bp.y -= 1.0f * scale_;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (is_custom_profile) {
+            dl->AddRectFilled(bp, ImVec2(bp.x + badge_w, bp.y + badge_h), IM_COL32(56, 36, 8, 255));
+            dl->AddRect(bp, ImVec2(bp.x + badge_w, bp.y + badge_h), IM_COL32(255, 140, 0, 255));
+            dl->AddText(ImVec2(bp.x + pad_x, bp.y + (badge_h - txt_sz.y) * 0.5f), IM_COL32(255, 175, 64, 255), badge_txt);
+        } else {
+            dl->AddRectFilled(bp, ImVec2(bp.x + badge_w, bp.y + badge_h), IM_COL32(22, 42, 48, 255));
+            dl->AddRect(bp, ImVec2(bp.x + badge_w, bp.y + badge_h), IM_COL32(0, 210, 255, 180));
+            dl->AddText(ImVec2(bp.x + pad_x, bp.y + (badge_h - txt_sz.y) * 0.5f), IM_COL32(0, 210, 255, 255), badge_txt);
+        }
+        ImGui::Dummy(ImVec2(badge_w, badge_h));
+        if (is_custom_profile && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Graphics, Patches, or Manual Command settings differ from the quick presets (click any preset card to restore defaults)");
+        }
+        if (LauncherFonts::Small) ImGui::PopFont();
+
+        ImGui::Dummy(ImVec2(0, 2 * scale_));
+        ImVec2 cur = ImGui::GetCursorScreenPos();
+        float avail = ImGui::GetContentRegionAvail().x;
+        dl->AddLine(cur, ImVec2(cur.x + avail, cur.y), IM_COL32(56, 56, 56, 255));
+        ImGui::Dummy(ImVec2(0, 6 * scale_));
+    }
 
     float avail_w = ImGui::GetContentRegionAvail().x;
     float gap = 12.0f * scale_;
     float card_w = (avail_w - 3.0f * gap) / 4.0f;
     float card_h = 86.0f * scale_;
 
-    auto DrawPresetCard = [this, card_h](const char* id, const char* title, const char* desc, float w, float h) {
-        bool is_active = (config_.preset == id) ||
-                         (std::string(id) == "1080p_60" && config_.preset == "p1080_60") ||
-                         (std::string(id) == "1080p_30" && config_.preset == "vanilla") ||
-                         (std::string(id) == "deck_720" && config_.preset == "deck_30");
+    auto DrawPresetCard = [this, &matched_preset](const char* id, const char* title, const char* desc, float w, float h) {
+        bool is_active = (matched_preset == id);
         ImVec2 p = ImGui::GetCursorScreenPos();
 
         ImGui::InvisibleButton(id, ImVec2(w, h));
@@ -1459,13 +1523,15 @@ void LauncherUI::RenderSettingsTab() {
                 break;
             }
         }
+        bool res_changed = false;
         RenderSettingRowDropdown("Resolution Mode", "Render resolution / performance scaling",
-                                 "##ResMode", &res_idx, res_modes, 6, &changed);
-        if (changed) {
+                                 "##ResMode", &res_idx, res_modes, 6, &res_changed);
+        if (res_changed) {
             config_.graphics.resolution_mode = res_values[res_idx];
             if (config_.graphics.resolution_mode == "1440p_neo" && config_.graphics.direct_memory_gb < 6) {
                 config_.graphics.direct_memory_gb = 6;
             }
+            changed = true;
         }
 
         // Column 2: Direct Memory Budget
@@ -1478,14 +1544,24 @@ void LauncherUI::RenderSettingsTab() {
         const int mem_values[] = { 8, 6, 5 };
         int mem_idx = 2;
         if (config_.graphics.direct_memory_gb >= 8) mem_idx = 0;
-        else if (config_.graphics.direct_memory_gb == 6) mem_idx = 1;
+        else if (config_.graphics.direct_memory_gb >= 6) mem_idx = 1;
         else mem_idx = 2;
 
+        const char* mem_subtext = config_.graphics.unlock_alloc_limits
+            ? "Unified guest RAM allocation (RC_DMEM_MB; min 8 GiB with Unlock Allocation Limits)"
+            : "Unified guest RAM allocation (RC_DMEM_MB)";
+
         bool mem_changed = false;
-        RenderSettingRowDropdown("Direct Memory Budget", "Unified guest RAM allocation (RC_DMEM_MB)",
+        RenderSettingRowDropdown("Direct Memory Budget", mem_subtext,
                                  "##MemBudget", &mem_idx, mem_modes, 3, &mem_changed);
         if (mem_changed) {
-            config_.graphics.direct_memory_gb = mem_values[mem_idx];
+            int chosen_gb = mem_values[mem_idx];
+            if (config_.graphics.unlock_alloc_limits && chosen_gb < 8) {
+                chosen_gb = 8;
+            } else if (config_.graphics.resolution_mode == "1440p_neo" && chosen_gb < 6) {
+                chosen_gb = 6;
+            }
+            config_.graphics.direct_memory_gb = chosen_gb;
             changed = true;
         }
 
@@ -1665,7 +1741,33 @@ std::string LauncherUI::GetSettingDisplayName(const std::string& key) const {
     return key;
 }
 
+void LauncherUI::RefreshPatchLocks() {
+    for (auto& patch : loaded_patches_) {
+        patch.is_locked = false;
+        patch.lock_reason.clear();
+
+        for (const auto& req : patch.requires_settings) {
+            if (!IsSettingActive(req)) {
+                patch.is_locked = true;
+                patch.lock_reason = "Requires setting: " + GetSettingDisplayName(req);
+                break;
+            }
+        }
+        if (!patch.is_locked) {
+            for (const auto& inc : patch.incompatible_settings) {
+                if (IsSettingActive(inc)) {
+                    patch.is_locked = true;
+                    patch.lock_reason = "Incompatible with: " + GetSettingDisplayName(inc);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 void LauncherUI::SaveActivePatches() {
+    RefreshPatchLocks();
+
     std::filesystem::path patches_dir = app_dir_ / "patches";
     std::error_code ec;
     std::filesystem::create_directories(patches_dir, ec);
@@ -1677,8 +1779,105 @@ void LauncherUI::SaveActivePatches() {
     af << "# ReCasted active patches list\n";
     af << "# Managed automatically by ReCasted Launcher\n";
     for (const auto& name : active_patch_filenames_) {
-        af << name << "\n";
+        bool locked = false;
+        for (const auto& patch : loaded_patches_) {
+            if (patch.filename == name) {
+                locked = patch.is_locked;
+                break;
+            }
+        }
+        if (!locked) {
+            af << name << "\n";
+        }
     }
+}
+
+static bool UpdateTomlParamValueInPlace(const std::filesystem::path& file_path,
+                                        const std::string& param_name,
+                                        const std::string& type,
+                                        const std::string& new_val) {
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+
+    std::string formatted_val;
+    if (type == "int") {
+        formatted_val = std::to_string(std::stoi(new_val));
+    } else if (type == "float") {
+        formatted_val = new_val;
+    } else {
+        std::string escaped;
+        escaped.reserve(new_val.size() + 4);
+        for (char c : new_val) {
+            if (c == '\\' || c == '"') escaped.push_back('\\');
+            escaped.push_back(c);
+        }
+        formatted_val = "\"" + escaped + "\"";
+    }
+
+    const std::string target_section = "[param." + param_name + "]";
+    std::vector<std::string> lines;
+    std::string line_ending = "\n";
+    if (content.find("\r\n") != std::string::npos) line_ending = "\r\n";
+
+    std::istringstream iss(content);
+    std::string line;
+    bool in_target = false;
+    bool replaced = false;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+
+        size_t first = line.find_first_not_of(" \t");
+        std::string trimmed = (first == std::string::npos) ? "" : line.substr(first);
+        if (!trimmed.empty() && trimmed.front() == '[') {
+            in_target = (trimmed == target_section);
+        } else if (in_target && !replaced) {
+            if (trimmed.rfind("value", 0) == 0) {
+                size_t after_key = trimmed.find_first_not_of(" \t", 5);
+                if (after_key != std::string::npos && trimmed[after_key] == '=') {
+                    size_t eq_pos = line.find('=');
+                    std::string comment_suffix;
+                    bool in_str = false;
+                    char quote = '\0';
+                    for (size_t i = eq_pos + 1; i < line.size(); ++i) {
+                        char c = line[i];
+                        if (in_str) {
+                            if (c == '\\' && quote == '"' && i + 1 < line.size()) {
+                                ++i;
+                            } else if (c == quote) {
+                                in_str = false;
+                            }
+                        } else {
+                            if (c == '"' || c == '\'') {
+                                in_str = true;
+                                quote = c;
+                            } else if (c == '#') {
+                                comment_suffix = " " + line.substr(i);
+                                break;
+                            }
+                        }
+                    }
+                    line = line.substr(0, eq_pos + 1) + " " + formatted_val + comment_suffix;
+                    replaced = true;
+                }
+            }
+        }
+        lines.push_back(std::move(line));
+    }
+
+    if (!replaced) return false;
+
+    std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        ofs << lines[i];
+        if (i + 1 < lines.size() || (!content.empty() && content.back() == '\n')) {
+            ofs << line_ending;
+        }
+    }
+    return true;
 }
 
 void LauncherUI::UpdatePatchParamInFile(const std::filesystem::path& file_path, const std::string& param_name, const std::string& new_val) {
@@ -1687,6 +1886,9 @@ void LauncherUI::UpdatePatchParamInFile(const std::filesystem::path& file_path, 
         if (auto params = tbl["param"].as_table()) {
             if (auto p = (*params)[param_name].as_table()) {
                 std::string type = (*p)["type"].value_or("int");
+                if (UpdateTomlParamValueInPlace(file_path, param_name, type, new_val)) {
+                    return;
+                }
                 if (type == "int") {
                     (*p).insert_or_assign("value", std::stoi(new_val));
                 } else if (type == "float") {
@@ -1891,10 +2093,13 @@ void LauncherUI::RenderPatchesTab() {
 
     ImGui::Dummy(ImVec2(0, 10.0f * scale_));
 
+    // Evaluate dynamic locks before counting or rendering
+    RefreshPatchLocks();
+
     // Stats bar: X active out of Y
     size_t active_count = 0;
     for (const auto& p : loaded_patches_) {
-        if (p.is_active) active_count++;
+        if (p.is_active && !p.is_locked) active_count++;
     }
 
     std::string count_str = "Available Patches: " + std::to_string(loaded_patches_.size()) +
@@ -1913,27 +2118,6 @@ void LauncherUI::RenderPatchesTab() {
 
     for (size_t i = 0; i < loaded_patches_.size(); ++i) {
         auto& patch = loaded_patches_[i];
-
-        // Evaluate dynamic locks
-        patch.is_locked = false;
-        patch.lock_reason.clear();
-
-        for (const auto& req : patch.requires_settings) {
-            if (!IsSettingActive(req)) {
-                patch.is_locked = true;
-                patch.lock_reason = "Requires setting: " + GetSettingDisplayName(req);
-                break;
-            }
-        }
-        if (!patch.is_locked) {
-            for (const auto& inc : patch.incompatible_settings) {
-                if (IsSettingActive(inc)) {
-                    patch.is_locked = true;
-                    patch.lock_reason = "Incompatible with: " + GetSettingDisplayName(inc);
-                    break;
-                }
-            }
-        }
 
         ImGui::PushID(static_cast<int>(i));
 
@@ -3124,9 +3308,22 @@ void LauncherUI::RenderManualEditTab() {
         // 3. PS4 Hardware Target (Neo Mode)
         bool is_neo = (config_.graphics.resolution_mode == "1440p_neo");
         Row("PS4 Hardware Target",
-            is_neo ? "PS4 Pro (Neo) - 1440p Native (6GB RAM)" : "PS4 Base Model (Standard 5GB RAM)",
+            is_neo ? "PS4 Pro (Neo) - 1440p Native" : "PS4 Base Model",
             "Environment Variable", false,
             is_neo ? "RC_NEO_MODE=1" : "(Base PS4: RC_NEO_MODE=0)");
+
+        // 4. Direct Memory Budget
+        std::string dmem_val = std::to_string(config_.graphics.direct_memory_gb) + " GiB (" +
+                               std::to_string(config_.graphics.direct_memory_gb * 1024) + " MiB)";
+        std::string dmem_rule = "RC_DMEM_MB=" + std::to_string(config_.graphics.direct_memory_gb * 1024);
+        Row("Direct Memory Budget", dmem_val.c_str(), "Environment Variable", false, dmem_rule.c_str());
+
+        // 5. Allocation Limits
+        Row("Allocation Limits",
+            config_.graphics.unlock_alloc_limits ? "Unlocked (High-Res / Ultrawide)" : "Standard (PS4 Base Caps)",
+            "pkg_settings.set", true,
+            config_.graphics.unlock_alloc_limits ? "SystemMemorySize=8192 MB, EnforceLimits=false, XMemGpu=3072 MB"
+                                                 : "SystemMemorySize=4608 MB, EnforceLimits=true, XMemGpu=1165 MB");
 
         // 4. Internal Framebuffer
         std::string res_val = config_.graphics.resolution_mode;
@@ -3228,6 +3425,24 @@ void LauncherUI::RenderManualEditTab() {
             "Environment Variable", false,
             config_.experimental.sync_readbacks ? "RC_READBACK_LINEAR_ASYNC=0" : "(Default async: 1)");
 
+        // 15. VBLANK Pacing
+        Row("VBLANK Pacing",
+            config_.graphics.disable_vblank ? "Disabled (Event-driven PC frametime)" : "Enabled (60 Hz)",
+            "Environment Variable", false,
+            config_.graphics.disable_vblank ? "RC_VBLANK_HZ=0" : "(Default: 60)");
+
+        // 16. FPS Limit
+        std::string fps_lim_val = (config_.graphics.fps_limit > 0)
+            ? (std::to_string(config_.graphics.fps_limit) + " FPS")
+            : "Uncapped";
+        std::string fps_lim_rule = "RC_FPS_LIMIT=" + std::to_string(config_.graphics.fps_limit > 0 ? config_.graphics.fps_limit : 0);
+        Row("FPS Limit", fps_lim_val.c_str(), "Environment Variable", false, fps_lim_rule.c_str());
+
+        // 17. Master Audio Volume
+        std::string vol_val = std::to_string(config_.audio.volume) + "%";
+        std::string vol_rule = "RC_AUDIO_VOLUME=" + std::to_string(config_.audio.volume);
+        Row("Master Audio Volume", vol_val.c_str(), "Environment Variable", false, vol_rule.c_str());
+
         ImGui::EndTable();
     }
     ImGui::PopStyleVar(2);
@@ -3304,7 +3519,7 @@ void LauncherUI::RenderManualEditTab() {
 #else
         bool is_win = false;
 #endif
-        std::string generated = ProcessManager::GenerateCommandLine(config_, is_win);
+        std::string generated = ProcessManager::GenerateCommandLine(config_, is_win, true);
         if (std::string(manual_command_buf_) != generated) {
             if (!config_.manual_override.enabled) {
                 config_.manual_override.enabled = true;
@@ -3313,7 +3528,9 @@ void LauncherUI::RenderManualEditTab() {
             config_.manual_override.custom_command = manual_command_buf_;
         } else {
             config_.manual_override.enabled = false;
+            config_.manual_override.custom_command.clear();
         }
+        SaveConfig();
     }
     if (LauncherFonts::Small) ImGui::PopFont();
     ImGui::PopStyleColor(2);

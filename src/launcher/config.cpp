@@ -1,4 +1,5 @@
 #include "config.h"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <cstring>
@@ -96,6 +97,10 @@ LauncherConfig::LauncherConfig() {
 
 void LauncherConfig::ApplyPreset(const std::string& name) {
     preset = name;
+    graphics.unlock_alloc_limits = false;
+    manual_override.enabled = false;
+    manual_override.custom_command.clear();
+
     if (name == "neo_60") {
         graphics.resolution_mode = "1440p_neo";
         graphics.force_60fps = true;
@@ -138,6 +143,49 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
     }
 }
 
+std::string LauncherConfig::DetectMatchingPreset() const {
+    if (manual_override.enabled ||
+        graphics.use_binary_patches ||
+        graphics.unlock_alloc_limits ||
+        graphics.cap_texture_streaming) {
+        return "";
+    }
+
+    if (graphics.resolution_mode == "1440p_neo" &&
+        graphics.force_60fps &&
+        graphics.motion_blur &&
+        !graphics.disable_bloom &&
+        graphics.direct_memory_gb == 6) {
+        return "neo_60";
+    }
+
+    if (graphics.resolution_mode == "1080p" &&
+        graphics.force_60fps &&
+        graphics.motion_blur &&
+        !graphics.disable_bloom &&
+        graphics.direct_memory_gb == 5) {
+        return "1080p_60";
+    }
+
+    if (graphics.resolution_mode == "1080p" &&
+        !graphics.force_60fps &&
+        graphics.motion_blur &&
+        !graphics.disable_bloom &&
+        graphics.direct_memory_gb == 5) {
+        return "1080p_30";
+    }
+
+    if (graphics.resolution_mode == "720p" &&
+        !graphics.force_60fps &&
+        !graphics.motion_blur &&
+        graphics.disable_bloom &&
+        graphics.direct_memory_gb == 5) {
+        return "deck_720";
+    }
+
+    return "";
+}
+
 LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
     LauncherConfig cfg;
     std::ifstream file(path);
@@ -171,6 +219,14 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("fps_limit")) cfg.graphics.fps_limit = g["fps_limit"].get<int>();
             if (g.contains("direct_memory_gb")) cfg.graphics.direct_memory_gb = g["direct_memory_gb"].get<int>();
             if (g.contains("unlock_alloc_limits")) cfg.graphics.unlock_alloc_limits = g["unlock_alloc_limits"].get<bool>();
+            if (cfg.graphics.direct_memory_gb < 5) cfg.graphics.direct_memory_gb = 5;
+            if (cfg.graphics.direct_memory_gb > 16) cfg.graphics.direct_memory_gb = 16;
+            if (cfg.graphics.resolution_mode == "1440p_neo" && cfg.graphics.direct_memory_gb < 6) {
+                cfg.graphics.direct_memory_gb = 6;
+            }
+            if (cfg.graphics.unlock_alloc_limits && cfg.graphics.direct_memory_gb < 8) {
+                cfg.graphics.direct_memory_gb = 8;
+            }
         }
 
         if (j.contains("controls")) {

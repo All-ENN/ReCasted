@@ -115,8 +115,9 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     return envs;
 }
 
-std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bool is_windows) {
-    if (config.manual_override.enabled && !config.manual_override.custom_command.empty()) {
+std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bool is_windows,
+                                              bool ignore_manual_override) {
+    if (!ignore_manual_override && config.manual_override.enabled && !config.manual_override.custom_command.empty()) {
         return config.manual_override.custom_command;
     }
 
@@ -169,10 +170,7 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     if (config.audio.volume != 100) {
         overrides.push_back({"RC_AUDIO_VOLUME", std::to_string(config.audio.volume)});
     }
-    int default_mem = (config.graphics.resolution_mode == "1440p_neo") ? 6 : 5;
-    if (config.graphics.direct_memory_gb != default_mem) {
-        overrides.push_back({"RC_DMEM_MB", std::to_string(config.graphics.direct_memory_gb * 1024)});
-    }
+    overrides.push_back({"RC_DMEM_MB", std::to_string(config.graphics.direct_memory_gb * 1024)});
 
     std::ostringstream ss;
     std::string bin_name = GetDefaultBinaryName(is_windows);

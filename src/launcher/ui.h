@@ -149,6 +149,7 @@ private:
 
     // Patches helpers
     void RefreshPatches();
+    void RefreshPatchLocks();
     void SaveActivePatches();
     void UpdatePatchParamInFile(const std::filesystem::path& file_path, const std::string& param_name, const std::string& new_val);
     bool IsSettingActive(const std::string& key) const;

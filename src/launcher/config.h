@@ -82,6 +82,7 @@ struct LauncherConfig {
     static LauncherConfig LoadFromFile(const std::filesystem::path& path);
     bool SaveToFile(const std::filesystem::path& path) const;
     void ApplyPreset(const std::string& preset_name);
+    std::string DetectMatchingPreset() const;
 };
 
 } // namespace rc
