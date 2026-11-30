@@ -179,6 +179,16 @@ private:
     // Helper utilities
     void UpdateManualCommandFromConfig();
     bool ValidateGameDirectory(const std::filesystem::path& dir, bool& has_eboot, bool& has_core, bool& has_content);
+    void SyncConfigFromGameFiles(bool force_all, bool throttle, bool log_changes);
+    bool ApplyGameFilesPatch(bool create_if_missing, std::string* error_msg = nullptr);
+
+    // Game config file sync state (detects external edits to pkg_settings.set / commandline.txt)
+    std::filesystem::path synced_game_dir_;
+    bool has_pkg_mtime_{false};
+    std::filesystem::file_time_type last_pkg_mtime_{};
+    bool has_cmd_mtime_{false};
+    std::filesystem::file_time_type last_cmd_mtime_{};
+    std::chrono::steady_clock::time_point last_file_sync_check_{};
 
     // Trophies UI state
     std::array<TrophyState, rc::trophy::TOTAL_TROPHIES> trophy_states_{};

@@ -31,6 +31,7 @@ struct GraphicsConfig {
     bool motion_blur = true;                   // MotionBlurEnable in pkg_settings.set (default true)
     bool disable_bloom = false;                // -no_bloom in commandline.txt
     bool cap_texture_streaming = false;        // -disable_texture_streaming in commandline.txt
+    bool skip_intro = false;                   // Comments out -legal -> #-legal in commandline.txt
     bool use_binary_patches = false;           // --no-patches vs patches
     bool disable_vblank = false;               // RC_VBLANK_HZ=0 (event-driven PC frametime)
     int fps_limit = 0;                         // RC_FPS_LIMIT (0 = uncapped)
@@ -40,6 +41,7 @@ struct GraphicsConfig {
 
 struct ControlsConfig {
     bool mouse_look = true;                    // RC_MOUSE_LOOK
+    bool mouse_raw = true;                     // RC_MOUSE_RAW (true = Direct Raw 1:1, false = Stick Emulation)
     float mouse_sensitivity = 1.0f;            // RC_MOUSE_SENSITIVITY
     bool mouse_invert_y = false;               // RC_MOUSE_INVERT_Y
 

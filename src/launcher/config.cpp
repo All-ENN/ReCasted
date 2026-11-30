@@ -214,6 +214,7 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             else if (g.contains("disable_motion_blur")) cfg.graphics.motion_blur = !g["disable_motion_blur"].get<bool>();
             if (g.contains("disable_bloom")) cfg.graphics.disable_bloom = g["disable_bloom"].get<bool>();
             if (g.contains("cap_texture_streaming")) cfg.graphics.cap_texture_streaming = g["cap_texture_streaming"].get<bool>();
+            if (g.contains("skip_intro")) cfg.graphics.skip_intro = g["skip_intro"].get<bool>();
             if (g.contains("use_binary_patches")) cfg.graphics.use_binary_patches = g["use_binary_patches"].get<bool>();
             if (g.contains("disable_vblank")) cfg.graphics.disable_vblank = g["disable_vblank"].get<bool>();
             if (g.contains("fps_limit")) cfg.graphics.fps_limit = g["fps_limit"].get<int>();
@@ -232,6 +233,7 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
         if (j.contains("controls")) {
             const auto& c = j["controls"];
             if (c.contains("mouse_look")) cfg.controls.mouse_look = c["mouse_look"].get<bool>();
+            if (c.contains("mouse_raw")) cfg.controls.mouse_raw = c["mouse_raw"].get<bool>();
             if (c.contains("mouse_sensitivity")) cfg.controls.mouse_sensitivity = c["mouse_sensitivity"].get<float>();
             if (c.contains("mouse_invert_y")) cfg.controls.mouse_invert_y = c["mouse_invert_y"].get<bool>();
             if (c.contains("key_bindings")) {
@@ -307,6 +309,7 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"motion_blur", graphics.motion_blur},
             {"disable_bloom", graphics.disable_bloom},
             {"cap_texture_streaming", graphics.cap_texture_streaming},
+            {"skip_intro", graphics.skip_intro},
             {"use_binary_patches", graphics.use_binary_patches},
             {"disable_vblank", graphics.disable_vblank},
             {"fps_limit", graphics.fps_limit},
@@ -321,6 +324,7 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
 
         j["controls"] = {
             {"mouse_look", controls.mouse_look},
+            {"mouse_raw", controls.mouse_raw},
             {"mouse_sensitivity", controls.mouse_sensitivity},
             {"mouse_invert_y", controls.mouse_invert_y},
             {"key_bindings", bindings_json}

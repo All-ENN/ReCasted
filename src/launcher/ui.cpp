@@ -145,6 +145,9 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
         }
     }
 
+    // Read external edits in pkg_settings.set / commandline.txt before UI/CLI initialization
+    SyncConfigFromGameFiles(true, false, false);
+
     // Initialize string buffers
     std::strncpy(game_path_buf_, config_.game_path.c_str(), sizeof(game_path_buf_) - 1);
     game_path_buf_[sizeof(game_path_buf_) - 1] = '\0';
@@ -213,6 +216,111 @@ void LauncherUI::UpdateManualCommandFromConfig() {
     std::string cmd = ProcessManager::GenerateCommandLine(config_, is_win);
     std::strncpy(manual_command_buf_, cmd.c_str(), sizeof(manual_command_buf_) - 1);
     manual_command_buf_[sizeof(manual_command_buf_) - 1] = '\0';
+}
+
+static std::string ReadSmallTextFile(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::in | std::ios::binary);
+    if (!f.is_open()) return "";
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void LauncherUI::SyncConfigFromGameFiles(bool force_all, bool throttle, bool log_changes) {
+    std::error_code ec;
+    std::filesystem::path game_dir = app_dir_ / config_.game_path;
+
+    if (game_dir != synced_game_dir_) {
+        synced_game_dir_ = game_dir;
+        has_pkg_mtime_ = false;
+        has_cmd_mtime_ = false;
+        force_all = true;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    if (!force_all && throttle && last_file_sync_check_.time_since_epoch().count() != 0) {
+        if (now - last_file_sync_check_ < std::chrono::milliseconds(500)) {
+            return;
+        }
+    }
+    last_file_sync_check_ = now;
+
+    if (!std::filesystem::exists(game_dir, ec)) {
+        return;
+    }
+
+    std::vector<std::string> notes;
+    bool changed = false;
+
+    std::filesystem::path pkg_path = game_dir / "pkg_settings.set";
+    if (std::filesystem::exists(pkg_path, ec)) {
+        auto mtime = std::filesystem::last_write_time(pkg_path, ec);
+        if (!ec && (force_all || !has_pkg_mtime_ || mtime != last_pkg_mtime_)) {
+            last_pkg_mtime_ = mtime;
+            has_pkg_mtime_ = true;
+            if (FilePatcher::SyncFromPkgSettings(ReadSmallTextFile(pkg_path), config_, &notes)) {
+                changed = true;
+            }
+        }
+    } else {
+        has_pkg_mtime_ = false;
+    }
+
+    std::filesystem::path cmd_path = game_dir / "commandline.txt";
+    if (std::filesystem::exists(cmd_path, ec)) {
+        auto mtime = std::filesystem::last_write_time(cmd_path, ec);
+        if (!ec && (force_all || !has_cmd_mtime_ || mtime != last_cmd_mtime_)) {
+            last_cmd_mtime_ = mtime;
+            has_cmd_mtime_ = true;
+            if (FilePatcher::SyncFromCommandLine(ReadSmallTextFile(cmd_path), config_, &notes)) {
+                changed = true;
+            }
+        }
+    } else {
+        has_cmd_mtime_ = false;
+    }
+
+    if (changed) {
+        UpdateManualCommandFromConfig();
+        SaveConfig();
+        if (log_changes && !notes.empty()) {
+            std::string summary;
+            for (size_t i = 0; i < notes.size(); ++i) {
+                if (i > 0) summary += ", ";
+                summary += notes[i];
+            }
+            process_manager_.AppendLog("[" + GetCurrentTimeString() + "] [Sync] Detected changes in game files: " + summary);
+        }
+    }
+}
+
+bool LauncherUI::ApplyGameFilesPatch(bool create_if_missing, std::string* error_msg) {
+    std::error_code ec;
+    std::filesystem::path game_dir = app_dir_ / config_.game_path;
+    if (!std::filesystem::exists(game_dir, ec)) {
+        return false;
+    }
+
+    std::filesystem::path pkg_path = game_dir / "pkg_settings.set";
+    std::filesystem::path cmd_path = game_dir / "commandline.txt";
+    if (!create_if_missing && !std::filesystem::exists(pkg_path, ec) && !std::filesystem::exists(cmd_path, ec)) {
+        return false;
+    }
+
+    if (!FilePatcher::ApplyAll(game_dir, config_, error_msg)) {
+        return false;
+    }
+
+    synced_game_dir_ = game_dir;
+    if (std::filesystem::exists(pkg_path, ec)) {
+        auto mtime = std::filesystem::last_write_time(pkg_path, ec);
+        if (!ec) { last_pkg_mtime_ = mtime; has_pkg_mtime_ = true; }
+    }
+    if (std::filesystem::exists(cmd_path, ec)) {
+        auto mtime = std::filesystem::last_write_time(cmd_path, ec);
+        if (!ec) { last_cmd_mtime_ = mtime; has_cmd_mtime_ = true; }
+    }
+    return true;
 }
 
 bool LauncherUI::ValidateGameDirectory(const std::filesystem::path& dir, bool& has_eboot, bool& has_core, bool& has_content) {
@@ -376,6 +484,7 @@ void LauncherUI::SetGamePath(const std::string& path) {
     config_.game_path = path;
     std::strncpy(game_path_buf_, path.c_str(), sizeof(game_path_buf_) - 1);
     game_path_buf_[sizeof(game_path_buf_) - 1] = '\0';
+    SyncConfigFromGameFiles(true, false, true);
     UpdateManualCommandFromConfig();
     SaveConfig();
     RefreshTrophies();
@@ -589,7 +698,7 @@ static void RenderSettingRowSlider(const char* label, const char* subtext, const
         ImGui::Dummy(ImVec2(0, 3.0f * s_ui_scale));
     }
 
-    float value_text_w = 45.0f * s_ui_scale;
+    float value_text_w = 52.0f * s_ui_scale;
     ImGui::SetNextItemWidth(sld_box_w - value_text_w - 8.0f * s_ui_scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s_ui_scale, 6.0f * s_ui_scale));
     if (ImGui::SliderFloat(sld_id, v, min_v, max_v, "")) {
@@ -600,7 +709,7 @@ static void RenderSettingRowSlider(const char* label, const char* subtext, const
     ImGui::SameLine(0, 8.0f * s_ui_scale);
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
     if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
-    ImGui::Text("%.1fx", *v);
+    ImGui::Text("%.2fx", *v);
     if (LauncherFonts::Regular) ImGui::PopFont();
     ImGui::PopStyleColor();
 }
@@ -724,6 +833,7 @@ static void DrawKeyBadge(const char* key) {
 void LauncherUI::Render() {
     s_ui_scale = scale_;
     ProcessPendingUpdates();
+    SyncConfigFromGameFiles(false, true, true);
 
     if (auto_launch_pending_) {
         auto_launch_pending_ = false;
@@ -1035,6 +1145,7 @@ bool LauncherUI::LaunchGame() {
         return false;
     }
 
+    SyncConfigFromGameFiles(false, false, true);
     SaveConfig();
     if (config_.graphics.use_binary_patches) {
         RefreshPatches();
@@ -1042,9 +1153,8 @@ bool LauncherUI::LaunchGame() {
     }
 
     // Apply engine file modifications
-    std::filesystem::path game_dir = app_dir_ / config_.game_path;
     std::string err;
-    if (!FilePatcher::ApplyAll(game_dir, config_, &err)) {
+    if (!ApplyGameFilesPatch(true, &err)) {
         process_manager_.AppendLog("[" + t + "] [Launcher Warning] File patcher: " + err);
     } else {
         if (config_.graphics.force_60fps) {
@@ -1057,6 +1167,8 @@ bool LauncherUI::LaunchGame() {
         }
         if (config_.graphics.unlock_alloc_limits) {
             process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Allocation limits unlocked: XMemGpu=3072MB, SystemMemorySize=8192MB, EnforceLimits=false");
+        } else {
+            process_manager_.AppendLog("[" + t + "] [pkg_settings.set] Allocation limits standard: XMemGpu=1165MB, SystemMemorySize=4608MB, EnforceLimits=true");
         }
         if (config_.graphics.resolution_mode != "1080p" && config_.graphics.resolution_mode != "1440p_neo") {
             process_manager_.AppendLog("[" + t + "] [commandline.txt] Adding flag: -framebuffer " + config_.graphics.resolution_mode);
@@ -1066,6 +1178,9 @@ bool LauncherUI::LaunchGame() {
         }
         if (config_.graphics.cap_texture_streaming) {
             process_manager_.AppendLog("[" + t + "] [commandline.txt] Adding flag: -disable_texture_streaming");
+        }
+        if (config_.graphics.skip_intro) {
+            process_manager_.AppendLog("[" + t + "] [commandline.txt] Skip Intro enabled: #-legal");
         }
     }
 
@@ -1172,6 +1287,7 @@ void LauncherUI::RenderPlayTab() {
         bool hovered = ImGui::IsItemHovered();
         if (ImGui::IsItemClicked()) {
             config_.ApplyPreset(id);
+            ApplyGameFilesPatch(false);
             UpdateManualCommandFromConfig();
             SaveConfig();
 
@@ -1523,6 +1639,7 @@ void LauncherUI::RenderSettingsTab() {
                 break;
             }
         }
+        bool file_changed = false;
         bool res_changed = false;
         RenderSettingRowDropdown("Resolution Mode", "Render resolution / performance scaling",
                                  "##ResMode", &res_idx, res_modes, 6, &res_changed);
@@ -1532,6 +1649,7 @@ void LauncherUI::RenderSettingsTab() {
                 config_.graphics.direct_memory_gb = 6;
             }
             changed = true;
+            file_changed = true;
         }
 
         // Column 2: Direct Memory Budget
@@ -1570,8 +1688,10 @@ void LauncherUI::RenderSettingsTab() {
 
         // Column 1: Force 60 FPS
         ImGui::TableSetColumnIndex(0);
+        bool f60_changed = false;
         RenderSettingRowCheckbox("Force 60 FPS", "Writes Game.Force60FPS = true to pkg_settings.set",
-                                 "##Force60FPS", &config_.graphics.force_60fps, nullptr, &changed);
+                                 "##Force60FPS", &config_.graphics.force_60fps, nullptr, &f60_changed);
+        if (f60_changed) { changed = true; file_changed = true; }
 
         // Column 2: Disable Motion Blur
         ImGui::TableSetColumnIndex(1);
@@ -1582,6 +1702,7 @@ void LauncherUI::RenderSettingsTab() {
         if (mb_changed) {
             config_.graphics.motion_blur = !disable_motion_blur;
             changed = true;
+            file_changed = true;
         }
 
         // --- ROW 3 ---
@@ -1589,13 +1710,17 @@ void LauncherUI::RenderSettingsTab() {
 
         // Column 1: Disable Bloom
         ImGui::TableSetColumnIndex(0);
+        bool bloom_changed = false;
         RenderSettingRowCheckbox("Disable Bloom", "Adds -no_bloom to commandline.txt",
-                                 "##DisableBloom", &config_.graphics.disable_bloom, nullptr, &changed);
+                                 "##DisableBloom", &config_.graphics.disable_bloom, nullptr, &bloom_changed);
+        if (bloom_changed) { changed = true; file_changed = true; }
 
         // Column 2: Cap Texture Streaming
         ImGui::TableSetColumnIndex(1);
+        bool tex_changed = false;
         RenderSettingRowCheckbox("Cap Texture Streaming", "Adds -disable_texture_streaming (for <= 4GB VRAM)",
-                                 "##CapTexStreaming", &config_.graphics.cap_texture_streaming, nullptr, &changed);
+                                 "##CapTexStreaming", &config_.graphics.cap_texture_streaming, nullptr, &tex_changed);
+        if (tex_changed) { changed = true; file_changed = true; }
 
         // --- ROW 4 ---
         ImGui::TableNextRow(0, 0.0f);
@@ -1610,9 +1735,21 @@ void LauncherUI::RenderSettingsTab() {
                 config_.graphics.direct_memory_gb = 8;
             }
             changed = true;
+            file_changed = true;
         }
 
+        // Column 2: Skip Intro
+        ImGui::TableSetColumnIndex(1);
+        bool skip_intro_changed = false;
+        RenderSettingRowCheckbox("Skip Intro Screens", "Replaces -legal with #-legal in commandline.txt",
+                                 "##SkipIntro", &config_.graphics.skip_intro, nullptr, &skip_intro_changed);
+        if (skip_intro_changed) { changed = true; file_changed = true; }
+
         ImGui::EndTable();
+
+        if (file_changed) {
+            ApplyGameFilesPatch(false);
+        }
     }
     ImGui::PopStyleVar();
     EndSectionPanel();
@@ -2343,20 +2480,44 @@ void LauncherUI::RenderControlsTab() {
 
         // Column 1: Enable Mouse Look
         ImGui::TableSetColumnIndex(0);
-        RenderSettingRowCheckbox("Enable Mouse Look", "Emulates right stick via mouse deltas",
+        RenderSettingRowCheckbox("Enable Mouse Look", "Controls camera via mouse movement (RC_MOUSE_LOOK)",
                                  "##EnableMouseLook", &config_.controls.mouse_look, nullptr, &changed);
 
-        // Column 2: Invert Y Axis
+        // Column 2: Mouse Input Mode
         ImGui::TableSetColumnIndex(1);
-        RenderSettingRowCheckbox("Invert Y Axis", "Vertical camera inversion",
-                                 "##InvertY", &config_.controls.mouse_invert_y, nullptr, &changed);
+        const char* mouse_modes[] = {
+            "Raw 1:1 Camera (Recommended)",
+            "Right Stick Emulation"
+        };
+        int mouse_mode_idx = config_.controls.mouse_raw ? 0 : 1;
+        const char* mode_subtext = config_.controls.mouse_raw
+            ? "Direct 1:1 camera rotation without stick smoothing (RC_MOUSE_RAW=1)"
+            : "Emulates PS4 right analog stick via mouse velocity (RC_MOUSE_RAW=0)";
+        bool mode_changed = false;
+        ImGui::BeginDisabled(!config_.controls.mouse_look);
+        RenderSettingRowDropdown("Mouse Input Mode", mode_subtext,
+                                 "##MouseInputMode", &mouse_mode_idx, mouse_modes, 2, &mode_changed);
+        ImGui::EndDisabled();
+        if (mode_changed) {
+            config_.controls.mouse_raw = (mouse_mode_idx == 0);
+            changed = true;
+        }
 
         ImGui::TableNextRow(0, 0.0f);
 
-        // Column 1: Mouse Sensitivity (Range extended from 0.2f - 3.0f to 0.2f - 10.0f)
+        // Column 1: Mouse Sensitivity (shared across Raw & Stick modes)
         ImGui::TableSetColumnIndex(0);
-        RenderSettingRowSlider("Mouse Sensitivity", "RC_MOUSE_SENSITIVITY multiplier",
-                               "##MouseSens", &config_.controls.mouse_sensitivity, 0.2f, 10.0f, &changed);
+        ImGui::BeginDisabled(!config_.controls.mouse_look);
+        RenderSettingRowSlider("Mouse Sensitivity", "Shared speed multiplier for both modes (RC_MOUSE_SENSITIVITY)",
+                               "##MouseSens", &config_.controls.mouse_sensitivity, 0.10f, 10.0f, &changed);
+        ImGui::EndDisabled();
+
+        // Column 2: Invert Y Axis
+        ImGui::TableSetColumnIndex(1);
+        ImGui::BeginDisabled(!config_.controls.mouse_look);
+        RenderSettingRowCheckbox("Invert Y Axis", "Vertical camera inversion (RC_MOUSE_INVERT_Y)",
+                                 "##InvertY", &config_.controls.mouse_invert_y, nullptr, &changed);
+        ImGui::EndDisabled();
 
         ImGui::EndTable();
     }
@@ -3365,6 +3526,12 @@ void LauncherUI::RenderManualEditTab() {
             "commandline.txt", true,
             config_.graphics.cap_texture_streaming ? "-disable_texture_streaming" : "(Engine default dynamic streaming)");
 
+        // 5b. Skip Intro
+        Row("Skip Intro",
+            config_.graphics.skip_intro ? "Skipped (#-legal)" : "Enabled (-legal)",
+            "commandline.txt", true,
+            config_.graphics.skip_intro ? "#-legal" : "-legal");
+
         // 6. Binary Patches
         Row("Game Patches",
             config_.graphics.use_binary_patches ? "Enabled (TOML Engine)" : "Clean (--no-patches)",
@@ -3390,10 +3557,13 @@ void LauncherUI::RenderManualEditTab() {
         // 10. Mouse Look Controls
         std::ostringstream sens_ss;
         sens_ss << std::fixed << std::setprecision(2) << config_.controls.mouse_sensitivity;
-        std::string mouse_val = config_.controls.mouse_look ?
-            ("Active (Sens: " + sens_ss.str() + "x)") : "Disabled";
-        std::string mouse_rule = config_.controls.mouse_look ?
-            ("RC_MOUSE_LOOK=1, RC_MOUSE_SENSITIVITY=" + sens_ss.str()) : "RC_MOUSE_LOOK=0";
+        std::string mouse_val = config_.controls.mouse_look
+            ? (std::string(config_.controls.mouse_raw ? "Raw 1:1" : "Stick Emu") + " (Sens: " + sens_ss.str() + "x)")
+            : "Disabled";
+        std::string mouse_rule = config_.controls.mouse_look
+            ? (std::string("RC_MOUSE_LOOK=1, RC_MOUSE_RAW=") + (config_.controls.mouse_raw ? "1" : "0") +
+               ", RC_MOUSE_SENSITIVITY=" + sens_ss.str())
+            : "RC_MOUSE_LOOK=0";
         Row("Mouse Look", mouse_val.c_str(), "Environment Variable", false, mouse_rule.c_str());
 
         // 11. Game Language

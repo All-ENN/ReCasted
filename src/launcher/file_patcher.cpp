@@ -2,11 +2,12 @@
 #include <fstream>
 #include <sstream>
 #include <regex>
-#include <iostream>
 
 namespace rc {
 
-static std::string ReadFileToString(const std::filesystem::path& path) {
+namespace {
+
+std::string ReadFileToString(const std::filesystem::path& path) {
     std::ifstream f(path, std::ios::in | std::ios::binary);
     if (!f.is_open()) return "";
     std::ostringstream ss;
@@ -14,12 +15,37 @@ static std::string ReadFileToString(const std::filesystem::path& path) {
     return ss.str();
 }
 
-static bool WriteStringToFile(const std::filesystem::path& path, const std::string& content) {
+bool WriteStringToFile(const std::filesystem::path& path, const std::string& content) {
     std::ofstream f(path, std::ios::out | std::ios::binary | std::ios::trunc);
     if (!f.is_open()) return false;
     f.write(content.data(), content.size());
     return true;
 }
+
+std::string TrimWhitespace(const std::string& s) {
+    size_t start = s.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return "";
+    size_t end = s.find_last_not_of(" \t\r\n");
+    return s.substr(start, end - start + 1);
+}
+
+bool IsCommentedLegalLine(const std::string& trimmed_line) {
+    if (trimmed_line.empty() || trimmed_line[0] != '#') return false;
+    std::string rest = TrimWhitespace(trimmed_line.substr(1));
+    return rest == "-legal";
+}
+
+bool ReplaceRegexFirst(std::string& str, const std::regex& re, const std::string& new_val) {
+    std::smatch m;
+    if (std::regex_search(str, m, re)) {
+        std::string repl = m[1].str() + new_val + m[2].str();
+        str = str.substr(0, m.position(0)) + repl + str.substr(m.position(0) + m.length(0));
+        return true;
+    }
+    return false;
+}
+
+} // namespace
 
 std::string FilePatcher::ComputePatchedPkgSettings(
     const std::string& original,
@@ -47,23 +73,28 @@ std::string FilePatcher::ComputePatchedPkgSettings(
         }
     }
 
-    // 2. Motion Blur in RCPS4 Render block
-    // Specifically target the Render block with WindowTitle = "RCPS4"
-    std::regex rcps4_mb_regex(R"(Render\s*\{\s*MotionBlurEnable\s*=\s*(?:true|false)\s*WindowTitle\s*=\s*\"RCPS4\")");
-    std::regex rcps4_render_regex(R"(Render\s*\{\s*WindowTitle\s*=\s*\"RCPS4\")");
-
+    // 2. Motion Blur in RCPS4 Render block (match any field order/whitespace inside Render { ... WindowTitle = "RCPS4" ... })
     std::string val_str = motion_blur ? "true" : "false";
-    std::string replacement = "Render {\n    MotionBlurEnable = " + val_str + "\n    WindowTitle = \"RCPS4\"";
-
-    if (std::regex_search(text, rcps4_mb_regex)) {
-        text = std::regex_replace(text, rcps4_mb_regex, replacement);
-    } else if (std::regex_search(text, rcps4_render_regex)) {
-        text = std::regex_replace(text, rcps4_render_regex, replacement);
+    std::regex rcps4_block_regex(R"(Render\s*\{[^}]*WindowTitle\s*=\s*"RCPS4"[^}]*\})");
+    std::smatch block_match;
+    if (std::regex_search(text, block_match, rcps4_block_regex)) {
+        std::string block = block_match.str(0);
+        std::regex mb_line_regex(R"((MotionBlurEnable\s*=\s*)(?:[A-Za-z]+)())");
+        if (!ReplaceRegexFirst(block, mb_line_regex, val_str)) {
+            size_t brace_pos = block.find('{');
+            if (brace_pos != std::string::npos) {
+                block.insert(brace_pos + 1, "\n    MotionBlurEnable = " + val_str);
+            }
+        }
+        text = text.substr(0, block_match.position(0)) + block + text.substr(block_match.position(0) + block_match.length(0));
     } else {
         // Fallback for custom or minimal pkg_settings.set
         std::regex generic_render(R"(Render\s*\{)");
         if (std::regex_search(text, generic_render)) {
-            text = std::regex_replace(text, generic_render, "Render {\n    MotionBlurEnable = " + val_str);
+            std::regex mb_line_regex(R"((MotionBlurEnable\s*=\s*)(?:[A-Za-z]+)())");
+            if (!ReplaceRegexFirst(text, mb_line_regex, val_str)) {
+                text = std::regex_replace(text, generic_render, "Render {\n    MotionBlurEnable = " + val_str, std::regex_constants::format_first_only);
+            }
         } else {
             if (!text.empty() && text.back() != '\n') text += "\n";
             text += "Render {\n    MotionBlurEnable = " + val_str + "\n    WindowTitle = \"RCPS4\"\n}\n";
@@ -72,16 +103,6 @@ std::string FilePatcher::ComputePatchedPkgSettings(
     out_changes.push_back("MotionBlurEnable = " + val_str + (motion_blur ? " (Motion Blur Enabled)" : " (Motion Blur Disabled)"));
 
     // 3. Unlock Allocation Limits (?orbis section: SystemMemorySize, EnforceLimits, XMemGpu)
-    auto replace_regex_first = [](std::string& str, const std::regex& re, const std::string& new_val) {
-        std::smatch m;
-        if (std::regex_search(str, m, re)) {
-            std::string repl = m[1].str() + new_val + m[2].str();
-            str = str.substr(0, m.position(0)) + repl + str.substr(m.position(0) + m.length(0));
-            return true;
-        }
-        return false;
-    };
-
     size_t pos_orbis = text.find("?orbis");
     if (pos_orbis != std::string::npos) {
         std::string head = text.substr(0, pos_orbis);
@@ -89,17 +110,17 @@ std::string FilePatcher::ComputePatchedPkgSettings(
 
         std::regex re_sysmem(R"((SystemMemorySize\s*=\s*)\d+(\s*MB))");
         std::regex re_enforce(R"((EnforceLimits\s*=\s*)(?:true|false)())");
-        std::regex re_xmemgpu(R"((\[Name\s*=\s*\"XMemGpu\"\s*\]\s*\.Size\s*=\s*)\d+(\s*MB))");
+        std::regex re_xmemgpu(R"((\[Name\s*=\s*"XMemGpu"\s*\]\s*\.Size\s*=\s*)\d+(\s*MB))");
 
         if (unlock_alloc_limits) {
-            replace_regex_first(tail, re_sysmem, "8192");
-            replace_regex_first(tail, re_enforce, "false");
-            replace_regex_first(tail, re_xmemgpu, "3072");
+            ReplaceRegexFirst(tail, re_sysmem, "8192");
+            ReplaceRegexFirst(tail, re_enforce, "false");
+            ReplaceRegexFirst(tail, re_xmemgpu, "3072");
             out_changes.push_back("Unlock Allocation Limits: SystemMemorySize = 8192 MB, EnforceLimits = false, XMemGpu = 3072 MB");
         } else {
-            replace_regex_first(tail, re_sysmem, "4608");
-            replace_regex_first(tail, re_enforce, "true");
-            replace_regex_first(tail, re_xmemgpu, "1165");
+            ReplaceRegexFirst(tail, re_sysmem, "4608");
+            ReplaceRegexFirst(tail, re_enforce, "true");
+            ReplaceRegexFirst(tail, re_xmemgpu, "1165");
             out_changes.push_back("Standard Allocation Limits: SystemMemorySize = 4608 MB, EnforceLimits = true, XMemGpu = 1165 MB");
         }
         text = head + tail;
@@ -117,46 +138,82 @@ std::string FilePatcher::ComputePatchedCommandLine(
     const std::string& res_mode,
     bool disable_bloom,
     bool cap_texture_streaming,
+    bool skip_intro,
     std::vector<std::string>& out_changes)
 {
-    // Parse tokens / lines from original commandline.txt
-    std::vector<std::string> tokens;
-    std::istringstream iss(original);
-    std::string token;
-    while (iss >> token) {
-        tokens.push_back(token);
-    }
+    std::vector<std::string> output_lines;
+    std::istringstream stream(original);
+    std::string line;
+    bool skip_next_framebuffer_arg = false;
+    bool handled_legal = false;
 
-    // Filter out existing -framebuffer <val>, -no_bloom, -disable_texture_streaming
-    std::vector<std::string> filtered;
-    for (size_t i = 0; i < tokens.size(); ++i) {
-        if (tokens[i] == "-framebuffer") {
-            if (i + 1 < tokens.size()) {
-                i++; // skip value
+    while (std::getline(stream, line)) {
+        std::string trimmed = TrimWhitespace(line);
+        if (trimmed.empty()) continue;
+
+        if (IsCommentedLegalLine(trimmed)) {
+            if (!handled_legal) {
+                output_lines.push_back(skip_intro ? "#-legal" : "-legal");
+                handled_legal = true;
             }
             continue;
         }
-        if (tokens[i] == "-no_bloom") continue;
-        if (tokens[i] == "-disable_texture_streaming") continue;
-        filtered.push_back(tokens[i]);
+
+        if (trimmed[0] == '#') {
+            // Preserve user comment lines untouched
+            output_lines.push_back(trimmed);
+            continue;
+        }
+
+        std::istringstream iss(trimmed);
+        std::string token;
+        while (iss >> token) {
+            if (skip_next_framebuffer_arg) {
+                skip_next_framebuffer_arg = false;
+                continue;
+            }
+            if (token == "-framebuffer") {
+                if (!(iss >> token)) {
+                    skip_next_framebuffer_arg = true;
+                }
+                continue;
+            }
+            if (token == "-no_bloom") continue;
+            if (token == "-disable_texture_streaming") continue;
+            if (token == "-legal") {
+                if (!handled_legal) {
+                    output_lines.push_back(skip_intro ? "#-legal" : "-legal");
+                    handled_legal = true;
+                }
+                continue;
+            }
+            output_lines.push_back(token);
+        }
+    }
+
+    if (!handled_legal && skip_intro) {
+        output_lines.push_back("#-legal");
+    }
+    if (skip_intro) {
+        out_changes.push_back("#-legal (Skip Intro / Legal Screens)");
     }
 
     // Add resolution framebuffer if needed
     if (res_mode == "900p") {
-        filtered.push_back("-framebuffer");
-        filtered.push_back("900");
+        output_lines.push_back("-framebuffer");
+        output_lines.push_back("900");
         out_changes.push_back("-framebuffer 900 (900p Native Resolution)");
     } else if (res_mode == "720p") {
-        filtered.push_back("-framebuffer");
-        filtered.push_back("720");
+        output_lines.push_back("-framebuffer");
+        output_lines.push_back("720");
         out_changes.push_back("-framebuffer 720 (720p Native Resolution / Deck)");
     } else if (res_mode == "480p") {
-        filtered.push_back("-framebuffer");
-        filtered.push_back("480");
+        output_lines.push_back("-framebuffer");
+        output_lines.push_back("480");
         out_changes.push_back("-framebuffer 480 (480p Native Resolution)");
     } else if (res_mode == "240p") {
-        filtered.push_back("-framebuffer");
-        filtered.push_back("240");
+        output_lines.push_back("-framebuffer");
+        output_lines.push_back("240");
         out_changes.push_back("-framebuffer 240 (240p Retro Resolution)");
     } else if (res_mode == "1440p_neo") {
         out_changes.push_back("Neo Pro Mode (1440p -> 2160p reprojection via GPU)");
@@ -164,28 +221,230 @@ std::string FilePatcher::ComputePatchedCommandLine(
         out_changes.push_back("1080p Standard Framebuffer");
     }
 
-    // Add bloom toggle
     if (disable_bloom) {
-        filtered.push_back("-no_bloom");
+        output_lines.push_back("-no_bloom");
         out_changes.push_back("-no_bloom (Bloom Lighting Disabled)");
     }
 
-    // Add texture streaming toggle
     if (cap_texture_streaming) {
-        filtered.push_back("-disable_texture_streaming");
+        output_lines.push_back("-disable_texture_streaming");
         out_changes.push_back("-disable_texture_streaming (Capped Texture Streaming)");
     }
 
-    // Build formatted output (one argument per line or spaced)
     std::string result;
-    for (size_t i = 0; i < filtered.size(); ++i) {
-        result += filtered[i];
-        if (i + 1 < filtered.size()) {
+    for (size_t i = 0; i < output_lines.size(); ++i) {
+        result += output_lines[i];
+        if (i + 1 < output_lines.size()) {
             result += "\n";
         }
     }
     result += "\n";
     return result;
+}
+
+bool FilePatcher::SyncFromPkgSettings(
+    const std::string& content,
+    LauncherConfig& config,
+    std::vector<std::string>* out_notes)
+{
+    if (content.empty()) return false;
+    bool changed = false;
+
+    // 1. Game.Force60FPS (last non-commented occurrence wins; defaults false if absent)
+    bool file_force_60 = false;
+    {
+        std::istringstream iss(content);
+        std::string line;
+        std::regex re_f60(R"(^\s*Game\.Force60FPS\s*=\s*(true|false))");
+        std::smatch m;
+        while (std::getline(iss, line)) {
+            if (std::regex_search(line, m, re_f60)) {
+                file_force_60 = (m[1].str() == "true");
+            }
+        }
+    }
+    if (config.graphics.force_60fps != file_force_60) {
+        config.graphics.force_60fps = file_force_60;
+        changed = true;
+        if (out_notes) {
+            out_notes->push_back(std::string("Game.Force60FPS=") + (file_force_60 ? "true" : "false"));
+        }
+    }
+
+    // 2. MotionBlurEnable inside Render { ... WindowTitle = "RCPS4" ... }
+    bool file_motion_blur = true;
+    {
+        std::regex rcps4_block_regex(R"(Render\s*\{[^}]*WindowTitle\s*=\s*"RCPS4"[^}]*\})");
+        std::smatch block_match;
+        if (std::regex_search(content, block_match, rcps4_block_regex)) {
+            std::string block = block_match.str(0);
+            std::regex mb_re(R"(MotionBlurEnable\s*=\s*(true|false))");
+            std::smatch m;
+            if (std::regex_search(block, m, mb_re)) {
+                file_motion_blur = (m[1].str() == "true");
+            }
+        }
+    }
+    if (config.graphics.motion_blur != file_motion_blur) {
+        config.graphics.motion_blur = file_motion_blur;
+        changed = true;
+        if (out_notes) {
+            out_notes->push_back(std::string("MotionBlurEnable=") + (file_motion_blur ? "true" : "false"));
+        }
+    }
+
+    // 3. ?orbis allocation limits
+    size_t pos_orbis = content.find("?orbis");
+    if (pos_orbis != std::string::npos) {
+        std::string tail = content.substr(pos_orbis);
+        std::regex re_sysmem(R"(SystemMemorySize\s*=\s*(\d+)\s*MB)");
+        std::regex re_enforce(R"(EnforceLimits\s*=\s*(true|false))");
+        std::regex re_xmemgpu(R"(\[Name\s*=\s*"XMemGpu"\s*\]\s*\.Size\s*=\s*(\d+)\s*MB)");
+
+        bool unlocked = false;
+        std::smatch m;
+        if (std::regex_search(tail, m, re_enforce) && m[1].str() == "false") {
+            unlocked = true;
+        }
+        if (std::regex_search(tail, m, re_sysmem) && std::stoi(m[1].str()) > 4608) {
+            unlocked = true;
+        }
+        if (std::regex_search(tail, m, re_xmemgpu) && std::stoi(m[1].str()) > 1165) {
+            unlocked = true;
+        }
+
+        if (config.graphics.unlock_alloc_limits != unlocked) {
+            config.graphics.unlock_alloc_limits = unlocked;
+            changed = true;
+            if (out_notes) {
+                out_notes->push_back(unlocked ? "UnlockAllocLimits=on" : "UnlockAllocLimits=off");
+            }
+        }
+        if (unlocked && config.graphics.direct_memory_gb < 8) {
+            config.graphics.direct_memory_gb = 8;
+            changed = true;
+            if (out_notes) {
+                out_notes->push_back("RC_DMEM_MB bumped to 8 GiB for unlocked limits");
+            }
+        }
+    }
+
+    return changed;
+}
+
+bool FilePatcher::SyncFromCommandLine(
+    const std::string& content,
+    LauncherConfig& config,
+    std::vector<std::string>* out_notes)
+{
+    if (content.empty()) return false;
+    bool changed = false;
+
+    std::string fb_value;
+    bool has_no_bloom = false;
+    bool has_cap_tex = false;
+    bool saw_active_legal = false;
+    bool saw_commented_legal = false;
+    bool expect_fb_val = false;
+
+    std::istringstream stream(content);
+    std::string line;
+    while (std::getline(stream, line)) {
+        std::string trimmed = TrimWhitespace(line);
+        if (trimmed.empty()) continue;
+
+        if (IsCommentedLegalLine(trimmed)) {
+            saw_commented_legal = true;
+            continue;
+        }
+        if (trimmed[0] == '#') continue;
+
+        std::istringstream iss(trimmed);
+        std::string token;
+        while (iss >> token) {
+            if (expect_fb_val) {
+                fb_value = token;
+                expect_fb_val = false;
+                continue;
+            }
+            if (token == "-framebuffer") {
+                if (!(iss >> fb_value)) {
+                    expect_fb_val = true;
+                }
+            } else if (token == "-no_bloom") {
+                has_no_bloom = true;
+            } else if (token == "-disable_texture_streaming") {
+                has_cap_tex = true;
+            } else if (token == "-legal") {
+                saw_active_legal = true;
+            }
+        }
+    }
+
+    std::string parsed_res = config.graphics.resolution_mode;
+    if (fb_value == "900") parsed_res = "900p";
+    else if (fb_value == "720") parsed_res = "720p";
+    else if (fb_value == "480") parsed_res = "480p";
+    else if (fb_value == "240") parsed_res = "240p";
+    else if (fb_value == "1080") {
+        if (parsed_res != "1440p_neo") parsed_res = "1080p";
+    } else if (fb_value.empty()) {
+        if (parsed_res == "900p" || parsed_res == "720p" || parsed_res == "480p" || parsed_res == "240p") {
+            parsed_res = "1080p";
+        }
+    }
+
+    if (config.graphics.resolution_mode != parsed_res) {
+        config.graphics.resolution_mode = parsed_res;
+        changed = true;
+        if (out_notes) out_notes->push_back("resolution_mode=" + parsed_res);
+    }
+
+    if (config.graphics.disable_bloom != has_no_bloom) {
+        config.graphics.disable_bloom = has_no_bloom;
+        changed = true;
+        if (out_notes) out_notes->push_back(has_no_bloom ? "-no_bloom=on" : "-no_bloom=off");
+    }
+
+    if (config.graphics.cap_texture_streaming != has_cap_tex) {
+        config.graphics.cap_texture_streaming = has_cap_tex;
+        changed = true;
+        if (out_notes) out_notes->push_back(has_cap_tex ? "-disable_texture_streaming=on" : "-disable_texture_streaming=off");
+    }
+
+    bool file_skip_intro = config.graphics.skip_intro;
+    if (saw_commented_legal && !saw_active_legal) file_skip_intro = true;
+    else if (saw_active_legal) file_skip_intro = false;
+
+    if (config.graphics.skip_intro != file_skip_intro) {
+        config.graphics.skip_intro = file_skip_intro;
+        changed = true;
+        if (out_notes) out_notes->push_back(file_skip_intro ? "skip_intro=on (#-legal)" : "skip_intro=off (-legal)");
+    }
+
+    return changed;
+}
+
+bool FilePatcher::SyncFromGameFiles(
+    const std::filesystem::path& game_dir,
+    LauncherConfig& config,
+    std::vector<std::string>* out_notes)
+{
+    bool changed = false;
+    std::error_code ec;
+    std::filesystem::path p_path = game_dir / "pkg_settings.set";
+    if (std::filesystem::exists(p_path, ec)) {
+        if (SyncFromPkgSettings(ReadFileToString(p_path), config, out_notes)) {
+            changed = true;
+        }
+    }
+    std::filesystem::path c_path = game_dir / "commandline.txt";
+    if (std::filesystem::exists(c_path, ec)) {
+        if (SyncFromCommandLine(ReadFileToString(c_path), config, out_notes)) {
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 std::vector<FileModificationPreview> FilePatcher::GeneratePreview(
@@ -214,9 +473,9 @@ std::vector<FileModificationPreview> FilePatcher::GeneratePreview(
         std::filesystem::path c_path = game_dir / "commandline.txt";
         std::string orig = ReadFileToString(c_path);
         if (orig.empty()) {
-            orig = "-archive asset_archive/toc\n-warn review\n-sku eu\n";
+            orig = "-archive asset_archive/toc\n-warn review\n-legal\n-sku eu\n";
         }
-        p.content_preview = ComputePatchedCommandLine(orig, config.graphics.resolution_mode, config.graphics.disable_bloom, config.graphics.cap_texture_streaming, p.changes_applied);
+        p.content_preview = ComputePatchedCommandLine(orig, config.graphics.resolution_mode, config.graphics.disable_bloom, config.graphics.cap_texture_streaming, config.graphics.skip_intro, p.changes_applied);
         previews.push_back(p);
     }
 

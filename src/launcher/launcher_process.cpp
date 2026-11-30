@@ -101,6 +101,7 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     envs["RC_RED_ZONE"] = config.experimental.red_zone ? "1" : "0";
 
     envs["RC_MOUSE_LOOK"] = config.controls.mouse_look ? "1" : "0";
+    envs["RC_MOUSE_RAW"] = (config.controls.mouse_look && config.controls.mouse_raw) ? "1" : "0";
 
     std::ostringstream sens_ss;
     sens_ss << std::fixed << std::setprecision(2) << config.controls.mouse_sensitivity;
@@ -155,6 +156,8 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     if (!config.controls.mouse_look) {
         overrides.push_back({"RC_MOUSE_LOOK", "0"});
+    } else if (config.controls.mouse_raw) {
+        overrides.push_back({"RC_MOUSE_RAW", "1"});
     }
     if (config.controls.mouse_invert_y) {
         overrides.push_back({"RC_MOUSE_INVERT_Y", "1"});
@@ -487,7 +490,7 @@ bool ProcessManager::Launch(
         "RC_READBACKS", "RC_READBACK_LINEAR", "RC_READBACK_LINEAR_ASYNC",
         "RC_NEO_MODE", "RC_FULLSCREEN", "RC_WINDOW_WIDTH", "RC_WINDOW_HEIGHT",
         "RC_INTERNAL_WIDTH", "RC_INTERNAL_HEIGHT", "RC_VBLANK_HZ", "RC_FPS_LIMIT",
-        "RC_OCCLUDE_ALL", "RC_RED_ZONE", "RC_MOUSE_LOOK", "RC_MOUSE_SENSITIVITY",
+        "RC_OCCLUDE_ALL", "RC_RED_ZONE", "RC_MOUSE_LOOK", "RC_MOUSE_RAW", "RC_MOUSE_SENSITIVITY",
         "RC_MOUSE_INVERT_Y", "RC_LANGUAGE", "RC_AUDIO_LANG", "RC_AUDIO_VOLUME",
         "RC_DMEM_MB", "RC_CONFIG",
     };
