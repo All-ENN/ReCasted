@@ -195,6 +195,7 @@ public:
     bool IsSpecMruPermProbe() { static const auto value = Flag("RC_SPEC_MRU_PERM_PROBE", "BB_SPEC_MRU_PERM_PROBE", true); return value; }
     bool IsClampAutoVtx() { static const auto value = Flag("RC_CLAMP_AUTO_VTX", "BB_CLAMP_AUTO_VTX", true); return value; }
     bool IsPerfLog() { static const auto value = Flag("RC_PERF_LOG", "BB_PERF_LOG", false); return value; }
+    bool IsReadbackSubpage() { static const auto value = Flag("RC_READBACK_SUBPAGE", "BB_READBACK_SUBPAGE", true); return value; }
     bool IsC52fCpuCopy() { static const auto value = Flag("RC_C52F_CPU_COPY", "BB_C52F_CPU_COPY", true); return value; }
     u64 GetReadbackWindow() {
         static const auto value = [] {

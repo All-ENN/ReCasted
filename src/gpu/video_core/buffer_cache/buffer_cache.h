@@ -18,6 +18,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
+#include "video_core/buffer_cache/subpage_watch.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 #include "video_core/texture_cache/image.h"
 
@@ -196,6 +197,16 @@ public:
     bool ConsumePendingReadbackWatchFlush() noexcept {
         return std::exchange(pending_readback_watch_flush_, false);
     }
+    [[nodiscard]] bool IsReadbackSubpageEnabled() const noexcept {
+        return readback_subpage_enabled_;
+    }
+    [[nodiscard]] bool HasSubpageWatch(VAddr page_addr) const noexcept {
+        return subpage_watch_.HasPage(page_addr);
+    }
+    [[nodiscard]] SubpageWatchTable::QueryResult QuerySubpageDisjointRead(
+        VAddr addr, u64 size, VAddr fault_page) noexcept {
+        return subpage_watch_.QueryDisjointRead(addr, size, fault_page);
+    }
 
 private:
     struct ArenaBinds {
@@ -254,6 +265,7 @@ private:
     [[nodiscard]] u64 QueryMaxGpuWriteTick(VAddr addr, u64 size) const noexcept;
     void FenceAsyncReadbacksForGpuWrite(VAddr addr, u64 size);
     void NoteGpuBufferWrite(VAddr addr, u64 size);
+    void ArmSubpageReadWatch(VAddr device_addr, u64 size);
 
     struct GpuWriteSourceInfo {
         u64 hash{0};
@@ -505,7 +517,9 @@ private:
     FastPathStats fast_stats{};
 
     bool readback_offload{};
+    bool readback_subpage_enabled_{false};
     u64 readback_window_size{};
+    SubpageWatchTable subpage_watch_;
     std::mutex readback_mutex;
     std::condition_variable readback_cv;
     /// Readback windows with a submitted download that the faulting thread has yet to finish,

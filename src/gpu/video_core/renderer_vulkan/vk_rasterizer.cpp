@@ -24,6 +24,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/region_manager.h"
 #include "video_core/buffer_cache/stream_copy_lane.h"
+#include "video_core/buffer_cache/subpage_read.h"
 #include "video_core/perf_stats.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_cmd_stream.h"
@@ -1417,6 +1418,9 @@ void Rasterizer::OnSubmit() {
 
         const auto veh = VideoCore::g_veh_tracker.Drain();
         const auto dlbuf_top = VideoCore::g_dlbuf_tracker.Drain();
+        const std::string subp_op_str = VideoCore::DrainSubpageOpPerfSummary();
+        const std::string subp_op_fmt =
+            subp_op_str.empty() ? std::string{} : fmt::format("({})", subp_op_str);
         const auto hle = VideoCore::g_hle_copy_tracker.Drain();
         const auto lane_stats = VideoCore::StreamCopyLane::Instance().DrainStats();
         const auto bc_fs = buffer_cache.PeekFastPathStats();
@@ -1488,7 +1492,7 @@ void Rasterizer::OnSubmit() {
             "[Perf] CP active=%llums sleep=%llums(rb=%llums) volabel=%llu/%llums wait=%llu/%llums poll=%llu gnm_idle=%llu/%llums (flips=%llu done=%llu) per300f\n"
             "[Perf] PRESENT flips=%llu idle=%llu getframe=%llums acq=%llums prep=%llums lock=%llums khr=%llums sub=%llums per300f\n"
             "[Perf] WAITS finish=%llu/%llums ring=%llu/%llums fault=%llu/%llums dlimg=%llu/%llums dlbuf_off=%llu/send=%llums/wait=%llums(busy=%llu) dlbuf_sync=%llu/%llums per300f\n"
-            "[Perf] DLBUF calls=%llu(wr=%llu) rnd=%llu pre=%llu/%llums rec=%llu/%llums sem=%llu/%llums(unsub=%llu) q=%s async=%llu(free=%llu/%llums wait=%llu/%llums b2=%llu/%llums) curr=%llu(ovf=%llu) ovlp=%llu/%llu fin=%llums emp=%llu veto=%llu retry=%llu fail=%llu bytes=%lluKB top[%s] per300f\n"
+            "[Perf] DLBUF calls=%llu(wr=%llu) rnd=%llu pre=%llu/%llums rec=%llu/%llums sem=%llu/%llums(unsub=%llu) q=%s async=%llu(free=%llu/%llums wait=%llu/%llums b2=%llu/%llums) curr=%llu(ovf=%llu) ovlp=%llu/%llu fin=%llums emp=%llu veto=%llu retry=%llu fail=%llu bytes=%lluKB top[%s] subp[ok=%llu hit=%llu ovlp=%llu op=%llu%s busy=%llu] per300f\n"
             "[Perf] GPU_CUTS why[endf=%llu drain=%llu ivl=%llu wr=%llu rb=%llu wait=%llu fin=%llu host=%llu oth=%llu] rpass=%llu/%llu/%llu bar=%llu(endr=%llu eall=%llu img=%llu) buf[raw=%llu(cp=%llu cs=%llu gx=%llu) war=%llu dma=%llu sub=%llu img_only=%llu db_kept=%llu] img_src[tex=%llu stor=%llu fbl=%llu rt=%llu db=%llu xfer=%llu] per300t\n"
             "[Perf] GPU_MISC copy=%llu fill=%llu upimg=%llu dnimg=%llu fault_d=%llu tile=%llu detile=%llu async_img=%llu/%lluKB(bg=%llu/%llums) desc[push=%llu hit=%llu heap=%llu upd=%llu reuse=%llu fresh=%llu live=%llu pool=%llu] per300f\n"
             "[Perf] VEH total=%llu (write=%llu read=%llu)%s%s per300f\n"
@@ -1562,6 +1566,12 @@ void Rasterizer::OnSubmit() {
             static_cast<unsigned long long>(ps.dlbuf_off_fail_cnt),
             static_cast<unsigned long long>(ps.dlbuf_off_bytes / 1024),
             dlbuf_top_str.empty() ? "none" : dlbuf_top_str.c_str() + 1,
+            static_cast<unsigned long long>(ps.rb_subpage_ok),
+            static_cast<unsigned long long>(ps.rb_subpage_cache_hit),
+            static_cast<unsigned long long>(ps.rb_subpage_fb_ovlp),
+            static_cast<unsigned long long>(ps.rb_subpage_fb_op),
+            subp_op_fmt.c_str(),
+            static_cast<unsigned long long>(ps.rb_subpage_fb_busy),
             why(Scheduler::FlushReason::EndFrame), why(Scheduler::FlushReason::Drain),
             why(Scheduler::FlushReason::Interval), why(Scheduler::FlushReason::Writer),
             why(Scheduler::FlushReason::Readback), why(Scheduler::FlushReason::Wait),
@@ -4622,6 +4632,19 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
     buffer_cache.ReadMemory(addr, size, false, false, assume_locks);
     Skipcache::Framework::Instance().BumpMemGen();
     return true;
+}
+
+bool Rasterizer::TryHandleDisjointReadFault(void* context, VAddr addr) noexcept {
+    if (!buffer_cache.IsReadbackSubpageEnabled() || Core::MemoryManager::OnCacheThreadFast()) {
+        return false;
+    }
+    if (!buffer_cache.HasSubpageWatch(addr & ~VideoCore::SubpageWatchTable::kPageMask)) {
+        return false;
+    }
+    if (!IsMapped(addr, 1)) {
+        return false;
+    }
+    return VideoCore::TryEmulateDisjointRead(context, addr, buffer_cache, *memory, perf_log_);
 }
 
 // Async-signal-safe per-thread cache of positive IsMapped intervals; no lock on the

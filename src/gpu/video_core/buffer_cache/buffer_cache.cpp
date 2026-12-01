@@ -144,6 +144,9 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         EmulatorSettings.GetStreamCopyWorkers() != 0 && stream_buffer.is_coherent;
     stream_lane_min_bytes_ = EmulatorSettings.GetStreamCopyMinBytes();
     readback_offload = EmulatorSettings.IsReadbackOffload();
+    readback_subpage_enabled_ =
+        readback_offload && EmulatorSettings.IsReadbackSubpage() &&
+        EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Relaxed;
     track_write_sources_ = EmulatorSettings.IsPerfLog();
     if (track_write_sources_) {
         gpu_write_fine_srcs_.resize(kFineWriteBuckets);
@@ -220,6 +223,9 @@ void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is
     }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, is_write);
     gpu_modified_ranges.Subtract(device_addr, size);
+    if (readback_subpage_enabled_) {
+        subpage_watch_.RetireRange(device_addr, size);
+    }
 }
 
 void BufferCache::DropGpuModified(VAddr device_addr, u64 size) {
@@ -227,6 +233,9 @@ void BufferCache::DropGpuModified(VAddr device_addr, u64 size) {
         CleanMutationGuard guard{clean_epochs_, device_addr, size};
         gpu_modified_ranges.Subtract(device_addr, size);
         memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+        if (readback_subpage_enabled_) {
+            subpage_watch_.RetireRange(device_addr, size);
+        }
         memory_tracker->MarkRegionAsCpuModified(device_addr, size);
     };
     if (OnCacheThread()) {
@@ -256,6 +265,9 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             if (page_gpu_bytes == 0) {
                 CleanMutationGuard guard{clean_epochs_, page_begin, page_len};
                 memory_tracker->UnmarkRegionAsGpuModified(page_begin, page_len, false);
+                if (readback_subpage_enabled_) {
+                    subpage_watch_.RetireRange(page_begin, page_len);
+                }
                 memory_tracker->MarkRegionAsCpuModified(device_addr, size);
                 return;
             }
@@ -333,6 +345,9 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
             guard.emplace(clean_epochs_, device_addr, size);
         }
         memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+        if (readback_subpage_enabled_) {
+            subpage_watch_.RetireRange(device_addr, size);
+        }
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
         }
@@ -360,6 +375,9 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                 guard.emplace(clean_epochs_, device_addr, size);
             }
             memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+            if (readback_subpage_enabled_) {
+                subpage_watch_.RetireRange(device_addr, size);
+            }
             if (is_write) {
                 memory_tracker->MarkRegionAsCpuModified(device_addr, size);
             }
@@ -618,10 +636,16 @@ void BufferCache::RecordReadback(Readback& job) {
     }
     const u64 block = job.window >> block_shift;
     const auto* arena = GetArena(block, block);
+    if (readback_subpage_enabled_) {
+        subpage_watch_.SetPendingRange(job.window, win_size, true);
+    }
     const u64 total_size_bytes =
         CollectDownloads(arena, job.window, win_size, job.copies);
     if (total_size_bytes == 0) {
         memory_tracker->UnmarkRegionAsGpuModified(job.window, win_size, false);
+        if (readback_subpage_enabled_) {
+            subpage_watch_.RetireRange(job.window, win_size);
+        }
         {
             std::scoped_lock lk{readback_mutex};
             std::erase(claiming_windows, job.window);
@@ -821,6 +845,13 @@ bool BufferCache::FinishReadback(const Readback& job) {
         }
         unmarked = memory_tracker->TryUnmarkRegionAsGpuModified(
             job.window, win_size, job.write_seq, job.is_write);
+    }
+    if (readback_subpage_enabled_) {
+        if (unmarked) {
+            subpage_watch_.RetireRangeIfSeq(job.window, win_size, job.write_seq);
+        } else {
+            subpage_watch_.OnVetoedRange(job.window, win_size);
+        }
     }
     if (!unmarked) {
         g_perf_stats.dlbuf_off_veto_cnt.fetch_add(1, std::memory_order_relaxed);
@@ -1048,6 +1079,13 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
     EnsureResident(arena, first_block, last_block);
     if (is_written) {
         texture_cache.MarkAsMaybeGpuDirty(device_addr, size);
+        if (readback_subpage_enabled_) {
+            if (True(flags & ObtainBufferFlags::ReadbackWatch)) {
+                ArmSubpageReadWatch(device_addr, size);
+            } else {
+                subpage_watch_.NoteGpuWrite(device_addr, size);
+            }
+        }
     }
     u64 uploaded_bytes = 0;
     const bool synced_from_image = SynchronizeMemory(arena, device_addr, size, is_written,
@@ -1058,6 +1096,11 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             pending_readback_watch_flush_ = true;
         }
         gpu_modified_ranges.Add(device_addr, size);
+        if (readback_subpage_enabled_) {
+            subpage_watch_.UpdateWriteSeqRange(device_addr, size, [this](VAddr p) {
+                return memory_tracker->GpuWriteSeq(p, SubpageWatchTable::kPageSize);
+            });
+        }
         BumpGpuCleanEpoch(device_addr, size);
         NoteGpuBufferWrite(device_addr, size);
     }
@@ -1197,10 +1240,51 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
     return modified;
 }
 
+void BufferCache::ArmSubpageReadWatch(VAddr device_addr, u64 size) {
+    if (size == 0) {
+        return;
+    }
+    if (readback_offload) {
+        std::scoped_lock lk{readback_mutex};
+        if (!readback_returns.empty()) {
+            MergeReadbackReturns();
+        }
+    }
+    const VAddr first_page = device_addr & ~SubpageWatchTable::kPageMask;
+    const VAddr last_page = (device_addr + size - 1) & ~SubpageWatchTable::kPageMask;
+    const VAddr end_addr = device_addr + size;
+    for (VAddr p = first_page; p <= last_page; p += SubpageWatchTable::kPageSize) {
+        const u64 off0 = std::max(device_addr, p) - p;
+        const u64 off1 = std::min(end_addr, p + SubpageWatchTable::kPageSize) - 1 - p;
+        u64 mask = SubpageWatchTable::LineMaskForPageSpan(off0, off1);
+        u64 existing = 0;
+        gpu_modified_ranges.ForEachInRange(p, SubpageWatchTable::kPageSize, [&](VAddr s, VAddr e) {
+            existing |= SubpageWatchTable::LineMaskForPageSpan(s - p, e - 1 - p);
+        });
+        if (existing == 0 && memory_tracker->IsRegionGpuModified(p, SubpageWatchTable::kPageSize)) {
+            existing = ~u64{0};
+        }
+        bool is_pending = false;
+        if (readback_offload) {
+            std::scoped_lock lk{readback_mutex};
+            is_pending = IsReadbackPending(p, SubpageWatchTable::kPageSize);
+        }
+        subpage_watch_.MarkWatch(p, mask | existing, is_pending);
+    }
+}
+
 void BufferCache::MarkRegionAsGpuModified(VAddr addr, size_t size) {
     texture_cache.MarkAsMaybeGpuDirty(addr, size);
+    if (readback_subpage_enabled_) {
+        subpage_watch_.NoteGpuWrite(addr, size);
+    }
     memory_tracker->MarkRegionAsGpuModified(addr, size);
     gpu_modified_ranges.Add(addr, size);
+    if (readback_subpage_enabled_) {
+        subpage_watch_.UpdateWriteSeqRange(addr, size, [this](VAddr p) {
+            return memory_tracker->GpuWriteSeq(p, SubpageWatchTable::kPageSize);
+        });
+    }
     BumpGpuCleanEpoch(addr, size);
     NoteGpuBufferWrite(addr, size);
 }
@@ -1390,6 +1474,9 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
     gpu_modified_ranges.ForEachInRange(page_start, image_addr - page_start, add_download);
     gpu_modified_ranges.ForEachInRange(image_end, page_end - image_end, add_download);
     gpu_modified_ranges.Subtract(page_start, page_end - page_start);
+    if (readback_subpage_enabled_) {
+        subpage_watch_.OnVetoedRange(page_start, page_end - page_start);
+    }
     if (total_size_bytes == 0) {
         return;
     }

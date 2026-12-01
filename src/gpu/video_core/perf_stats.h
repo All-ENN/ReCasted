@@ -61,6 +61,11 @@ struct PerfStats {
     std::atomic<uint64_t> dlbuf_disjoint_cnt{0};
     std::atomic<uint64_t> dlbuf_sync_cnt{0};
     std::atomic<uint64_t> dlbuf_sync_ticks{0};
+    std::atomic<uint64_t> rb_subpage_ok{0};
+    std::atomic<uint64_t> rb_subpage_cache_hit{0};
+    std::atomic<uint64_t> rb_subpage_fb_ovlp{0};
+    std::atomic<uint64_t> rb_subpage_fb_op{0};
+    std::atomic<uint64_t> rb_subpage_fb_busy{0};
 
     // Runtime barriers & transfers (draw scheduler)
     std::atomic<uint64_t> rt_flush_barriers{0};
@@ -163,6 +168,11 @@ struct PerfStats {
         uint64_t dlbuf_disjoint_cnt{};
         uint64_t dlbuf_sync_cnt{};
         uint64_t dlbuf_sync_ticks{};
+        uint64_t rb_subpage_ok{};
+        uint64_t rb_subpage_cache_hit{};
+        uint64_t rb_subpage_fb_ovlp{};
+        uint64_t rb_subpage_fb_op{};
+        uint64_t rb_subpage_fb_busy{};
         uint64_t rt_flush_barriers{};
         uint64_t rt_flush_endrender{};
         uint64_t rt_flush_eall{};
@@ -258,6 +268,11 @@ struct PerfStats {
             .dlbuf_disjoint_cnt = take(dlbuf_disjoint_cnt),
             .dlbuf_sync_cnt = take(dlbuf_sync_cnt),
             .dlbuf_sync_ticks = take(dlbuf_sync_ticks),
+            .rb_subpage_ok = take(rb_subpage_ok),
+            .rb_subpage_cache_hit = take(rb_subpage_cache_hit),
+            .rb_subpage_fb_ovlp = take(rb_subpage_fb_ovlp),
+            .rb_subpage_fb_op = take(rb_subpage_fb_op),
+            .rb_subpage_fb_busy = take(rb_subpage_fb_busy),
             .rt_flush_barriers = take(rt_flush_barriers),
             .rt_flush_endrender = take(rt_flush_endrender),
             .rt_flush_eall = take(rt_flush_eall),
