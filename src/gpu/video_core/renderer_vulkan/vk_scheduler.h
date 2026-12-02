@@ -523,6 +523,15 @@ public:
     };
     PerfSnapshot DrainPerfStats();
 
+    struct OpenSubmitInfo {
+        u32 draws{};
+        u32 disp{};
+        u32 rp{};
+        u64 age_ticks{};
+        FlushReason prev_reason{FlushReason::Other};
+    };
+    [[nodiscard]] OpenSubmitInfo PeekOpenSubmitInfo() const noexcept;
+
     enum class GpuProfKind : u8 {
         RenderPass,
         Compute,
@@ -812,6 +821,11 @@ private:
     std::atomic<u64> gpu_exec_ns_{};
     std::atomic<u64> gpu_ts_ok_{};
     std::atomic<u64> gpu_ts_drop_{};
+    u32 open_sub_draws_{};
+    u32 open_sub_disp_{};
+    u32 open_sub_rp_{};
+    u64 open_sub_start_tsc_{};
+    FlushReason last_flush_reason_{FlushReason::Other};
     static constexpr u32 kGpuProfQueries = 4096;
     struct GpuProfZone {
         u32 tag{kInvalidProfZone};

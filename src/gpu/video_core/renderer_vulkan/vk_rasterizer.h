@@ -191,7 +191,9 @@ private:
     bool IsComputeMetaClear(const Pipeline* pipeline);
     bool IsComputeImageCopy(const Pipeline* pipeline);
     bool IsComputeImageClear(const Pipeline* pipeline);
-    bool TryClearImageZeroHLE(VAddr dst_addr, u64 write_bytes);
+    bool TryClearImageConstHLE(VAddr dst_addr, u64 write_bytes, u32 fill_bits = 0,
+                               u8* out_rej = nullptr);
+    bool TryFillBufferConstHLE(VAddr dst_addr, u64 write_bytes, u32 fill_bits = 0);
     /// The three compute shortcuts, out of the graphics bind path's lines.
     SHAD_NO_INLINE bool TakeComputeShortcut(const Pipeline* pipeline);
     /// Builds a pipeline's descriptor write plan from the list this bind just emitted.
@@ -842,6 +844,32 @@ private:
     u64 cache_precopy_veto_{0};
     u64 cache_precopy_hits_ready_{0};
     u64 cache_precopy_veto_ready_{0};
+
+    // Item 2 perf_log_ diagnostics (CacheThread-confined; drained while parked in OnSubmit)
+    struct PerfImgClearDiag {
+        u64 d8ef_hit{0};
+        u64 d8ef_miss{0};
+        u64 hit_9e9b{0};
+        u64 hit_9e9b_buf{0};
+        u64 miss_9e9b{0};
+        u64 hit_other{0};
+        std::array<u64, 9> rej_9e9b{};
+    };
+    PerfImgClearDiag perf_img_clr_{};
+    u64 perf_c52f_big_calls_{0};
+    u64 perf_c52f_big_skip_{0};
+
+    struct WrFlushSlot {
+        VAddr addr{0};
+        u64 size{0};
+        u64 count{0};
+        u64 draws_sum{0};
+        u64 disp_sum{0};
+        u64 rp_sum{0};
+        u64 age_ticks_sum{0};
+        std::array<u64, static_cast<size_t>(Scheduler::FlushReason::Count)> prev_reasons{};
+    };
+    std::array<WrFlushSlot, 4> perf_wr_flush_{};
 
     // Kept last so worker is stopped & joined before caches/front_stream_buffer_ destroy.
     std::unique_ptr<CpStageStream> cp_stage_stream_;

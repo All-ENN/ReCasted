@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 
@@ -120,6 +121,23 @@ struct PerfStats {
     // Kernel equeue small-timer spins
     std::atomic<uint64_t> equeue_small_yields{0};
 
+    // CopyBuffer caller breakdown: 0=sync, 1=dma, 2=hle_fef, 3=dlbuf, 4=bda
+    std::array<std::atomic<uint64_t>, 5> xfer_copy_cnt{};
+    std::array<std::atomic<uint64_t>, 5> xfer_copy_bytes{};
+    std::array<std::atomic<uint64_t>, 5> xfer_copy_max{};
+
+    void RecordCopyBufferSite(size_t site, uint64_t bytes) noexcept {
+        if (site >= xfer_copy_cnt.size()) {
+            return;
+        }
+        xfer_copy_cnt[site].fetch_add(1, std::memory_order_relaxed);
+        xfer_copy_bytes[site].fetch_add(bytes, std::memory_order_relaxed);
+        uint64_t cur = xfer_copy_max[site].load(std::memory_order_relaxed);
+        while (bytes > cur &&
+               !xfer_copy_max[site].compare_exchange_weak(cur, bytes, std::memory_order_relaxed)) {
+        }
+    }
+
     std::atomic<uint32_t> live_readback_waiters{0};
 
     struct Snapshot {
@@ -216,6 +234,9 @@ struct PerfStats {
         uint64_t pres_lock_ticks{};
         uint64_t pres_khr_ticks{};
         uint64_t equeue_small_yields{};
+        std::array<uint64_t, 5> xfer_copy_cnt{};
+        std::array<uint64_t, 5> xfer_copy_bytes{};
+        std::array<uint64_t, 5> xfer_copy_max{};
     };
 
     Snapshot Drain() noexcept {
@@ -316,6 +337,30 @@ struct PerfStats {
             .pres_lock_ticks = take(pres_lock_ticks),
             .pres_khr_ticks = take(pres_khr_ticks),
             .equeue_small_yields = take(equeue_small_yields),
+            .xfer_copy_cnt =
+                {
+                    take(xfer_copy_cnt[0]),
+                    take(xfer_copy_cnt[1]),
+                    take(xfer_copy_cnt[2]),
+                    take(xfer_copy_cnt[3]),
+                    take(xfer_copy_cnt[4]),
+                },
+            .xfer_copy_bytes =
+                {
+                    take(xfer_copy_bytes[0]),
+                    take(xfer_copy_bytes[1]),
+                    take(xfer_copy_bytes[2]),
+                    take(xfer_copy_bytes[3]),
+                    take(xfer_copy_bytes[4]),
+                },
+            .xfer_copy_max =
+                {
+                    take(xfer_copy_max[0]),
+                    take(xfer_copy_max[1]),
+                    take(xfer_copy_max[2]),
+                    take(xfer_copy_max[3]),
+                    take(xfer_copy_max[4]),
+                },
         };
     }
 };
@@ -388,6 +433,11 @@ struct UpimgFrameProfile {
         uint8_t cause{0};       // 0=new, 1=cpu, 2=gpu, 3=maybe
         uint8_t site{0};        // RefreshSite
         uint8_t writer_kind{0}; // 0=none, 1=cs, 2=gfx, 3=copybuf
+        uint16_t vk_fmt{0};
+        uint16_t layers{0};
+        uint8_t img_type{0};
+        uint8_t levels{0};
+        uint8_t base_level{0};
         uint8_t tiled{0};
         uint8_t gmod{0};
         uint8_t gpubuf{0};

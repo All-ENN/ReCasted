@@ -359,6 +359,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         copy.dstOffset += download.offset;
     }
     runtime.CopyBuffer(arena, download.buffer, copies);
+    g_perf_stats.RecordCopyBufferSite(3, total_size_bytes);
 
     const auto write_data = [this, arena_base, device_addr, size, download, is_write, async,
                              copies = std::move(copies)] {
@@ -761,6 +762,7 @@ void BufferCache::RecordReadback(Readback& job) {
     job.arena_base = arena->cpu_addr;
     job.write_seq = memory_tracker->GpuWriteSeq(job.window, win_size);
     runtime.CopyBuffer(arena, job.staging.buffer, job.copies);
+    g_perf_stats.RecordCopyBufferSite(3, total_size_bytes);
     job.tick = scheduler.CurrentTick();
     scheduler.Flush(Vulkan::Scheduler::FlushReason::Readback);
     std::scoped_lock lk{readback_mutex};
@@ -1094,6 +1096,8 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
         if (True(flags & ObtainBufferFlags::ReadbackWatch)) {
             memory_tracker->MarkRegionAsGpuReadWatch(device_addr, size);
             pending_readback_watch_flush_ = true;
+            last_rbw_addr_ = device_addr;
+            last_rbw_size_ = size;
         }
         gpu_modified_ranges.Add(device_addr, size);
         if (readback_subpage_enabled_) {
@@ -1201,6 +1205,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
 
 bool BufferCache::IsRegionCpuModified(VAddr addr, size_t size) {
     return memory_tracker->IsRegionCpuModified(addr, size);
+}
+
+bool BufferCache::IsUploadClean(VAddr addr, u64 size) noexcept {
+    return size == 0 || memory_tracker->IsUploadClean(addr, size);
 }
 
 bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
@@ -1433,10 +1441,155 @@ void BufferCache::NoteGpuBufferWrite(VAddr addr, u64 size) {
     if (size == 0) {
         return;
     }
+    InvalidateC52fDedupRange(addr, size);
     if (async_slot_busy_atomic_.load(std::memory_order_acquire) != 0) {
         FenceAsyncReadbacksForGpuWrite(addr, size);
     }
     RecordGpuWriteTick(addr, size, scheduler.CurrentTick());
+}
+
+void BufferCache::InvalidateC52fDedupRange(VAddr addr, u64 size) noexcept {
+    if (c52f_dedup_active_ == 0 || size == 0) {
+        return;
+    }
+    const u64 mask = C52fBloomMask(addr, size);
+    if ((c52f_dedup_bloom_ & mask) == 0) {
+        return;
+    }
+    const VAddr end = (addr <= std::numeric_limits<VAddr>::max() - size)
+                          ? (addr + size)
+                          : std::numeric_limits<VAddr>::max();
+    bool removed = false;
+    for (auto& e : c52f_dedup_entries_) {
+        if (!e.valid) {
+            continue;
+        }
+        if ((addr < e.dst_end && e.dst < end) || (addr < e.src_end && e.src < end)) {
+            e.valid = false;
+            --c52f_dedup_active_;
+            removed = true;
+        }
+    }
+    if (removed) {
+        RebuildC52fBloom();
+    }
+}
+
+bool BufferCache::TrySkipC52fDedup(VAddr src, VAddr dst, u64 size, u8* out_miss) noexcept {
+    const auto miss = [out_miss](u8 code) noexcept {
+        if (out_miss) {
+            *out_miss = code;
+        }
+        return false;
+    };
+    if (size == 0 || src == 0 || dst == 0) {
+        return miss(2);
+    }
+    if (c52f_dedup_active_ == 0) {
+        return miss(1);
+    }
+    const u64 src_end = src + size;
+    const u64 dst_end = dst + size;
+    if (src_end < src || dst_end < dst || (src < dst_end && dst < src_end)) {
+        return miss(2);
+    }
+    const size_t base = C52fDedupSetIndex(dst, size) * kC52fDedupWays;
+    for (size_t w = 0; w < kC52fDedupWays; ++w) {
+        auto& e = c52f_dedup_entries_[base + w];
+        if (!e.valid || e.dst != dst || e.dst_end != dst_end || e.src != src ||
+            e.src_end != src_end) {
+            continue;
+        }
+        const u64 se = QueryCleanEpoch(src, size);
+        if (se == 0 || se != e.src_clean_epoch) {
+            e.valid = false;
+            --c52f_dedup_active_;
+            RebuildC52fBloom();
+            return miss(3);
+        }
+        const u64 de = QueryCleanEpoch(dst, size);
+        if (de == 0 || de != e.dst_clean_epoch) {
+            e.valid = false;
+            --c52f_dedup_active_;
+            RebuildC52fBloom();
+            return miss(4);
+        }
+        if (IsRegionGpuModified(src, size)) {
+            e.valid = false;
+            --c52f_dedup_active_;
+            RebuildC52fBloom();
+            return miss(5);
+        }
+        if (!IsUploadClean(src, size)) {
+            e.valid = false;
+            --c52f_dedup_active_;
+            RebuildC52fBloom();
+            return miss(6);
+        }
+        if (!IsRegionGpuModified(dst, size)) {
+            e.valid = false;
+            --c52f_dedup_active_;
+            RebuildC52fBloom();
+            return miss(7);
+        }
+        e.last_used_seq = ++c52f_dedup_seq_;
+        return true;
+    }
+    return miss(2);
+}
+
+void BufferCache::RecordC52fDedup(VAddr src, VAddr dst, u64 size) noexcept {
+    if (size == 0 || src == 0 || dst == 0) {
+        return;
+    }
+    const u64 src_end = src + size;
+    const u64 dst_end = dst + size;
+    if (src_end < src || dst_end < dst || (src < dst_end && dst < src_end)) {
+        return;
+    }
+    if (IsRegionGpuModified(src, size) || !IsUploadClean(src, size) ||
+        !IsRegionGpuModified(dst, size)) {
+        return;
+    }
+    const u64 se = QueryCleanEpoch(src, size);
+    const u64 de = QueryCleanEpoch(dst, size);
+    if (se == 0 || de == 0) {
+        return;
+    }
+    const size_t base = C52fDedupSetIndex(dst, size) * kC52fDedupWays;
+    size_t target_w = 0;
+    u32 oldest_seq = std::numeric_limits<u32>::max();
+    for (size_t w = 0; w < kC52fDedupWays; ++w) {
+        auto& e = c52f_dedup_entries_[base + w];
+        if (e.valid && e.dst == dst && e.dst_end == dst_end) {
+            target_w = w;
+            break;
+        }
+        if (!e.valid) {
+            target_w = w;
+            oldest_seq = 0;
+            break;
+        }
+        if (e.last_used_seq < oldest_seq) {
+            oldest_seq = e.last_used_seq;
+            target_w = w;
+        }
+    }
+    auto& slot = c52f_dedup_entries_[base + target_w];
+    if (!slot.valid) {
+        ++c52f_dedup_active_;
+    }
+    slot = C52fDedupEntry{
+        .dst = dst,
+        .dst_end = dst_end,
+        .src = src,
+        .src_end = src_end,
+        .src_clean_epoch = se,
+        .dst_clean_epoch = de,
+        .last_used_seq = ++c52f_dedup_seq_,
+        .valid = true,
+    };
+    c52f_dedup_bloom_ |= C52fBloomMask(dst, size) | C52fBloomMask(src, size);
 }
 
 void BufferCache::ReadEdgeImagePages(const Image& image) {
@@ -1488,6 +1641,7 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
     }
     scheduler.EndRendering();
     runtime.CopyBuffer(buffer, download.buffer, copies);
+    g_perf_stats.RecordCopyBufferSite(3, total_size_bytes);
     scheduler.DeferOperation(
         [this, base = buffer->CpuAddr(), download, copies = std::move(copies)]() {
             download.Invalidate();
@@ -1660,6 +1814,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 
     staging.Flush();
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+    g_perf_stats.RecordCopyBufferSite(4, offset);
 }
 
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
@@ -1705,7 +1860,10 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
             u64 staging_cur = 0;
             for (size_t i = batch_start; i < copy_idx; ++i) {
                 auto& copy = copies[i];
-                memory->CopySparseMemory(copy.dstOffset, staging.mapped + staging_cur, copy.size);
+                const VAddr copy_guest_addr = copy.dstOffset;
+                InvalidateC52fDedupRange(copy_guest_addr, copy.size);
+                memory->CopySparseMemory(copy_guest_addr, staging.mapped + staging_cur,
+                                         copy.size);
                 copy.srcOffset = staging.offset + staging_cur;
                 copy.dstOffset -= arena->cpu_addr;
                 staging_cur += copy.size;
@@ -1713,6 +1871,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
             staging.Flush();
             runtime.CopyBuffer(staging.buffer, arena,
                                std::span{&copies[batch_start], copy_idx - batch_start});
+            g_perf_stats.RecordCopyBufferSite(0, batch_bytes);
             batch_start = copy_idx;
         }
         NoteGpuBufferWrite(device_addr, size);
@@ -1790,6 +1949,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     }
     auto& tile_manager = texture_cache.GetTileManager();
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
+    InvalidateC52fDedupRange(device_addr, size);
     return true;
 }
 

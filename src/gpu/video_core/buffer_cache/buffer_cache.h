@@ -161,6 +161,23 @@ public:
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
 
+    /// True when no page in `[addr, addr + size)` has a pending CPU upload.
+    [[nodiscard]] bool IsUploadClean(VAddr addr, u64 size) noexcept;
+
+    /// Invalidates any cached large `0xc52f5136` slice copies overlapping `[addr, addr + size)`.
+    /// Must only be called on the command-recording thread.
+    void InvalidateC52fDedupRange(VAddr addr, u64 size) noexcept;
+
+    /// Returns true if a large non-overlapping `0xc52f5136` linear copy `(src -> dst, size)`
+    /// matches a previously executed copy whose source and destination have not been mutated.
+    /// Must only be called on the command-recording thread.
+    [[nodiscard]] bool TrySkipC52fDedup(VAddr src, VAddr dst, u64 size,
+                                        u8* out_miss = nullptr) noexcept;
+
+    /// Records a completed large non-overlapping `0xc52f5136` linear copy `(src -> dst, size)`
+    /// for subsequent redundancy skipping. Must only be called on the command-recording thread.
+    void RecordC52fDedup(VAddr src, VAddr dst, u64 size) noexcept;
+
     /// Mark region as modified from the GPU
     void MarkRegionAsGpuModified(VAddr addr, size_t size);
 
@@ -196,6 +213,9 @@ public:
     bool TryHleCpuWrite(VAddr dst_addr, const void* src_ptr, u64 size);
     bool ConsumePendingReadbackWatchFlush() noexcept {
         return std::exchange(pending_readback_watch_flush_, false);
+    }
+    [[nodiscard]] std::pair<VAddr, u64> PeekReadbackWatchTarget() const noexcept {
+        return {last_rbw_addr_, last_rbw_size_};
     }
     [[nodiscard]] bool IsReadbackSubpageEnabled() const noexcept {
         return readback_subpage_enabled_;
@@ -410,6 +430,71 @@ private:
                          : ReadBucketSpanEpoch(clean_epochs_.fine.data(), kCleanEpochBuckets, b0, nb);
     }
 
+    [[nodiscard]] u64 QueryCleanEpoch(VAddr addr, u64 size) const noexcept {
+        if (size == 0) {
+            return 0;
+        }
+        const u64 f0 = addr >> kCleanEpochShift;
+        const u64 f1 = (addr + size - 1) >> kCleanEpochShift;
+        if (f1 - f0 + 1 <= kCleanMemoMaxBuckets) {
+            return ReadCleanBucketEpoch(f0, static_cast<size_t>(f1 - f0 + 1), false);
+        }
+        const u64 s0 = addr >> kCleanSuperShift;
+        const u64 s1 = (addr + size - 1) >> kCleanSuperShift;
+        if (s1 - s0 + 1 <= kCleanSuperMaxBuckets) {
+            return ReadCleanBucketEpoch(s0, static_cast<size_t>(s1 - s0 + 1), true);
+        }
+        return 0;
+    }
+
+    struct C52fDedupEntry {
+        VAddr dst{0};
+        VAddr dst_end{0};
+        VAddr src{0};
+        VAddr src_end{0};
+        u64 src_clean_epoch{0};
+        u64 dst_clean_epoch{0};
+        u32 last_used_seq{0};
+        bool valid{false};
+    };
+    static constexpr size_t kC52fDedupSets = 64;
+    static constexpr size_t kC52fDedupWays = 4;
+    std::array<C52fDedupEntry, kC52fDedupSets * kC52fDedupWays> c52f_dedup_entries_{};
+    u64 c52f_dedup_bloom_{0};
+    u32 c52f_dedup_active_{0};
+    u32 c52f_dedup_seq_{0};
+
+    static constexpr u64 C52fBloomMask(VAddr addr, u64 size) noexcept {
+        if (size == 0) {
+            return 0;
+        }
+        const u64 b0 = addr >> 20;
+        const u64 b1 = (addr + size - 1) >> 20;
+        if (b1 - b0 >= 63) {
+            return ~u64{0};
+        }
+        u64 mask = 0;
+        for (u64 b = b0; b <= b1; ++b) {
+            mask |= u64{1} << (b & 63);
+        }
+        return mask;
+    }
+
+    static constexpr size_t C52fDedupSetIndex(VAddr dst, u64 size) noexcept {
+        return ((dst >> 8) ^ (dst >> 18) ^ (size >> 8)) & (kC52fDedupSets - 1);
+    }
+
+    void RebuildC52fBloom() noexcept {
+        u64 bloom = 0;
+        for (const auto& e : c52f_dedup_entries_) {
+            if (e.valid) {
+                bloom |= C52fBloomMask(e.dst, e.dst_end - e.dst);
+                bloom |= C52fBloomMask(e.src, e.src_end - e.src);
+            }
+        }
+        c52f_dedup_bloom_ = bloom;
+    }
+
     struct CleanMutationGuard {
         template <size_t NumBuckets>
         struct Span {
@@ -569,6 +654,8 @@ private:
     std::atomic<u64> async_slot_busy_atomic_{0};
     u64 pending_async_rb_wait_tick_{0};
     bool pending_readback_watch_flush_{false};
+    VAddr last_rbw_addr_{0};
+    u64 last_rbw_size_{0};
 };
 
 } // namespace VideoCore

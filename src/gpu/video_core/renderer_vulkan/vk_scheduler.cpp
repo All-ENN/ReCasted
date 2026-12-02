@@ -68,6 +68,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         return;
     }
     ++rs_restarts_;
+    ++open_sub_rp_;
     EndRendering();
     is_rendering = true;
     render_state = new_state;
@@ -307,6 +308,20 @@ Scheduler::PerfSnapshot Scheduler::DrainPerfStats() {
     out.gpu_ts_ok = gpu_ts_ok_.exchange(0, std::memory_order_relaxed);
     out.gpu_ts_drop = gpu_ts_drop_.exchange(0, std::memory_order_relaxed);
     return out;
+}
+
+Scheduler::OpenSubmitInfo Scheduler::PeekOpenSubmitInfo() const noexcept {
+    const u64 now = Common::FencedRDTSC();
+    const u64 age = (open_sub_start_tsc_ != 0 && now >= open_sub_start_tsc_)
+                        ? (now - open_sub_start_tsc_)
+                        : 0;
+    return OpenSubmitInfo{
+        .draws = open_sub_draws_,
+        .disp = open_sub_disp_,
+        .rp = open_sub_rp_,
+        .age_ticks = age,
+        .prev_reason = last_flush_reason_,
+    };
 }
 
 void Scheduler::ProfStartFrame() {
@@ -590,6 +605,11 @@ bool Scheduler::TryCollectGpuProfile(GpuProfSummary& out) {
 }
 
 void Scheduler::Flush(SubmitInfo& info, FlushReason reason) {
+    open_sub_draws_ = 0;
+    open_sub_disp_ = 0;
+    open_sub_rp_ = 0;
+    last_flush_reason_ = reason;
+    open_sub_start_tsc_ = Common::FencedRDTSC();
     if (UseAsyncStream()) {
         if (submit_hook_) {
             submit_hook_(submit_hook_user_);
@@ -987,6 +1007,7 @@ void Scheduler::PipelineBarrier2(const vk::MemoryBarrier2* mem,
 }
 
 void Scheduler::Draw(u32 num_indices, u32 num_instances, u32 vertex_offset, u32 instance_offset) {
+    ++open_sub_draws_;
     if (UseAsyncStream()) {
         cmd_stream_->PushDraw(num_indices, num_instances, vertex_offset, instance_offset);
     } else {
@@ -996,6 +1017,7 @@ void Scheduler::Draw(u32 num_indices, u32 num_instances, u32 vertex_offset, u32 
 
 void Scheduler::DrawIndexed(u32 num_indices, u32 num_instances, u32 first_index, s32 vertex_offset,
                             u32 instance_offset) {
+    ++open_sub_draws_;
     if (UseAsyncStream()) {
         cmd_stream_->PushDrawIndexed(num_indices, num_instances, first_index, vertex_offset,
                                      instance_offset);
@@ -1007,6 +1029,7 @@ void Scheduler::DrawIndexed(u32 num_indices, u32 num_instances, u32 first_index,
 
 void Scheduler::DrawIndirect(bool is_indexed, bool has_count, vk::Buffer buffer, u64 offset,
                              vk::Buffer count_buffer, u64 count_offset, u32 max_count, u32 stride) {
+    ++open_sub_draws_;
     if (UseAsyncStream()) {
         cmd_stream_->PushDrawIndirect(is_indexed, has_count, buffer, offset, count_buffer,
                                       count_offset, max_count, stride);
@@ -1031,6 +1054,7 @@ void Scheduler::DrawIndirect(bool is_indexed, bool has_count, vk::Buffer buffer,
 }
 
 void Scheduler::Dispatch(u32 dim_x, u32 dim_y, u32 dim_z) {
+    ++open_sub_disp_;
     if (UseAsyncStream()) {
         cmd_stream_->PushDispatch(dim_x, dim_y, dim_z);
     } else {
@@ -1039,6 +1063,7 @@ void Scheduler::Dispatch(u32 dim_x, u32 dim_y, u32 dim_z) {
 }
 
 void Scheduler::DispatchIndirect(vk::Buffer buffer, u64 offset) {
+    ++open_sub_disp_;
     if (UseAsyncStream()) {
         cmd_stream_->PushDispatchIndirect(buffer, offset);
     } else {
