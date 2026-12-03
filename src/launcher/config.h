@@ -35,6 +35,8 @@ struct GraphicsConfig {
     bool use_binary_patches = false;           // --no-patches vs patches
     bool disable_vblank = false;               // RC_VBLANK_HZ=0 (event-driven PC frametime)
     int fps_limit = 0;                         // RC_FPS_LIMIT (0 = uncapped)
+    bool vk_backend = false;                   // RC_VK_BACKEND=1 (async VkBackend command worker thread)
+    bool cp_async = false;                     // RC_CP_ASYNC=1 (async CP-Cache worker thread)
     int direct_memory_gb = 5;                  // RC_DMEM_MB / 1024 (5GB base PS4, 6GB Neo, 8GB Unlocked)
     bool unlock_alloc_limits = false;          // pkg_settings.set memory caps (SystemMemorySize 8192 MB, EnforceLimits=false, XMemGpu 3072 MB)
 };
