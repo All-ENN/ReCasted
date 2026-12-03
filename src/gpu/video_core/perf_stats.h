@@ -15,6 +15,7 @@ struct PerfStats {
     // GPU Command Processor (Liverpool::Process)
     std::atomic<uint64_t> cp_active_ticks{0};
     std::atomic<uint64_t> cp_sleep_ticks{0};
+    std::atomic<uint64_t> cp_sleep_total_ticks{0};
     std::atomic<uint64_t> cp_sleep_rb_ticks{0};
     std::atomic<uint64_t> cp_volabel_cnt{0};
     std::atomic<uint64_t> cp_volabel_ticks{0};
@@ -410,6 +411,41 @@ struct CpFrameProfile {
     uint32_t obt_arena_sync_cnt{0};
     uint64_t obt_arena_sync_bytes{0};
     uint64_t obt_arena_ticks{0};
+
+    // Detailed CP-Cache breakdown (1 profiled frame per 300)
+    uint64_t sleep_ticks{0};
+    uint64_t view_ticks{0};
+    uint64_t res_wrap_ticks{0};
+    uint64_t reset_ticks{0};
+    uint64_t flush_ticks{0};
+    uint64_t bbuf_pre_ticks{0};
+    uint64_t bbuf_res_ticks{0};
+    uint32_t bbuf_pre_cnt{0};
+    uint32_t bbuf_res_cnt{0};
+    uint32_t bbuf_vsh_stage_cnt{0};
+    uint32_t bbuf_vsh_stage_hit{0};
+    uint32_t bbuf_vsh_256_hit{0};
+
+    uint32_t pre_vsh_cnt{0};
+    uint64_t pre_vsh_bytes{0};
+    uint32_t pre_vsh_cln_cnt{0};
+    uint64_t pre_vsh_cln_bytes{0};
+    uint32_t pre_vsh_rep_cnt{0};
+    uint64_t pre_vsh_rep_bytes{0};
+
+    uint32_t pre_vtx_cnt{0};
+    uint64_t pre_vtx_bytes{0};
+    uint32_t pre_vtx_cln_cnt{0};
+    uint64_t pre_vtx_cln_bytes{0};
+    uint32_t pre_vtx_rep_cnt{0};
+    uint64_t pre_vtx_rep_bytes{0};
+
+    uint32_t pre_idx_cnt{0};
+    uint64_t pre_idx_bytes{0};
+    uint32_t pre_idx_cln_cnt{0};
+    uint64_t pre_idx_cln_bytes{0};
+    uint32_t pre_idx_rep_cnt{0};
+    uint64_t pre_idx_rep_bytes{0};
 };
 
 enum class RefreshSite : uint8_t {

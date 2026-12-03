@@ -261,6 +261,9 @@ private:
                     std::string_view ext);
     std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::HwStage stage, size_t perm_idx,
                                                    std::string_view ext);
+    static void ScanCommutingBufferAtomics(Shader::Info& info, std::span<const u32> spv,
+                                           u32 start_unified, bool merge);
+    static void MergeCommutingBufferTags(Shader::Info& dst, const Shader::Info& src);
     vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                    const std::span<const u32>& code, size_t perm_idx,
                                    Shader::Backend::Bindings& binding);

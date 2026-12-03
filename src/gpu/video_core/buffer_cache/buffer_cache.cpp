@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <mutex>
 #include <magic_enum/magic_enum.hpp>
+#include <xxhash.h>
 
 #include "common/alignment.h"
 #include "common/rdtsc.h"
@@ -167,9 +168,13 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         async_rb_cmd_pool_ = std::make_unique<Vulkan::CommandPool>(
             instance, &async_rb_semaphore_, instance.GetAsyncCopyQueueFamilyIndex());
     }
+    texture_cache.SetC52fDedupInvalidator(this, [](void* ctx, VAddr addr, u64 size) noexcept {
+        static_cast<BufferCache*>(ctx)->InvalidateC52fDedupRange(addr, size);
+    });
 }
 
 BufferCache::~BufferCache() {
+    texture_cache.SetC52fDedupInvalidator(nullptr, nullptr);
     if (async_rb_enabled_) {
         std::scoped_lock lk{async_copy_mutex_};
         if (instance.HasAsyncCopyQueue()) {
@@ -217,10 +222,7 @@ void BufferCache::ExtendWriteFault(VAddr device_addr) {
 }
 
 void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is_write) {
-    std::optional<CleanMutationGuard> guard;
-    if (is_write) {
-        guard.emplace(clean_epochs_, device_addr, size);
-    }
+    CleanMutationGuard guard{clean_epochs_, device_addr, size};
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, is_write);
     gpu_modified_ranges.Subtract(device_addr, size);
     if (readback_subpage_enabled_) {
@@ -340,10 +342,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     const VAddr arena_base = arena->cpu_addr;
     const u64 total_size_bytes = CollectDownloads(arena, device_addr, size, copies);
     if (total_size_bytes == 0) {
-        std::optional<CleanMutationGuard> guard;
-        if (is_write) {
-            guard.emplace(clean_epochs_, device_addr, size);
-        }
+        CleanMutationGuard guard{clean_epochs_, device_addr, size};
         memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
         if (readback_subpage_enabled_) {
             subpage_watch_.RetireRange(device_addr, size);
@@ -371,10 +370,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         }
         Skipcache::Framework::Instance().BumpMemGen();
         {
-            std::optional<CleanMutationGuard> guard;
-            if (is_write) {
-                guard.emplace(clean_epochs_, device_addr, size);
-            }
+            CleanMutationGuard guard{clean_epochs_, device_addr, size};
             memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
             if (readback_subpage_enabled_) {
                 subpage_watch_.RetireRange(device_addr, size);
@@ -643,6 +639,7 @@ void BufferCache::RecordReadback(Readback& job) {
     const u64 total_size_bytes =
         CollectDownloads(arena, job.window, win_size, job.copies);
     if (total_size_bytes == 0) {
+        CleanMutationGuard guard{clean_epochs_, job.window, win_size};
         memory_tracker->UnmarkRegionAsGpuModified(job.window, win_size, false);
         if (readback_subpage_enabled_) {
             subpage_watch_.RetireRange(job.window, win_size);
@@ -841,10 +838,7 @@ bool BufferCache::FinishReadback(const Readback& job) {
     }
     bool unmarked = false;
     {
-        std::optional<CleanMutationGuard> guard;
-        if (job.is_write) {
-            guard.emplace(clean_epochs_, job.window, win_size);
-        }
+        CleanMutationGuard guard{clean_epochs_, job.window, win_size};
         unmarked = memory_tracker->TryUnmarkRegionAsGpuModified(
             job.window, win_size, job.write_seq, job.is_write);
     }
@@ -932,12 +926,17 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferResolved(VAddr device_addr, u32 size,
                                                                 const void* resolved_backing,
-                                                                ObtainBufferFlags flags) {
-    return ObtainBufferImpl(device_addr, size, resolved_backing, flags);
+                                                                ObtainBufferFlags flags,
+                                                                bool* out_fast_clean) {
+    return ObtainBufferImpl(device_addr, size, resolved_backing, flags, out_fast_clean);
 }
 
 SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
-    VAddr device_addr, u32 size, const void* resolved_backing, ObtainBufferFlags flags) {
+    VAddr device_addr, u32 size, const void* resolved_backing, ObtainBufferFlags flags,
+    bool* out_fast_clean) {
+    if (out_fast_clean) {
+        *out_fast_clean = false;
+    }
     CpFrameProfile* const prof = obtain_prof_;
     const u64 t0 = prof ? Common::FencedRDTSC() : 0;
     const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
@@ -1014,6 +1013,9 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
                 if ((clean_arena_rr_[memo_set] & (kCleanArenaWays - 1)) == w) {
                     ++clean_arena_rr_[memo_set];
                 }
+                if (out_fast_clean) {
+                    *out_fast_clean = true;
+                }
                 if (prof) [[unlikely]] {
                     ++prof->obt_arena_cnt;
                     ++prof->obt_arena_hit;
@@ -1060,6 +1062,9 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
                     if (global_clean_valid && ReadCleanGlobalEpoch() == clean_fast_global_ &&
                         texture_cache.ReadTexelGlobalEpoch() == clean_fast_texel_) {
                         e.fast_gen = clean_fast_gen_;
+                        if (out_fast_clean) {
+                            *out_fast_clean = true;
+                        }
                     }
                     if ((clean_arena_rr_[memo_set] & (kCleanArenaWays - 1)) == w) {
                         ++clean_arena_rr_[memo_set];
@@ -1131,6 +1136,9 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             .texel_epoch = req_texel_epoch,
             .fast_gen = fast_gen,
         };
+        if (out_fast_clean && fast_gen != 0) {
+            *out_fast_clean = true;
+        }
     }
     if (prof) [[unlikely]] {
         ++prof->obt_arena_cnt;
@@ -1209,6 +1217,18 @@ bool BufferCache::IsRegionCpuModified(VAddr addr, size_t size) {
 
 bool BufferCache::IsUploadClean(VAddr addr, u64 size) noexcept {
     return size == 0 || memory_tracker->IsUploadClean(addr, size);
+}
+
+bool BufferCache::IsUploadCleanLockFree(VAddr addr, u64 size) noexcept {
+    return size == 0 || memory_tracker->IsUploadCleanLockFree(addr, size);
+}
+
+std::pair<u64, u32> BufferCache::ReadCleanFastEpochs() const noexcept {
+    return {ReadCleanGlobalEpoch(), texture_cache.ReadTexelGlobalEpoch()};
+}
+
+bool BufferCache::IsRegionFullyGpuModified(VAddr addr, u64 size) noexcept {
+    return size > 0 && memory_tracker->IsRegionFullyGpuModified(addr, size);
 }
 
 bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
@@ -1475,7 +1495,22 @@ void BufferCache::InvalidateC52fDedupRange(VAddr addr, u64 size) noexcept {
     }
 }
 
-bool BufferCache::TrySkipC52fDedup(VAddr src, VAddr dst, u64 size, u8* out_miss) noexcept {
+static bool HashGuestBackingXXH3(Core::MemoryManager* memory, VAddr src, u64 size,
+                                u64& out_hash) noexcept {
+    Core::MemoryManager::GuestCopyScope copy_scope{memory};
+    const void* backing = nullptr;
+    if (memory->ClampRangeAndResolve(src, size, backing) != size || !backing) {
+        return false;
+    }
+    out_hash = XXH3_64bits(backing, size);
+    return true;
+}
+
+bool BufferCache::TrySkipC52fDedup(VAddr src, VAddr dst, u64 size, bool verify_hash, u8* out_miss,
+                                   bool* out_hash_checked) noexcept {
+    if (out_hash_checked) {
+        *out_hash_checked = false;
+    }
     const auto miss = [out_miss](u8 code) noexcept {
         if (out_miss) {
             *out_miss = code;
@@ -1502,35 +1537,45 @@ bool BufferCache::TrySkipC52fDedup(VAddr src, VAddr dst, u64 size, u8* out_miss)
         }
         const u64 se = QueryCleanEpoch(src, size);
         if (se == 0 || se != e.src_clean_epoch) {
-            e.valid = false;
-            --c52f_dedup_active_;
-            RebuildC52fBloom();
+            EvictC52fDedupEntry(e);
             return miss(3);
         }
         const u64 de = QueryCleanEpoch(dst, size);
         if (de == 0 || de != e.dst_clean_epoch) {
-            e.valid = false;
-            --c52f_dedup_active_;
-            RebuildC52fBloom();
+            EvictC52fDedupEntry(e);
             return miss(4);
         }
         if (IsRegionGpuModified(src, size)) {
-            e.valid = false;
-            --c52f_dedup_active_;
-            RebuildC52fBloom();
+            EvictC52fDedupEntry(e);
             return miss(5);
         }
         if (!IsUploadClean(src, size)) {
-            e.valid = false;
-            --c52f_dedup_active_;
-            RebuildC52fBloom();
+            EvictC52fDedupEntry(e);
             return miss(6);
         }
-        if (!IsRegionGpuModified(dst, size)) {
-            e.valid = false;
-            --c52f_dedup_active_;
-            RebuildC52fBloom();
+        if (!IsRegionFullyGpuModified(dst, size)) {
+            EvictC52fDedupEntry(e);
             return miss(7);
+        }
+        if (verify_hash) {
+            if (!e.has_src_hash) {
+                EvictC52fDedupEntry(e);
+                return miss(8);
+            }
+            u64 cur_hash = 0;
+            const bool resolved = HashGuestBackingXXH3(memory, src, size, cur_hash);
+            if (resolved && out_hash_checked) {
+                *out_hash_checked = true;
+            }
+            if (!resolved || cur_hash != e.src_hash) {
+                EvictC52fDedupEntry(e);
+                if (resolved && cur_hash != e.src_hash) {
+                    // Source mutated in guest backing without tripping VA write protection;
+                    // mark src CPU-dirty so BindResources uploads fresh bytes on fallback.
+                    InvalidateMemory(src, size, false);
+                }
+                return miss(8);
+            }
         }
         e.last_used_seq = ++c52f_dedup_seq_;
         return true;
@@ -1538,7 +1583,7 @@ bool BufferCache::TrySkipC52fDedup(VAddr src, VAddr dst, u64 size, u8* out_miss)
     return miss(2);
 }
 
-void BufferCache::RecordC52fDedup(VAddr src, VAddr dst, u64 size) noexcept {
+void BufferCache::RecordC52fDedup(VAddr src, VAddr dst, u64 size, bool compute_hash) noexcept {
     if (size == 0 || src == 0 || dst == 0) {
         return;
     }
@@ -1547,14 +1592,26 @@ void BufferCache::RecordC52fDedup(VAddr src, VAddr dst, u64 size) noexcept {
     if (src_end < src || dst_end < dst || (src < dst_end && dst < src_end)) {
         return;
     }
-    if (IsRegionGpuModified(src, size) || !IsUploadClean(src, size) ||
-        !IsRegionGpuModified(dst, size)) {
+    const auto state_ready = [&]() noexcept {
+        return !IsRegionGpuModified(src, size) && IsUploadClean(src, size) &&
+               IsRegionFullyGpuModified(dst, size);
+    };
+    if (!state_ready()) {
         return;
     }
     const u64 se = QueryCleanEpoch(src, size);
     const u64 de = QueryCleanEpoch(dst, size);
     if (se == 0 || de == 0) {
         return;
+    }
+    u64 src_hash = 0;
+    bool has_hash = false;
+    if (compute_hash) {
+        has_hash = HashGuestBackingXXH3(memory, src, size, src_hash);
+        if (!has_hash || QueryCleanEpoch(src, size) != se || QueryCleanEpoch(dst, size) != de ||
+            !state_ready()) {
+            return;
+        }
     }
     const size_t base = C52fDedupSetIndex(dst, size) * kC52fDedupWays;
     size_t target_w = 0;
@@ -1586,7 +1643,9 @@ void BufferCache::RecordC52fDedup(VAddr src, VAddr dst, u64 size) noexcept {
         .src_end = src_end,
         .src_clean_epoch = se,
         .dst_clean_epoch = de,
+        .src_hash = src_hash,
         .last_used_seq = ++c52f_dedup_seq_,
+        .has_src_hash = has_hash,
         .valid = true,
     };
     c52f_dedup_bloom_ |= C52fBloomMask(dst, size) | C52fBloomMask(src, size);

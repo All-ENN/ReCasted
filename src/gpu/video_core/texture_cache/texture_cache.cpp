@@ -445,9 +445,15 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, u64 w
     bool marked = false;
     const bool record_prof = upimg_prof_active_.load(std::memory_order_relaxed);
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
-        // Only consider images that match base address.
-        // TODO: Maybe also consider subresources
-        if (image.info.ResidentAddress() != address) {
+        const VAddr img_addr = image.info.ResidentAddress();
+        const u64 img_size = image.mapped_size ? image.mapped_size : image.info.ResidentSize();
+        const bool exact_base = (img_addr == address);
+        const bool inside_multi_subres =
+            (image.info.resources.layers > 1 || image.info.resources.levels > 1) &&
+            address > img_addr && max_size > 0 &&
+            address <= std::numeric_limits<VAddr>::max() - max_size &&
+            (address + max_size) <= (img_addr + img_size);
+        if (!exact_base && !inside_multi_subres) {
             return;
         }
         // Ensure image is reuploaded when accessed again.
@@ -570,6 +576,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         // When creating a depth buffer through overlap resolution don't clear it on first use.
         new_image.info.meta_info.htile_clear_mask = 0;
         runtime.CopyColorAndDepth(&cache_image, &new_image);
+        InvalidateC52fDedupRange(new_image.info.ResidentAddress(), new_image.info.ResidentSize());
 
         // Free the cache image.
         FreeImage(cache_image_id);
@@ -924,6 +931,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     new_image.flags &= ~ImageFlagBits::Dirty;
     if (src_has_gpu_data) {
         runtime.CopyImage(&src_image, &new_image);
+        InvalidateC52fDedupRange(new_image.info.ResidentAddress(), new_image.info.ResidentSize());
         new_image.flags |= src_image.flags & ImageFlagBits::GpuModified;
     }
     FreeImage(image_id);
@@ -1786,6 +1794,8 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
 
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
+    const bool is_cpu_or_maybe_dirty =
+        True(image.flags & (ImageFlagBits::CpuDirty | ImageFlagBits::MaybeCpuDirty));
 
     SmallVector<vk::BufferImageCopy, 14> image_copies;
     AppendResidentMipCopies(image, image_copies);
@@ -1887,6 +1897,12 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
         }
     }
 
+    const bool pure_gpu_buffer_sync =
+        is_gpu_dirty && !is_cpu_or_maybe_dirty && is_gpu_modified &&
+        in_buffer->mem_type == MemoryType::Sparse;
+    if (!pure_gpu_buffer_sync) {
+        InvalidateC52fDedupRange(resident_addr, resident_size);
+    }
     runtime.UploadImage(&image, buffer, image_copies);
 }
 
@@ -2076,6 +2092,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
         InvalidateMemoForImage(info);
     }
     BumpTexelBuckets(reg_addr, info.ResidentSize());
+    InvalidateC52fDedupRange(reg_addr, reg_size);
     Skipcache::Framework::Instance().BumpTexGen();
     if (upimg_prof_active_.load(std::memory_order_relaxed)) [[unlikely]] {
         upimg_prof_created_.fetch_add(1, std::memory_order_relaxed);
@@ -2112,6 +2129,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     if (findimg_range_inval) {
         InvalidateMemoForImage(image.info);
     }
+    InvalidateC52fDedupRange(reg_addr, reg_size);
     Skipcache::Framework::Instance().BumpTexGen();
 }
 

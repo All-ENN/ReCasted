@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <vector>
 
@@ -39,6 +40,26 @@ public:
         });
     }
 
+    /// Returns true only when every page in [cpu_addr, cpu_addr + size) is GPU modified.
+    bool IsRegionFullyGpuModified(VAddr cpu_addr, u64 size) noexcept {
+        if (size == 0) [[unlikely]] {
+            return false;
+        }
+        u64 page_index = cpu_addr >> HIGHER_PAGE_BITS;
+        u64 page_offset = cpu_addr & HIGHER_PAGE_MASK;
+        while (size > 0) {
+            const u64 amount = std::min(HIGHER_PAGE_SIZE - page_offset, size);
+            auto* region = GetRegionFast(page_index);
+            if (!region || !region->template IsRegionFullyModified<Type::GPU>(page_offset, amount)) {
+                return false;
+            }
+            ++page_index;
+            page_offset = 0;
+            size -= amount;
+        }
+        return true;
+    }
+
     /// Returns true if a region has been modified from the CPU
     bool IsRegionCpuModified(VAddr cpu_addr, u64 size) noexcept {
         return IteratePages(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
@@ -58,6 +79,27 @@ public:
                 return false;
             }
             page_index++;
+            page_offset = 0;
+            size -= amount;
+        }
+        return true;
+    }
+
+    /// Lock-free variant safe to call from CP-Front concurrently with CacheThread/faults.
+    bool IsUploadCleanLockFree(VAddr cpu_addr, u64 size) noexcept {
+        if (readbacks_mode == GpuReadbacksMode::Disabled || size == 0) {
+            return false;
+        }
+        u64 page_index = cpu_addr >> HIGHER_PAGE_BITS;
+        u64 page_offset = cpu_addr & HIGHER_PAGE_MASK;
+        while (size > 0) {
+            const u64 amount = std::min(HIGHER_PAGE_SIZE - page_offset, size);
+            auto* region =
+                std::atomic_ref<RegionManager*>(top_tier[page_index]).load(std::memory_order_acquire);
+            if (!region || region->IsRegionCpuModifiedLockFree(page_offset, amount)) {
+                return false;
+            }
+            ++page_index;
             page_offset = 0;
             size -= amount;
         }
@@ -226,7 +268,8 @@ private:
         auto* new_manager = free_managers.back();
         new_manager->SetCpuAddress(base_cpu_addr);
         free_managers.pop_back();
-        top_tier[page_index] = new_manager;
+        std::atomic_ref<RegionManager*>(top_tier[page_index])
+            .store(new_manager, std::memory_order_release);
         return new_manager;
     }
 

@@ -303,6 +303,12 @@ public:
         return size > 0 && !GetMetaInfo(addr) && !HasValidImageAtAddress(addr);
     }
 
+    using C52fDedupInvalFn = void (*)(void*, VAddr, u64) noexcept;
+    void SetC52fDedupInvalidator(void* ctx, C52fDedupInvalFn fn) noexcept {
+        c52f_dedup_inval_ctx_ = ctx;
+        c52f_dedup_inval_fn_ = fn;
+    }
+
     /// Track CPU reads and writes for image
     void TrackImage(ImageId image_id);
 
@@ -1086,6 +1092,15 @@ private:
         BumpAliasSpan(texel_alias_buckets_, addr, size, kTexelAliasShift);
         BumpAliasSpan(texel_super_buckets_, addr, size, kTexelSuperShift);
         texel_global_epoch_.fetch_add(1, std::memory_order_release);
+    }
+
+    void* c52f_dedup_inval_ctx_{nullptr};
+    C52fDedupInvalFn c52f_dedup_inval_fn_{nullptr};
+
+    void InvalidateC52fDedupRange(VAddr addr, u64 size) const noexcept {
+        if (c52f_dedup_inval_fn_ && addr != 0 && size != 0) {
+            c52f_dedup_inval_fn_(c52f_dedup_inval_ctx_, addr, size);
+        }
     }
 };
 DECLARE_ENUM_FLAG_OPERATORS(TextureCache::DownloadMemoryFlags)

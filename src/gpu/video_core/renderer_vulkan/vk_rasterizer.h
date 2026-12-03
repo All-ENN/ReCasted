@@ -54,7 +54,22 @@ public:
         return buffer_cache;
     }
 
-    void RunOnCacheThreadSync(Common::UniqueFunction<void> fn);
+    enum class SyncWaitSite : u8 {
+        Other = 0,
+        FenceC52fSeq,
+        FenceRbw,
+        FenceDma,
+        FenceDlimg,
+        Presenter,
+        Finish,
+        GdsRead,
+        DmaUnmapped,
+        BeforeCpWrite,
+        Count,
+    };
+
+    void RunOnCacheThreadSync(Common::UniqueFunction<void> fn,
+                              SyncWaitSite site = SyncWaitSite::Other);
     void SendCacheCommandSync(Common::UniqueFunction<void> fn);
     void WaitCacheIdle();
     void OnBeforeCpWrite();
@@ -179,7 +194,7 @@ private:
     std::pair<const VideoCore::Buffer*, u64> ObtainFallbackBufferResolved(
         VAddr addr, u64 raw_size, bool pre_clamped, VideoCore::ObtainBufferFlags flags,
         u64 stream_threshold, std::optional<Core::MemoryManager::GuestCopyScope>& copy_scope,
-        u64& out_size);
+        u64& out_size, bool* out_fast_clean = nullptr);
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
     bool BindResources(const Pipeline* pipeline);
 
@@ -521,7 +536,13 @@ private:
         const VideoCore::Buffer* buffer;
         u64 offset;
         u32 size;
+        u32 atomic_tag;
         vk::AccessFlags2 src_access;
+
+        BoundBuffer(const VideoCore::Buffer* buffer_, u64 offset_, u64 size_,
+                    vk::AccessFlags2 src_access_, u32 atomic_tag_ = 0)
+            : buffer{buffer_}, offset{offset_}, size{static_cast<u32>(size_)},
+              atomic_tag{atomic_tag_}, src_access{src_access_} {}
     };
     std::vector<BoundBuffer> bound_buffers;
     std::vector<VideoCore::ImageId> bound_images;
@@ -648,6 +669,7 @@ private:
     VideoCore::UpimgFrameProfile upimg_prof_ready_{};
     Vulkan::Scheduler::GpuProfSummary gpu_prof_ready_{};
     u64 cp_prof_start_tsc_{};
+    u64 cp_prof_sleep_base_{0};
     bool cp_prof_active_{false};
     bool prof_armed_{false};
     bool perf_log_{false};
@@ -771,6 +793,8 @@ private:
     bool cp_async_sync_fence_{true};
     bool front_pending_dma_copy_{false};
     bool front_pending_fence_sync_{false};
+    bool front_fence_from_c52f_seq_{false};
+    bool front_fence_from_rbw_{false};
     std::unique_ptr<VideoCore::FrontStreamBuffer> front_stream_buffer_;
 
     // CP-Cache exclusive register & stamp mirror
@@ -781,6 +805,56 @@ private:
     u64 cache_rt_stamp_{0};
     u64 cache_dyn_stamp_{0};
     CpStageResourceView* active_stage_view_{nullptr};
+
+    // CP-Cache exclusive fast V# buffer resolve cache (mirrors BufferCache clean_arena_memo_).
+    static constexpr size_t kBindBufSets = 256;
+    static constexpr size_t kBindBufWays = 4;
+    struct BindBufCacheEntry {
+        VAddr addr{0};
+        const VideoCore::Buffer* buffer{nullptr};
+        vk::Buffer vk_handle{};
+        u64 offset{0};
+        u64 offset_aligned{0};
+        u64 info_range{0};
+        u64 clean_epoch{0};
+        u32 size{0};
+        u32 adjust{0};
+        u32 texel_epoch{0};
+        u8 is_formatted{0};
+        bool valid{false};
+    };
+    std::array<BindBufCacheEntry, kBindBufSets * kBindBufWays> bind_buf_cache_{};
+    std::array<u8, kBindBufSets> bind_buf_rr_{};
+
+    static constexpr size_t BindBufSetIndex(VAddr addr, u32 size) noexcept {
+        return ((addr >> 4) ^ (addr >> 16) ^ (addr >> 28) ^ size ^ (size >> 12)) &
+               (kBindBufSets - 1);
+    }
+    const BindBufCacheEntry* ProbeBindBufCache(VAddr addr, u32 size, u8 is_formatted,
+                                               u64 clean_epoch, u32 texel_epoch) noexcept;
+    void StoreBindBufCache(VAddr addr, u32 size, u8 is_formatted,
+                           const VideoCore::Buffer* buffer, u64 offset, u64 offset_aligned,
+                           u64 info_range, u32 adjust, u64 clean_epoch, u32 texel_epoch) noexcept;
+    void TryStoreBindBufCacheClean(VAddr addr, u64 raw_size, u64 stream_threshold, u8 is_formatted,
+                                   const VideoCore::Buffer* buffer, u64 offset, u64 offset_aligned,
+                                   u64 info_range, u32 adjust, u64 pre_c_ep, u32 pre_t_ep,
+                                   u64* out_c_ep = nullptr, u32* out_t_ep = nullptr) noexcept;
+    std::pair<const VideoCore::Buffer*, u64> ObtainPreClampedReadOnlyCached(
+        VAddr addr, u64 raw_size, u64 stream_threshold, u64 alignment,
+        std::optional<Core::MemoryManager::GuestCopyScope>& copy_scope, u64& out_size);
+
+    // CP-Front exclusive chunk-local clean PreCopy deduplication for vertex & index ranges.
+    static constexpr size_t kFrontPreCopySets = 2048;
+    static constexpr size_t kFrontPreCopyWays = 2;
+    struct FrontPreCopyEntry {
+        VAddr addr{0};
+        u64 clean_epoch{0};
+        u64 front_offset{0};
+        u64 chunk_seq{~u64{0}};
+        u32 size{0};
+    };
+    std::array<FrontPreCopyEntry, kFrontPreCopySets * kFrontPreCopyWays> front_precopy_memo_{};
+    std::array<u8, kFrontPreCopySets> front_precopy_rr_{};
 
     // CP-Front exclusive state sync cursors & scratch buffers
     u64 front_gfx_stamp_{~u64{0}};
@@ -821,10 +895,12 @@ private:
     VertexInputs<AmdGpu::Buffer> front_guest_vtx_tmp_;
     VertexInputs<vk::VertexInputBindingDescription2EXT> cache_vtx_bindings_;
     VertexInputs<vk::VertexInputAttributeDescription2EXT> cache_vtx_attribs_;
+    bool cache_vtx_input_dirty_{true};
 
     // Telemetry: CP-Front frame snapshot & CP-Cache counters
     struct FrontProfStats {
         u64 wall_ticks{};
+        u64 sleep_ticks{};
         u64 draws{};
         u64 dispatches{};
         u64 pipe_ticks{};
@@ -832,11 +908,30 @@ private:
         u64 vtx_ticks{};
         u64 precopy_cnt{};
         u64 precopy_bytes{};
+        u64 pre_flat_cnt{};
+        u64 pre_flat_bytes{};
+        u64 pre_flat_hit{};
+        u64 pre_clip_cnt{};
+        u64 pre_clip_bytes{};
+        u64 pre_vsh_cnt{};
+        u64 pre_vsh_bytes{};
+        u64 pre_vtx_cnt{};
+        u64 pre_vtx_bytes{};
+        u64 pre_idx_cnt{};
+        u64 pre_idx_bytes{};
+        u64 pkt_ticks{};
+        u64 regs_ticks{};
+        u64 syn_ticks{};
+        u64 fence_ticks{};
+        u64 dma_ticks{};
+        u64 flush_ticks{};
+        u64 indir_ticks{};
         bool valid{false};
     };
     FrontProfStats front_prof_cur_{};
     FrontProfStats front_prof_ready_{};
     u64 front_prof_start_tsc_{0};
+    u64 front_prof_sleep_base_{0};
     bool front_prof_active_{false};
     u64 front_prof_next_start_tsc_{0};
 
@@ -844,6 +939,35 @@ private:
     u64 cache_precopy_veto_{0};
     u64 cache_precopy_hits_ready_{0};
     u64 cache_precopy_veto_ready_{0};
+
+    // CP_SYNC_WHY & 1-frame PreCopy/V# reuse probes (only active under perf_log_)
+    std::array<std::atomic<u64>, static_cast<size_t>(SyncWaitSite::Count)> sync_wait_cnt_{};
+    std::array<std::atomic<u64>, static_cast<size_t>(SyncWaitSite::Count)> sync_wait_ticks_{};
+    std::array<std::atomic<u64>, 4> fence_flag_hits_{}; // 0=c52f, 1=rbw, 2=dma, 3=dlimg
+    std::atomic<u64> perf_seal_chunk_cnt_{0};
+
+    struct PreProbeEntry {
+        VAddr addr{0};
+        u32 size{0};
+        u32 gen{0};
+    };
+    std::vector<PreProbeEntry> prof_pre_probe_;
+    u32 prof_pre_gen_{0};
+
+    struct StageVshKey {
+        VAddr addr{0};
+        u64 size{0};
+        u8 flags{0};
+        u8 kind{0};
+    };
+    struct StageVshLast {
+        u64 pgm_hash{0};
+        std::vector<StageVshKey> keys;
+    };
+    std::array<StageVshLast, 6> prof_stage_vsh_{};
+
+    void ResetCpCacheProbes() noexcept;
+    bool ProbePreCopySeen(VAddr addr, u32 size) noexcept;
 
     // Item 2 perf_log_ diagnostics (CacheThread-confined; drained while parked in OnSubmit)
     struct PerfImgClearDiag {
@@ -858,6 +982,8 @@ private:
     PerfImgClearDiag perf_img_clr_{};
     u64 perf_c52f_big_calls_{0};
     u64 perf_c52f_big_skip_{0};
+    u64 perf_c52f_big_hash_chk_{0};
+    u64 perf_c52f_big_hash_miss_{0};
 
     struct WrFlushSlot {
         VAddr addr{0};

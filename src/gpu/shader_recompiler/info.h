@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -141,6 +142,10 @@ struct Info : InfoPersistent {
     bool translation_failed{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
+
+    // Non-persistent per-buffer commuting atomic tags derived from compiled SPIR-V.
+    // Zero means ordinary read/write tracking; non-zero identifies compatible atomic ops.
+    std::array<u32, NUM_BUFFERS> commuting_buf_tags{};
 
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)

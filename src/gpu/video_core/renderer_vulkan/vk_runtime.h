@@ -108,11 +108,12 @@ public:
     void SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing = true);
 
     void AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
-                      vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access);
+                      vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+                      u32 atomic_tag = 0);
 
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access, vk::PipelineStageFlags2 dst_stage,
-                          vk::AccessFlags2 dst_access) {
+                          vk::AccessFlags2 dst_access, u32 atomic_tag = 0) {
         if (size == 0 || handle == untracked_buffer || handle == front_untracked_buffer ||
             (!check_read_access && handle->is_stream_buffer)) {
             return false;
@@ -126,7 +127,8 @@ public:
         if (active_write_spans_ == 0 && (!check_read_access || active_read_resources_ == 0)) {
             return false;
         }
-        return IsBufferAccessedSlow(handle, offset, size, check_read_access, dst_stage, dst_access);
+        return IsBufferAccessedSlow(handle, offset, size, check_read_access, dst_stage, dst_access,
+                                    atomic_tag);
     }
 
     /// Barriers any unconsumed GPU buffer writes for shaders reading via BDA (uses_dma).
@@ -146,6 +148,7 @@ private:
         vk::AccessFlags2 src_access{};
         vk::PipelineStageFlags2 vis_stage{};
         vk::AccessFlags2 vis_access{};
+        u32 atomic_tag{};
     };
 
     struct PendingBufferBarrier {
@@ -177,11 +180,12 @@ private:
     BufferBarriers* FindResource(const VideoCore::Buffer* handle);
     bool IsBufferAccessedSlow(const VideoCore::Buffer* handle, u64 offset, u64 size,
                               bool check_read_access, vk::PipelineStageFlags2 dst_stage,
-                              vk::AccessFlags2 dst_access);
+                              vk::AccessFlags2 dst_access, u32 atomic_tag);
     void MakeCurrent(const VideoCore::Buffer* handle);
     void AddPendingBarrier(const PendingBufferBarrier& barrier);
     void ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_new_write,
-                           vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);
+                           vk::PipelineStageFlags2 stage, vk::AccessFlags2 access,
+                           u32 atomic_tag = 0);
     void FinishImageGpuUpdate(VideoCore::Image* dst, VideoCore::ImageFlagBits add_flags,
                               bool lock_mutex = false);
 

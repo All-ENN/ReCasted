@@ -112,12 +112,12 @@ void CpStageStream::RunSync(void (*fn)(void*), void* arg) {
     if (before_wait_) {
         before_wait_(before_wait_user_);
     }
-    std::binary_semaphore done{0};
+    SyncWaiter waiter{};
     u8* dst = BeginPacket(CpStageOp::RunSync, sizeof(CpRunSyncPayload));
-    const CpRunSyncPayload payload{fn, arg, &done};
+    const CpRunSyncPayload payload{fn, arg, &waiter};
     std::memcpy(dst, &payload, sizeof(payload));
     CommitPacket(true);
-    done.acquire();
+    waiter.WaitSpinFirst();
     prod_sync_wait_ticks_ += Common::FencedRDTSC() - t0;
 }
 
@@ -295,7 +295,9 @@ void CpStageStream::WorkerLoop(std::stop_token stoken) {
                 available = published_head_.load(std::memory_order_acquire);
             }
             worker_idle_.store(false, std::memory_order_relaxed);
-            stat_sleep_ticks_.fetch_add(Common::FencedRDTSC() - sleep_t0, std::memory_order_relaxed);
+            const u64 sleep_dt = Common::FencedRDTSC() - sleep_t0;
+            stat_sleep_ticks_.fetch_add(sleep_dt, std::memory_order_relaxed);
+            total_sleep_ticks_.fetch_add(sleep_dt, std::memory_order_relaxed);
             available = published_head_.load(std::memory_order_acquire);
             DrainCacheCommands();
             if (available == at) {

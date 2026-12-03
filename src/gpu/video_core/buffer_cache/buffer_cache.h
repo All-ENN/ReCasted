@@ -150,7 +150,7 @@ public:
     /// Variant of ObtainBuffer that consumes a pre-resolved backing pointer for stream copies.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferResolved(
         VAddr device_addr, u32 size, const void* resolved_backing,
-        ObtainBufferFlags flags = ObtainBufferFlags::None);
+        ObtainBufferFlags flags = ObtainBufferFlags::None, bool* out_fast_clean = nullptr);
 
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
@@ -161,8 +161,22 @@ public:
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
 
+    /// Return true only when every page in `[addr, addr + size)` is modified from the GPU
+    [[nodiscard]] bool IsRegionFullyGpuModified(VAddr addr, u64 size) noexcept;
+
     /// True when no page in `[addr, addr + size)` has a pending CPU upload.
     [[nodiscard]] bool IsUploadClean(VAddr addr, u64 size) noexcept;
+
+    /// Thread-safe variant of `IsUploadClean` safe to call concurrently from CP-Front.
+    [[nodiscard]] bool IsUploadCleanLockFree(VAddr addr, u64 size) noexcept;
+
+    /// Lock-free query of clean bucket mutation epoch for `[addr, addr + size)`.
+    [[nodiscard]] u64 QueryCleanEpochPublic(VAddr addr, u64 size) const noexcept {
+        return QueryCleanEpoch(addr, size);
+    }
+
+    /// Returns global clean and texel alias epochs used by `ObtainBufferImpl`'s fast path.
+    [[nodiscard]] std::pair<u64, u32> ReadCleanFastEpochs() const noexcept;
 
     /// Invalidates any cached large `0xc52f5136` slice copies overlapping `[addr, addr + size)`.
     /// Must only be called on the command-recording thread.
@@ -171,12 +185,13 @@ public:
     /// Returns true if a large non-overlapping `0xc52f5136` linear copy `(src -> dst, size)`
     /// matches a previously executed copy whose source and destination have not been mutated.
     /// Must only be called on the command-recording thread.
-    [[nodiscard]] bool TrySkipC52fDedup(VAddr src, VAddr dst, u64 size,
-                                        u8* out_miss = nullptr) noexcept;
+    [[nodiscard]] bool TrySkipC52fDedup(VAddr src, VAddr dst, u64 size, bool verify_hash = false,
+                                        u8* out_miss = nullptr,
+                                        bool* out_hash_checked = nullptr) noexcept;
 
     /// Records a completed large non-overlapping `0xc52f5136` linear copy `(src -> dst, size)`
     /// for subsequent redundancy skipping. Must only be called on the command-recording thread.
-    void RecordC52fDedup(VAddr src, VAddr dst, u64 size) noexcept;
+    void RecordC52fDedup(VAddr src, VAddr dst, u64 size, bool compute_hash = false) noexcept;
 
     /// Mark region as modified from the GPU
     void MarkRegionAsGpuModified(VAddr addr, size_t size);
@@ -307,7 +322,8 @@ private:
 
     std::pair<const Buffer*, u64> ObtainBufferImpl(VAddr device_addr, u32 size,
                                                    const void* resolved_backing,
-                                                   ObtainBufferFlags flags);
+                                                   ObtainBufferFlags flags,
+                                                   bool* out_fast_clean = nullptr);
 
     struct CleanArenaEntry {
         VAddr addr{0};
@@ -454,7 +470,9 @@ private:
         VAddr src_end{0};
         u64 src_clean_epoch{0};
         u64 dst_clean_epoch{0};
+        u64 src_hash{0};
         u32 last_used_seq{0};
+        bool has_src_hash{false};
         bool valid{false};
     };
     static constexpr size_t kC52fDedupSets = 64;
@@ -463,6 +481,14 @@ private:
     u64 c52f_dedup_bloom_{0};
     u32 c52f_dedup_active_{0};
     u32 c52f_dedup_seq_{0};
+
+    void EvictC52fDedupEntry(C52fDedupEntry& e) noexcept {
+        if (e.valid) {
+            e.valid = false;
+            --c52f_dedup_active_;
+            RebuildC52fBloom();
+        }
+    }
 
     static constexpr u64 C52fBloomMask(VAddr addr, u64 size) noexcept {
         if (size == 0) {

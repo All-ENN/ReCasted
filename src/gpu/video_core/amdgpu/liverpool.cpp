@@ -356,6 +356,8 @@ void Liverpool::Process(std::stop_token stoken) {
                 VideoCore::g_perf_stats.live_readback_waiters.load(std::memory_order_relaxed) != 0;
             const u64 sleep_dt = Common::FencedRDTSC() - sleep_t0;
             VideoCore::g_perf_stats.cp_sleep_ticks.fetch_add(sleep_dt, std::memory_order_relaxed);
+            VideoCore::g_perf_stats.cp_sleep_total_ticks.fetch_add(sleep_dt,
+                                                                   std::memory_order_relaxed);
             if (rb_pre) {
                 VideoCore::g_perf_stats.cp_sleep_rb_ticks.fetch_add(sleep_dt,
                                                                     std::memory_order_relaxed);

@@ -15,6 +15,7 @@
 #include <thread>
 #include <type_traits>
 
+#include "common/cpu_pause.h"
 #include "common/types.h"
 #include "common/unique_function.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -260,10 +261,34 @@ struct alignas(8) CpFlushPayload {
 };
 static_assert(std::is_trivially_copyable_v<CpFlushPayload>);
 
+struct SyncWaiter {
+    std::atomic<u32> state{0}; // 0=busy, 1=waiting, 2=done
+    std::binary_semaphore sem{0};
+
+    void NotifyDone() noexcept {
+        if (state.exchange(2u, std::memory_order_acq_rel) == 1u) {
+            sem.release();
+        }
+    }
+
+    void WaitSpinFirst() noexcept {
+        for (u32 spin = 0; spin < 1024; ++spin) {
+            if (state.load(std::memory_order_acquire) == 2u) {
+                return;
+            }
+            Common::CpuPause();
+        }
+        u32 expected = 0u;
+        if (state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
+            sem.acquire();
+        }
+    }
+};
+
 struct alignas(8) CpRunSyncPayload {
     void (*fn)(void*);
     void* arg;
-    std::binary_semaphore* done;
+    SyncWaiter* waiter;
 };
 static_assert(std::is_trivially_copyable_v<CpRunSyncPayload>);
 
@@ -310,17 +335,17 @@ public:
             if (before_wait_) {
                 before_wait_(before_wait_user_);
             }
-            std::binary_semaphore sem{0};
+            SyncWaiter waiter{};
             {
                 std::scoped_lock lk{cmd_mutex_};
-                cmd_queue_.emplace([&sem, &fn] {
+                cmd_queue_.emplace([&waiter, &fn] {
                     fn();
-                    sem.release();
+                    waiter.NotifyDone();
                 });
                 pending_cmds_.fetch_add(1, std::memory_order_seq_cst);
             }
             WakeFromAnyThread();
-            sem.acquire();
+            waiter.WaitSpinFirst();
         } else {
             {
                 std::scoped_lock lk{cmd_mutex_};
@@ -342,6 +367,10 @@ public:
         u64 commands_executed{};
     };
     PerfStats DrainPerfStats() noexcept;
+
+    [[nodiscard]] u64 TotalSleepTicks() const noexcept {
+        return total_sleep_ticks_.load(std::memory_order_relaxed);
+    }
 
     [[nodiscard]] bool IsParked() const noexcept {
         return is_parked_;
@@ -398,6 +427,7 @@ private:
     // Worker telemetry
     alignas(64) std::atomic<u64> stat_active_ticks_{0};
     std::atomic<u64> stat_sleep_ticks_{0};
+    std::atomic<u64> total_sleep_ticks_{0};
     std::atomic<u64> stat_packets_{0};
     std::atomic<u64> stat_commands_{0};
 

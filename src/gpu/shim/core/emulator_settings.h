@@ -197,6 +197,9 @@ public:
     bool IsPerfLog() { static const auto value = Flag("RC_PERF_LOG", "BB_PERF_LOG", false); return value; }
     bool IsReadbackSubpage() { static const auto value = Flag("RC_READBACK_SUBPAGE", "BB_READBACK_SUBPAGE", true); return value; }
     bool IsC52fCpuCopy() { static const auto value = Flag("RC_C52F_CPU_COPY", "BB_C52F_CPU_COPY", true); return value; }
+    bool IsC52fDedupEnabled() { static const auto value = Flag("RC_C52F_DEDUP", "BB_C52F_DEDUP", true); return value; }
+    bool IsC52fDedupHashEnabled() { static const auto value = Flag("RC_C52F_DEDUP_HASH", "BB_C52F_DEDUP_HASH", false); return value; }
+    bool IsComputeClear9e9bHleEnabled() { static const auto value = Flag("RC_9E9B_HLE", "BB_9E9B_HLE", true); return value; }
     u64 GetReadbackWindow() {
         static const auto value = [] {
             const char* env = std::getenv("RC_READBACK_WINDOW");

@@ -829,7 +829,7 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
 
 bool Runtime::IsBufferAccessedSlow(const VideoCore::Buffer* handle, u64 offset, u64 size,
                                    bool check_read_access, vk::PipelineStageFlags2 dst_stage,
-                                   vk::AccessFlags2 dst_access) {
+                                   vk::AccessFlags2 dst_access, u32 atomic_tag) {
     BufferBarriers* r = FindResource(handle);
     if (!r) {
         return false;
@@ -845,6 +845,9 @@ bool Runtime::IsBufferAccessedSlow(const VideoCore::Buffer* handle, u64 offset, 
         }
         if ((span.vis_stage & dst_stage) == dst_stage &&
             (span.vis_access & dst_access) == dst_access) {
+            continue;
+        }
+        if (atomic_tag != 0 && span.atomic_tag == atomic_tag && span.src_stage == dst_stage) {
             continue;
         }
         // Cover the entire unconsumed write span so neighboring accesses from the same upload or
@@ -904,7 +907,8 @@ bool Runtime::BarrierPendingBufferWrites(vk::PipelineStageFlags2 dst_stage,
 }
 
 void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
-                           vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access) {
+                           vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+                           u32 atomic_tag) {
     if (size == 0) {
         return;
     }
@@ -939,10 +943,10 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
 
     if (const auto w_acc = src_access & WRITE_MASK; w_acc) {
         handle->rt_write_gen = rt_bar_gen_;
-        ApplyWriteOverlay(*resource, range.start, range.end, true, src_stage, w_acc);
+        ApplyWriteOverlay(*resource, range.start, range.end, true, src_stage, w_acc, atomic_tag);
     }
 
-    if (src_access & READ_MASK) {
+    if (atomic_tag == 0 && (src_access & READ_MASK)) {
         if (covered_range_skip) {
             ++barrier_adds;
             for (const auto& m : resource->read_memo) {
@@ -1214,13 +1218,15 @@ void Runtime::AddPendingBarrier(const PendingBufferBarrier& barrier) {
 }
 
 void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_new_write,
-                                vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
+                                vk::PipelineStageFlags2 stage, vk::AccessFlags2 access,
+                                u32 atomic_tag) {
     static constexpr size_t kMaxWriteSpans = 64;
     const size_t old_count = bb.writes.size();
     boost::container::small_vector<WriteSpan, kMaxWriteSpans + 4> next;
 
     vk::PipelineStageFlags2 merged_src_stage = stage;
     vk::AccessFlags2 merged_src_access = access;
+    u32 merged_atomic_tag = atomic_tag;
 
     for (const auto& s : bb.writes) {
         if (s.end <= start || s.start >= end) {
@@ -1235,12 +1241,16 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
                 .src_access = s.src_access,
                 .vis_stage = s.vis_stage,
                 .vis_access = s.vis_access,
+                .atomic_tag = s.atomic_tag,
             });
         }
         if (is_new_write) {
             if ((s.vis_stage & stage) != stage || (s.vis_access & access) != access) {
                 merged_src_stage |= s.src_stage;
                 merged_src_access |= s.src_access;
+                if (s.atomic_tag != atomic_tag || s.src_stage != stage) {
+                    merged_atomic_tag = 0;
+                }
             }
         } else {
             next.push_back(WriteSpan{
@@ -1250,6 +1260,7 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
                 .src_access = s.src_access,
                 .vis_stage = s.vis_stage | stage,
                 .vis_access = s.vis_access | access,
+                .atomic_tag = 0,
             });
         }
         if (s.end > end) {
@@ -1260,6 +1271,7 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
                 .src_access = s.src_access,
                 .vis_stage = s.vis_stage,
                 .vis_access = s.vis_access,
+                .atomic_tag = s.atomic_tag,
             });
         }
     }
@@ -1268,7 +1280,7 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
         bool merged_adjacent = false;
         for (auto& tail : next) {
             if (!tail.vis_stage && !tail.vis_access && tail.src_stage == merged_src_stage &&
-                tail.src_access == merged_src_access &&
+                tail.src_access == merged_src_access && tail.atomic_tag == merged_atomic_tag &&
                 (tail.end == start || tail.start == end)) {
                 tail.start = std::min(tail.start, start);
                 tail.end = std::max(tail.end, end);
@@ -1284,6 +1296,7 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
                 .src_access = merged_src_access,
                 .vis_stage = {},
                 .vis_access = {},
+                .atomic_tag = merged_atomic_tag,
             });
         }
     }
@@ -1297,6 +1310,10 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
             combined.src_access |= next[i].src_access;
             combined.vis_stage &= next[i].vis_stage;
             combined.vis_access &= next[i].vis_access;
+            if (next[i].atomic_tag != combined.atomic_tag ||
+                next[i].src_stage != combined.src_stage) {
+                combined.atomic_tag = 0;
+            }
         }
         bb.writes.assign(1, combined);
     } else {

@@ -261,7 +261,8 @@ public:
             // Update state under mutex before arming PROT_NONE so concurrent lock-free
             // IsRegionGpuModified checks after a read fault observe gpu == 1.
             if (w_delta) {
-                cpu[index] &= ~w_delta;
+                std::atomic_ref<u64>(cpu[index]).store(cpu[index] & ~w_delta,
+                                                       std::memory_order_release);
                 UpdateSummaries(cpu, index);
             }
             gpu[index] |= mask;
@@ -356,6 +357,50 @@ public:
         return state[end_word] & end_mask;
     }
 
+    template <Type type>
+    bool IsRegionFullyModified(u64 offset, u64 size) noexcept {
+        const auto& state = GetRegionBits<type>();
+        if (state.clear_summary == 0) {
+            return true;
+        }
+        const auto [start_word, start_page, end_word, end_page] = GetBounds(offset, size);
+        const auto [start_mask, end_mask] = GetMasks(start_page, end_page);
+        if (start_word == end_word) [[likely]] {
+            const u64 mask = start_mask & end_mask;
+            return (state[start_word] & mask) == mask;
+        }
+        if ((state[start_word] & start_mask) != start_mask) {
+            return false;
+        }
+        if (end_word > start_word + 1) {
+            const u64 interior_mask = (u64{1} << end_word) - (u64{2} << start_word);
+            if (state.clear_summary & interior_mask) {
+                return false;
+            }
+        }
+        return (state[end_word] & end_mask) == end_mask;
+    }
+
+    [[nodiscard]] bool IsRegionCpuModifiedLockFree(u64 offset, u64 size) noexcept {
+        const auto [start_word, start_page, end_word, end_page] = GetBounds(offset, size);
+        const auto [start_mask, end_mask] = GetMasks(start_page, end_page);
+        if (start_word == end_word) [[likely]] {
+            const u64 w = std::atomic_ref<u64>(cpu[start_word]).load(std::memory_order_acquire);
+            return (w & (start_mask & end_mask)) != 0;
+        }
+        if ((std::atomic_ref<u64>(cpu[start_word]).load(std::memory_order_acquire) & start_mask) !=
+            0) {
+            return true;
+        }
+        for (u64 i = start_word + 1; i < end_word; ++i) {
+            if (std::atomic_ref<u64>(cpu[i]).load(std::memory_order_acquire) != 0) {
+                return true;
+            }
+        }
+        return (std::atomic_ref<u64>(cpu[end_word]).load(std::memory_order_acquire) & end_mask) !=
+               0;
+    }
+
     /// Sums the GPU write sequences of the words covering a range. Each sequence only grows, so
     /// the sum changes whenever a GPU write is marked in the range.
     u64 GpuWriteSeq(u64 offset, u64 size) const noexcept {
@@ -397,7 +442,9 @@ public:
             ExtendBounds(watcher_bounds, i, target);
             update_watchers = true;
 
-            cpu[i] |= target;
+            const u64 next_cpu =
+                std::atomic_ref<u64>(cpu[i]).load(std::memory_order_relaxed) | target;
+            std::atomic_ref<u64>(cpu[i]).store(next_cpu, std::memory_order_release);
             UpdateSummaries(cpu, i);
         }
 
@@ -486,7 +533,8 @@ private:
     template <StateOp cpu_op, StateOp gpu_op>
     constexpr void UpdateState(u64 index, u64 mask) {
         if constexpr (cpu_op != StateOp::None) {
-            cpu[index] = Apply<cpu_op>(cpu[index], mask);
+            std::atomic_ref<u64>(cpu[index]).store(Apply<cpu_op>(cpu[index], mask),
+                                                   std::memory_order_release);
             UpdateSummaries(cpu, index);
         }
         if constexpr (gpu_op != StateOp::None) {

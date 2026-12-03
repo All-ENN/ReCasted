@@ -1282,6 +1282,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 }
 
 u64 Rasterizer::Flush(Scheduler::FlushReason reason) {
+    const bool fprof_entry = front_prof_active_ && Core::MemoryManager::OnGpuThreadFast() &&
+                             !Core::MemoryManager::OnCacheThreadFast();
+    const u64 f_fl0 = fprof_entry ? Common::FencedRDTSC() : 0;
     DropCopyHold(hold_drops_wait_);
     if (cp_stage_stream_ && Core::MemoryManager::OnGpuThreadFast() &&
         !Core::MemoryManager::OnCacheThreadFast()) {
@@ -1296,12 +1299,17 @@ u64 Rasterizer::Flush(Scheduler::FlushReason reason) {
             (perf_log_ && reason == Scheduler::FlushReason::EndFrame);
         if (end_prof && front_prof_active_) {
             front_prof_cur_.wall_ticks = Common::FencedRDTSC() - front_prof_start_tsc_;
+            front_prof_cur_.sleep_ticks =
+                VideoCore::g_perf_stats.cp_sleep_total_ticks.load(std::memory_order_relaxed) -
+                front_prof_sleep_base_;
             front_prof_cur_.valid = true;
             front_prof_ready_ = front_prof_cur_;
             front_prof_active_ = false;
         }
         if (end_prof && prof_armed_) {
             front_prof_cur_ = {};
+            front_prof_sleep_base_ =
+                VideoCore::g_perf_stats.cp_sleep_total_ticks.load(std::memory_order_relaxed);
             front_prof_start_tsc_ = Common::FencedRDTSC();
             front_prof_active_ = true;
             // EndFrame arms BOTH front & cache profilers in tandem.
@@ -1312,6 +1320,9 @@ u64 Rasterizer::Flush(Scheduler::FlushReason reason) {
                                      static_cast<u8>(end_prof && front_prof_active_)};
         std::memcpy(dst, &payload, sizeof(payload));
         cp_stage_stream_->CommitPacket(reason == Scheduler::FlushReason::EndFrame);
+        if (fprof_entry && reason != Scheduler::FlushReason::EndFrame) {
+            front_prof_cur_.flush_ticks += Common::FencedRDTSC() - f_fl0;
+        }
         return scheduler.CurrentTick();
     }
     if (perf_log_ && reason == Scheduler::FlushReason::EndFrame && cp_async_ &&
@@ -1326,6 +1337,8 @@ u64 Rasterizer::Flush(Scheduler::FlushReason reason) {
         }
         if (cp_prof_active_) {
             cp_prof_cur_.frame_wall_ticks = Common::FencedRDTSC() - cp_prof_start_tsc_;
+            cp_prof_cur_.sleep_ticks =
+                cp_stage_stream_ ? (cp_stage_stream_->TotalSleepTicks() - cp_prof_sleep_base_) : 0;
             cp_prof_cur_.valid = true;
             cp_prof_ready_ = cp_prof_cur_;
             cp_prof_active_ = false;
@@ -1343,6 +1356,8 @@ u64 Rasterizer::Flush(Scheduler::FlushReason reason) {
         scheduler.ProfStartFrame();
         texture_cache.BeginUpimgProfile();
         cp_prof_cur_ = {};
+        ResetCpCacheProbes();
+        cp_prof_sleep_base_ = 0;
         cp_prof_start_tsc_ = Common::FencedRDTSC();
         cp_prof_active_ = true;
         buffer_cache.SetObtainProfile(&cp_prof_cur_);
@@ -1357,7 +1372,7 @@ void Rasterizer::FinishOnCacheThread() {
 void Rasterizer::Finish() {
     DropCopyHold(hold_drops_wait_);
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
-        RunOnCacheThreadSync([this] { FinishOnCacheThread(); });
+        RunOnCacheThreadSync([this] { FinishOnCacheThread(); }, SyncWaitSite::Finish);
         return;
     }
     scheduler.Finish();
@@ -1712,6 +1727,8 @@ void Rasterizer::OnSubmit() {
         }
         if (cp_prof_ready_.valid) {
             const double wall_f = to_ms_f(cp_prof_ready_.frame_wall_ticks);
+            const double slp_f = to_ms_f(cp_prof_ready_.sleep_ticks);
+            const double act_f = wall_f > slp_f ? (wall_f - slp_f) : 0.0;
             const double pop_f = to_ms_f(cp_prof_ready_.pop_ops_ticks);
             const double pipe_f = to_ms_f(cp_prof_ready_.filter_pipe_ticks);
             const double rt_f = to_ms_f(cp_prof_ready_.prep_rt_ticks);
@@ -1725,12 +1742,13 @@ void Rasterizer::OnSubmit() {
             const double copy_f = to_ms_f(cp_prof_ready_.copy_fill_ticks);
             const double sum_f = pop_f + pipe_f + rt_f + bbuf_f + btex_f + vtx_f + bar_f +
                                  desc_f + draw_f + cs_f + copy_f;
-            const double oth_f = wall_f > sum_f ? (wall_f - sum_f) : 0.0;
+            const double oth_f = act_f > sum_f ? (act_f - sum_f) : 0.0;
             const auto& c = cp_prof_ready_;
             std::fprintf(stderr,
-                "[Perf] CP_PROF wall=%.2fms draws=%llu disp=%llu (pop=%.2f pipe=%.2f rt=%.2f bbuf=%.2f btex=%.2f vtx=%.2f bar=%.2f desc=%.2f draw=%.2f cs=%.2f copy=%.2f oth=%.2f)\n"
-                "[Perf] CP_BBUF calls=%u slots=%u spec=%u vsharp=%u wr=%u t[clamp=%.2fms obt=%.2fms acc=%.2fms] obt[lane=%.2fms/%u/%lluKB inl=%.2fms/%u/%lluKB arena=%.2fms/%u(hit=%u cln=%u(w=%u s=%u t=%u b=%u c=%u) syn=%u/%lluKB)]\n",
-                wall_f, static_cast<unsigned long long>(cp_prof_ready_.draws),
+                "[Perf] CP_PROF wall=%.2fms(slp=%.2f) draws=%llu disp=%llu (pop=%.2f pipe=%.2f rt=%.2f bbuf=%.2f btex=%.2f vtx=%.2f bar=%.2f desc=%.2f draw=%.2f cs=%.2f copy=%.2f oth=%.2f)\n"
+                "[Perf] CP_BBUF calls=%u slots=%u spec=%u vsharp=%u wr=%u t[clamp=%.2fms obt=%.2fms acc=%.2fms] obt[lane=%.2fms/%u/%lluKB inl=%.2fms/%u/%lluKB arena=%.2fms/%u(hit=%u cln=%u(w=%u s=%u t=%u b=%u c=%u) syn=%u/%lluKB)]\n"
+                "[Perf] CP_CACHE_OTH view=%.2fms resw=%.2fms rst=%.2fms fl=%.2fms | bbuf_brk[pre=%.2fms(%u) res=%.2fms(%u) vsh_stg=%u/%u vsh_256=%u/%u]\n",
+                act_f, slp_f, static_cast<unsigned long long>(cp_prof_ready_.draws),
                 static_cast<unsigned long long>(cp_prof_ready_.dispatches), pop_f, pipe_f, rt_f,
                 bbuf_f, btex_f, vtx_f, bar_f, desc_f, draw_f, cs_f, copy_f, oth_f,
                 c.bbuf_calls, c.bbuf_slots, c.bbuf_special, c.bbuf_vsharp, c.bbuf_written,
@@ -1742,19 +1760,24 @@ void Rasterizer::OnSubmit() {
                 to_ms_f(c.obt_arena_ticks), c.obt_arena_cnt, c.obt_arena_hit, c.obt_arena_clean,
                 c.obt_cln_wr, c.obt_cln_small, c.obt_cln_tex, c.obt_cln_big, c.obt_cln_cold,
                 c.obt_arena_sync_cnt,
-                static_cast<unsigned long long>(c.obt_arena_sync_bytes / 1024));
-            cp_prof_ready_.valid = false;
+                static_cast<unsigned long long>(c.obt_arena_sync_bytes / 1024),
+                to_ms_f(c.view_ticks), to_ms_f(c.res_wrap_ticks), to_ms_f(c.reset_ticks),
+                to_ms_f(c.flush_ticks), to_ms_f(c.bbuf_pre_ticks), c.bbuf_pre_cnt,
+                to_ms_f(c.bbuf_res_ticks), c.bbuf_res_cnt, c.bbuf_vsh_stage_hit,
+                c.bbuf_vsh_stage_cnt, c.bbuf_vsh_256_hit, c.bbuf_res_cnt);
         }
         if (cp_stage_stream_) {
             const auto st = cp_stage_stream_->DrainPerfStats();
             const double f_wall = front_prof_ready_.valid ? to_ms_f(front_prof_ready_.wall_ticks) : 0.0;
+            const double f_slp = front_prof_ready_.valid ? to_ms_f(front_prof_ready_.sleep_ticks) : 0.0;
+            const double f_act = f_wall > f_slp ? (f_wall - f_slp) : 0.0;
             const double f_pipe = front_prof_ready_.valid ? to_ms_f(front_prof_ready_.pipe_ticks) : 0.0;
             const double f_res = front_prof_ready_.valid ? to_ms_f(front_prof_ready_.res_ticks) : 0.0;
             const double f_vtx = front_prof_ready_.valid ? to_ms_f(front_prof_ready_.vtx_ticks) : 0.0;
-            const double f_oth = std::max(0.0, f_wall - f_pipe - f_res - f_vtx);
+            const double f_oth = std::max(0.0, f_act - f_pipe - f_res - f_vtx);
             std::fprintf(stderr,
-                "[Perf] CP_ASYNC front=%.2fms(draws=%llu disp=%llu pipe=%.2f res=%.2f vtx=%.2f oth=%.2f pre=%llu/%lluKB) cache_hit=%llu veto=%llu worker[act=%llums slp=%llums pkts=%llu cmds=%llu] wait[spc=%llu/%llums syn=%llu/%llums]\n",
-                f_wall,
+                "[Perf] CP_ASYNC front=%.2fms(slp=%.2f draws=%llu disp=%llu pipe=%.2f res=%.2f vtx=%.2f oth=%.2f pre=%llu/%lluKB) cache_hit=%llu veto=%llu worker[act=%llums slp=%llums pkts=%llu cmds=%llu] wait[spc=%llu/%llums syn=%llu/%llums]\n",
+                f_act, f_slp,
                 static_cast<unsigned long long>(front_prof_ready_.draws),
                 static_cast<unsigned long long>(front_prof_ready_.dispatches),
                 f_pipe, f_res, f_vtx, f_oth,
@@ -1770,8 +1793,81 @@ void Rasterizer::OnSubmit() {
                 static_cast<unsigned long long>(to_ms(st.wait_space_ticks)),
                 static_cast<unsigned long long>(st.sync_wait_count),
                 static_cast<unsigned long long>(to_ms(st.sync_wait_ticks)));
+            if (front_prof_ready_.valid) {
+                const auto& fp = front_prof_ready_;
+                const double f_pkt = to_ms_f(fp.pkt_ticks);
+                const double f_regs = to_ms_f(fp.regs_ticks);
+                const double f_syn = to_ms_f(fp.syn_ticks);
+                const double f_fence = to_ms_f(fp.fence_ticks);
+                const double f_dma = to_ms_f(fp.dma_ticks);
+                const double f_fl = to_ms_f(fp.flush_ticks);
+                const double f_ind = to_ms_f(fp.indir_ticks);
+                const double f_pm4 = std::max(0.0, f_oth - f_pkt - f_regs - f_syn - f_fence -
+                                                       f_dma - f_fl - f_ind);
+                std::fprintf(stderr,
+                    "[Perf] CP_FRONT_OTH pkt=%.2f regs=%.2f syn=%.2f fence=%.2f dma=%.2f fl=%.2f indir=%.2f pm4=%.2f\n",
+                    f_pkt, f_regs, f_syn, f_fence, f_dma, f_fl, f_ind, f_pm4);
+            }
+            if (front_prof_ready_.valid && cp_prof_ready_.valid) {
+                const auto& fp = front_prof_ready_;
+                const auto& cp = cp_prof_ready_;
+                std::fprintf(stderr,
+                    "[Perf] CP_PRECOPY pkt=%.2fms flat=%llu/%lluKB(hit=%llu) clip=%llu/%lluKB vsh=%llu/%lluKB vtx=%llu/%lluKB idx=%llu/%lluKB | cln_rep[vsh=%u/%lluKB(%u/%lluKB) vtx=%u/%lluKB(%u/%lluKB) idx=%u/%lluKB(%u/%lluKB)]\n",
+                    to_ms_f(fp.pkt_ticks),
+                    static_cast<unsigned long long>(fp.pre_flat_cnt),
+                    static_cast<unsigned long long>(fp.pre_flat_bytes / 1024),
+                    static_cast<unsigned long long>(fp.pre_flat_hit),
+                    static_cast<unsigned long long>(fp.pre_clip_cnt),
+                    static_cast<unsigned long long>(fp.pre_clip_bytes / 1024),
+                    static_cast<unsigned long long>(fp.pre_vsh_cnt),
+                    static_cast<unsigned long long>(fp.pre_vsh_bytes / 1024),
+                    static_cast<unsigned long long>(fp.pre_vtx_cnt),
+                    static_cast<unsigned long long>(fp.pre_vtx_bytes / 1024),
+                    static_cast<unsigned long long>(fp.pre_idx_cnt),
+                    static_cast<unsigned long long>(fp.pre_idx_bytes / 1024),
+                    cp.pre_vsh_cln_cnt,
+                    static_cast<unsigned long long>(cp.pre_vsh_cln_bytes / 1024),
+                    cp.pre_vsh_rep_cnt,
+                    static_cast<unsigned long long>(cp.pre_vsh_rep_bytes / 1024),
+                    cp.pre_vtx_cln_cnt,
+                    static_cast<unsigned long long>(cp.pre_vtx_cln_bytes / 1024),
+                    cp.pre_vtx_rep_cnt,
+                    static_cast<unsigned long long>(cp.pre_vtx_rep_bytes / 1024),
+                    cp.pre_idx_cln_cnt,
+                    static_cast<unsigned long long>(cp.pre_idx_cln_bytes / 1024),
+                    cp.pre_idx_rep_cnt,
+                    static_cast<unsigned long long>(cp.pre_idx_rep_bytes / 1024));
+            }
+            const auto sw_c = [&](SyncWaitSite site) {
+                return static_cast<unsigned long long>(
+                    sync_wait_cnt_[static_cast<size_t>(site)].exchange(0, std::memory_order_relaxed));
+            };
+            const auto sw_ms = [&](SyncWaitSite site) {
+                return static_cast<unsigned long long>(to_ms(
+                    sync_wait_ticks_[static_cast<size_t>(site)].exchange(0, std::memory_order_relaxed)));
+            };
+            const auto ff_c = [&](size_t idx) {
+                return static_cast<unsigned long long>(
+                    fence_flag_hits_[idx].exchange(0, std::memory_order_relaxed));
+            };
+            const u64 sc = perf_seal_chunk_cnt_.exchange(0, std::memory_order_relaxed);
+            std::fprintf(stderr,
+                "[Perf] CP_SYNC_WHY syn[c52f=%llu/%llums rbw=%llu/%llums dma=%llu/%llums dlimg=%llu/%llums pres=%llu/%llums fin=%llu/%llums gds=%llu/%llums unmap=%llu/%llums oth=%llu/%llums] cpw=%llu/%llums fflg[c52f=%llu rbw=%llu dma=%llu dlimg=%llu] seal=%llu per300f\n",
+                sw_c(SyncWaitSite::FenceC52fSeq), sw_ms(SyncWaitSite::FenceC52fSeq),
+                sw_c(SyncWaitSite::FenceRbw), sw_ms(SyncWaitSite::FenceRbw),
+                sw_c(SyncWaitSite::FenceDma), sw_ms(SyncWaitSite::FenceDma),
+                sw_c(SyncWaitSite::FenceDlimg), sw_ms(SyncWaitSite::FenceDlimg),
+                sw_c(SyncWaitSite::Presenter), sw_ms(SyncWaitSite::Presenter),
+                sw_c(SyncWaitSite::Finish), sw_ms(SyncWaitSite::Finish),
+                sw_c(SyncWaitSite::GdsRead), sw_ms(SyncWaitSite::GdsRead),
+                sw_c(SyncWaitSite::DmaUnmapped), sw_ms(SyncWaitSite::DmaUnmapped),
+                sw_c(SyncWaitSite::Other), sw_ms(SyncWaitSite::Other),
+                sw_c(SyncWaitSite::BeforeCpWrite), sw_ms(SyncWaitSite::BeforeCpWrite),
+                ff_c(0), ff_c(1), ff_c(2), ff_c(3),
+                static_cast<unsigned long long>(sc));
             front_prof_ready_.valid = false;
         }
+        cp_prof_ready_.valid = false;
         {
             static constexpr std::array<const char*, 5> kXSite = {"sync", "dma", "hle", "dl", "bda"};
             std::string xfer_s;
@@ -1825,10 +1921,15 @@ void Rasterizer::OnSubmit() {
                     ic.rej_9e9b[1], ic.rej_9e9b[2], ic.rej_9e9b[3], ic.rej_9e9b[4],
                     ic.rej_9e9b[5], ic.rej_9e9b[6], ic.rej_9e9b[7], ic.rej_9e9b[8]);
             }
+            std::string c52f_hash_s;
+            if (perf_c52f_big_hash_chk_ > 0 || perf_c52f_big_hash_miss_ > 0) {
+                c52f_hash_s =
+                    fmt::format("(x={}/{})", perf_c52f_big_hash_miss_, perf_c52f_big_hash_chk_);
+            }
             std::fprintf(stderr,
                 "[Perf] XFER_SRC %s per300f\n"
                 "[Perf] WR_FLUSH [%s] per300f\n"
-                "[Perf] IMG_CLR d8ef=%llu/%llu 9e9b=%llu+%llu/%llu oth=%llu rej=%s c52f_big=%llu/%llu per300f\n",
+                "[Perf] IMG_CLR d8ef=%llu/%llu 9e9b=%llu+%llu/%llu oth=%llu rej=%s c52f_big=%llu/%llu%s per300f\n",
                 xfer_s.c_str(), wr_s.empty() ? "none" : wr_s.c_str(),
                 static_cast<unsigned long long>(ic.d8ef_hit),
                 static_cast<unsigned long long>(ic.d8ef_miss),
@@ -1838,10 +1939,13 @@ void Rasterizer::OnSubmit() {
                 static_cast<unsigned long long>(ic.hit_other),
                 rej_s.c_str(),
                 static_cast<unsigned long long>(perf_c52f_big_skip_),
-                static_cast<unsigned long long>(perf_c52f_big_calls_));
+                static_cast<unsigned long long>(perf_c52f_big_calls_),
+                c52f_hash_s.c_str());
             perf_img_clr_ = {};
             perf_c52f_big_calls_ = 0;
             perf_c52f_big_skip_ = 0;
+            perf_c52f_big_hash_chk_ = 0;
+            perf_c52f_big_hash_miss_ = 0;
         }
         prof_armed_ = true;
         std::fflush(stderr);
@@ -1939,16 +2043,50 @@ void Rasterizer::FlushAfterComputeDispatch(bool check_interval) {
 
 void Rasterizer::OnFence() {
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
+        const bool fprof = front_prof_active_ && Core::MemoryManager::OnGpuThreadFast();
+        const u64 ft0 = fprof ? Common::FencedRDTSC() : 0;
+        const u64 syn0 = fprof ? front_prof_cur_.syn_ticks : 0;
+        const bool has_dlimg = texture_cache.HasPendingDownloads();
         if (cp_async_sync_fence_ &&
-            (front_pending_dma_copy_ || front_pending_fence_sync_ ||
-             texture_cache.HasPendingDownloads())) {
-            RunOnCacheThreadSync([this] { texture_cache.ProcessDownloadImages(); });
+            (front_pending_dma_copy_ || front_pending_fence_sync_ || has_dlimg)) {
+            if (perf_log_) [[unlikely]] {
+                if (front_fence_from_c52f_seq_) {
+                    fence_flag_hits_[0].fetch_add(1, std::memory_order_relaxed);
+                }
+                if (front_fence_from_rbw_) {
+                    fence_flag_hits_[1].fetch_add(1, std::memory_order_relaxed);
+                }
+                if (front_pending_dma_copy_) {
+                    fence_flag_hits_[2].fetch_add(1, std::memory_order_relaxed);
+                }
+                if (has_dlimg) {
+                    fence_flag_hits_[3].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            const SyncWaitSite site =
+                front_fence_from_rbw_
+                    ? SyncWaitSite::FenceRbw
+                    : (front_fence_from_c52f_seq_
+                           ? SyncWaitSite::FenceC52fSeq
+                           : (front_pending_dma_copy_ ? SyncWaitSite::FenceDma
+                                                      : SyncWaitSite::FenceDlimg));
+            RunOnCacheThreadSync([this] { texture_cache.ProcessDownloadImages(); }, site);
             front_pending_dma_copy_ = false;
             front_pending_fence_sync_ = false;
+            front_fence_from_c52f_seq_ = false;
+            front_fence_from_rbw_ = false;
+            if (fprof) {
+                const u64 dt = Common::FencedRDTSC() - ft0;
+                const u64 syn_dt = front_prof_cur_.syn_ticks - syn0;
+                front_prof_cur_.fence_ticks += dt > syn_dt ? (dt - syn_dt) : 0;
+            }
             return;
         }
         cp_stage_stream_->BeginPacket(CpStageOp::OnFence, 0);
         cp_stage_stream_->CommitPacket(!in_packet_run_);
+        if (fprof) {
+            front_prof_cur_.fence_ticks += Common::FencedRDTSC() - ft0;
+        }
         return;
     }
     // The downloads wait on the GPU, so the guest-copy hold goes first.
@@ -2385,6 +2523,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // A ready plan stands in for the write list this bind would rebuild; the
     // passes below still fill the info arrays the plan's entries point at.
     auto& plan = pipeline->bind_plan;
+    const bool cp_prof = cp_prof_active_;
+    const u64 br_t0 = cp_prof ? Common::FencedRDTSC() : 0;
+    u64 br_sub_ticks = 0;
     plan_hit_ = bind_write_plan_ == 1 && plan.state == Pipeline::BindWritePlan::Ready;
     plan_rejected_ = false;
     ++bindplan_binds_;
@@ -2425,7 +2566,6 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     } else {
         push_data = MakeUserData(CacheRegs());
     }
-    const bool cp_prof = cp_prof_active_;
     for (const auto* stage : pipeline->GetStages()) {
         if (!stage) {
             continue;
@@ -2436,9 +2576,12 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         BindBuffers(*stage, binding, push_data);
         if (cp_prof) [[unlikely]] {
             const u64 t1 = Common::FencedRDTSC();
-            cp_prof_cur_.bind_buf_ticks += t1 - t0;
+            const u64 bb_dt = t1 - t0;
             BindTextures(*stage, binding);
-            cp_prof_cur_.bind_tex_ticks += Common::FencedRDTSC() - t1;
+            const u64 bt_dt = Common::FencedRDTSC() - t1;
+            cp_prof_cur_.bind_buf_ticks += bb_dt;
+            cp_prof_cur_.bind_tex_ticks += bt_dt;
+            br_sub_ticks += bb_dt + bt_dt;
         } else {
             BindTextures(*stage, binding);
         }
@@ -2482,6 +2625,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             runtime.BarrierPendingBufferWrites(dma_stage, vk::AccessFlagBits2::eShaderRead);
     }
 
+    if (cp_prof) [[unlikely]] {
+        const u64 tot = Common::FencedRDTSC() - br_t0;
+        cp_prof_cur_.res_wrap_ticks += tot > br_sub_ticks ? (tot - br_sub_ticks) : 0;
+    }
     return true;
 }
 
@@ -2648,7 +2795,17 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
 
     if (active_stage_view_) {
         if (is_dyn) {
-            bind_dynamic_input(cache_vtx_bindings_, cache_vtx_attribs_, false);
+            auto& skipcache = Skipcache::Framework::Instance();
+            if (!cache_vtx_input_dirty_ && !active_stage_view_->has_vtx_input &&
+                skipcache.Active() && vertex_input_valid_ &&
+                vertex_input_tick_ == scheduler.CurrentTick() &&
+                vertex_input_foreign_gen_ == skipcache.ForeignPipelineGen(0)) {
+                ++vinput_calls_;
+                vertex_input_from_layout_ = false;
+            } else {
+                bind_dynamic_input(cache_vtx_bindings_, cache_vtx_attribs_, false);
+                cache_vtx_input_dirty_ = !vertex_input_valid_;
+            }
         }
         if (active_stage_view_->num_vtx_guest == 0) {
             return;
@@ -2659,12 +2816,25 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
         const auto* const untracked_buf = runtime.GetUntrackedBuffer();
         std::optional<Core::MemoryManager::GuestCopyScope> vtx_copy_scope;
         const u64 stream_threshold = buffer_cache.GetStreamThreshold();
+        const u64 storage_align = instance.StorageMinAlignment();
         for (u32 i = 0; i < active_stage_view_->num_vtx_ranges; ++i) {
             const auto& vr = active_stage_view_->vtx_ranges[i];
             const u64 size = vr.clamped_size;
             if (vr.front_offset != kInvalidFrontOffset && size > 0 &&
                 !buffer_cache.IsRegionGpuModified(vr.base_address, size)) {
                 ++cache_precopy_hits_;
+                if (cp_prof) [[unlikely]] {
+                    ++cp_prof_cur_.pre_vtx_cnt;
+                    cp_prof_cur_.pre_vtx_bytes += size;
+                    if (buffer_cache.IsUploadClean(vr.base_address, size)) {
+                        ++cp_prof_cur_.pre_vtx_cln_cnt;
+                        cp_prof_cur_.pre_vtx_cln_bytes += size;
+                        if (ProbePreCopySeen(vr.base_address, static_cast<u32>(size))) {
+                            ++cp_prof_cur_.pre_vtx_rep_cnt;
+                            cp_prof_cur_.pre_vtx_rep_bytes += size;
+                        }
+                    }
+                }
                 ranges.push_back({vr.base_address, vr.end_address,
                                   active_stage_view_->front_stream_buf, vr.front_offset});
                 continue;
@@ -2673,8 +2843,9 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
                 ++cache_precopy_veto_;
             }
             u64 resolved_size = 0;
-            const auto [buffer, offset] = ObtainFallbackBufferResolved(
-                vr.base_address, size, true, {}, stream_threshold, vtx_copy_scope, resolved_size);
+            const auto [buffer, offset] = ObtainPreClampedReadOnlyCached(
+                vr.base_address, size, stream_threshold, storage_align, vtx_copy_scope,
+                resolved_size);
             if (buffer != untracked_buf && !buffer->is_stream_buffer) {
                 CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
                     needs_barrier |= runtime.IsBufferAccessed(
@@ -3005,6 +3176,18 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
             if (p.index_front_offset != kInvalidFrontOffset &&
                 !buffer_cache.IsRegionGpuModified(p.index_clamped_address, index_buffer_size)) {
                 ++cache_precopy_hits_;
+                if (cp_prof) [[unlikely]] {
+                    ++cp_prof_cur_.pre_idx_cnt;
+                    cp_prof_cur_.pre_idx_bytes += index_buffer_size;
+                    if (buffer_cache.IsUploadClean(p.index_clamped_address, index_buffer_size)) {
+                        ++cp_prof_cur_.pre_idx_cln_cnt;
+                        cp_prof_cur_.pre_idx_cln_bytes += index_buffer_size;
+                        if (ProbePreCopySeen(p.index_clamped_address, index_buffer_size)) {
+                            ++cp_prof_cur_.pre_idx_rep_cnt;
+                            cp_prof_cur_.pre_idx_rep_bytes += index_buffer_size;
+                        }
+                    }
+                }
                 index_buffer = active_stage_view_->front_stream_buf->Handle();
                 buffer_offset = p.index_front_offset;
             } else {
@@ -3013,9 +3196,9 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
                 }
                 std::optional<Core::MemoryManager::GuestCopyScope> idx_copy_scope;
                 u64 resolved_size = 0;
-                const auto [buffer, offset] = ObtainFallbackBufferResolved(
-                    p.index_clamped_address, index_buffer_size, true, {},
-                    buffer_cache.GetStreamThreshold(), idx_copy_scope, resolved_size);
+                const auto [buffer, offset] = ObtainPreClampedReadOnlyCached(
+                    p.index_clamped_address, index_buffer_size, buffer_cache.GetStreamThreshold(),
+                    instance.StorageMinAlignment(), idx_copy_scope, resolved_size);
                 index_buffer_size = static_cast<u32>(resolved_size);
                 if (buffer != runtime.GetUntrackedBuffer() && !buffer->is_stream_buffer) {
                     CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
@@ -3105,17 +3288,22 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
 }
 
 void Rasterizer::ResetBindings(bool is_compute) {
+    const bool cp_prof = cp_prof_active_;
+    const u64 t0 = cp_prof ? Common::FencedRDTSC() : 0;
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
     }
-    for (const auto [buffer, offset, size, src_access] : bound_buffers) {
+    for (const auto& [buffer, offset, size, atomic_tag, src_access] : bound_buffers) {
         const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                           : vk::PipelineStageFlagBits2::eAllGraphics;
-        runtime.AccessBuffer(buffer, offset, size, dst_stage, src_access);
+        runtime.AccessBuffer(buffer, offset, size, dst_stage, src_access, atomic_tag);
     }
     bound_images.clear();
     bound_buffers.clear();
     needs_barrier = false;
+    if (cp_prof) [[unlikely]] {
+        cp_prof_cur_.reset_ticks += Common::FencedRDTSC() - t0;
+    }
 }
 
 bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
@@ -3440,12 +3628,15 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     }
 
     if (info.pgm_hash == 0x9e9b33d6ULL) {
+        if (!EmulatorSettings.IsComputeClear9e9bHleEnabled()) {
+            return false;
+        }
         const auto read_buf_bytes = [&](u32 slot_idx, VAddr addr, u8* dst, u64 nbytes) {
             if (active_stage_view_ && slot_idx != ~0u) {
                 const auto& slot =
                     active_stage_view_->buf_slots[active_stage_view_->stage_buf_base + slot_idx];
-                if (slot.kind == CpPreBufferSlot::Kind::PreCopied && slot.size >= nbytes &&
-                    front_stream_buffer_ &&
+                if (slot.kind == CpPreBufferSlot::Kind::PreCopied && slot.address == addr &&
+                    slot.size >= nbytes && front_stream_buffer_ &&
                     !buffer_cache.IsRegionGpuModified(slot.address, slot.size)) {
                     std::memcpy(dst, front_stream_buffer_->mapped_data.data() + slot.front_offset,
                                 nbytes);
@@ -3641,7 +3832,7 @@ static_assert(Shader::NUM_IMAGES + Shader::NUM_BUFFERS / 2 + 2 * Shader::MaxStag
 std::pair<const VideoCore::Buffer*, u64> Rasterizer::ObtainFallbackBufferResolved(
     VAddr addr, u64 raw_size, bool pre_clamped, VideoCore::ObtainBufferFlags flags,
     u64 stream_threshold, std::optional<Core::MemoryManager::GuestCopyScope>& copy_scope,
-    u64& out_size) {
+    u64& out_size, bool* out_fast_clean) {
     const bool cp_prof = cp_prof_active_;
     const bool is_written = True(flags & VideoCore::ObtainBufferFlags::IsWritten);
     const bool need_stream_backing =
@@ -3658,8 +3849,103 @@ std::pair<const VideoCore::Buffer*, u64> Rasterizer::ObtainFallbackBufferResolve
         out_size = raw_size;
     }
     return CpMeasure(cp_prof, cp_prof_cur_.bbuf_obtain_ticks, [&] {
-        return buffer_cache.ObtainBufferResolved(addr, out_size, resolved_backing, flags);
+        return buffer_cache.ObtainBufferResolved(addr, out_size, resolved_backing, flags,
+                                                 out_fast_clean);
     });
+}
+
+const Rasterizer::BindBufCacheEntry* Rasterizer::ProbeBindBufCache(
+    VAddr addr, u32 size, u8 is_formatted, u64 clean_epoch, u32 texel_epoch) noexcept {
+    const size_t set = BindBufSetIndex(addr, size);
+    const size_t base = set * kBindBufWays;
+    for (size_t w = 0; w < kBindBufWays; ++w) {
+        const auto& e = bind_buf_cache_[base + w];
+        if (e.valid && e.clean_epoch == clean_epoch && e.texel_epoch == texel_epoch &&
+            e.addr == addr && e.size == size && e.is_formatted == is_formatted) {
+            if ((bind_buf_rr_[set] & (kBindBufWays - 1)) == w) {
+                ++bind_buf_rr_[set];
+            }
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+void Rasterizer::StoreBindBufCache(VAddr addr, u32 size, u8 is_formatted,
+                                   const VideoCore::Buffer* buffer, u64 offset, u64 offset_aligned,
+                                   u64 info_range, u32 adjust, u64 clean_epoch,
+                                   u32 texel_epoch) noexcept {
+    const size_t set = BindBufSetIndex(addr, size);
+    const size_t way = bind_buf_rr_[set]++ & (kBindBufWays - 1);
+    bind_buf_cache_[set * kBindBufWays + way] = BindBufCacheEntry{
+        .addr = addr,
+        .buffer = buffer,
+        .vk_handle = buffer->Handle(),
+        .offset = offset,
+        .offset_aligned = offset_aligned,
+        .info_range = info_range,
+        .clean_epoch = clean_epoch,
+        .size = size,
+        .adjust = adjust,
+        .texel_epoch = texel_epoch,
+        .is_formatted = is_formatted,
+        .valid = true,
+    };
+}
+
+void Rasterizer::TryStoreBindBufCacheClean(VAddr addr, u64 raw_size, u64 stream_threshold,
+                                           u8 is_formatted, const VideoCore::Buffer* buffer,
+                                           u64 offset, u64 offset_aligned, u64 info_range,
+                                           u32 adjust, u64 pre_c_ep, u32 pre_t_ep,
+                                           u64* out_c_ep, u32* out_t_ep) noexcept {
+    const bool valid_target = raw_size > 0 && raw_size > stream_threshold &&
+                              raw_size <= std::numeric_limits<u32>::max() &&
+                              buffer != runtime.GetUntrackedBuffer() && !buffer->is_stream_buffer &&
+                              adjust % 4 == 0;
+    if (!valid_target && !out_c_ep) {
+        return;
+    }
+    const auto [c_ep, t_ep] = buffer_cache.ReadCleanFastEpochs();
+    if (out_c_ep && out_t_ep) {
+        *out_c_ep = c_ep;
+        *out_t_ep = t_ep;
+    }
+    // Capture clean epochs before ObtainBufferImpl and verify they did not advance afterwards so
+    // a concurrent CPU write/invalidation cannot be paired with stale buffer metadata.
+    if (valid_target && pre_c_ep != 0 && (pre_t_ep & 1u) == 0 && c_ep == pre_c_ep &&
+        t_ep == pre_t_ep) {
+        StoreBindBufCache(addr, static_cast<u32>(raw_size), is_formatted, buffer, offset,
+                          offset_aligned, info_range, adjust, c_ep, t_ep);
+    }
+}
+
+std::pair<const VideoCore::Buffer*, u64> Rasterizer::ObtainPreClampedReadOnlyCached(
+    VAddr addr, u64 raw_size, u64 stream_threshold, u64 alignment,
+    std::optional<Core::MemoryManager::GuestCopyScope>& copy_scope, u64& out_size) {
+    u64 pre_c_ep = 0;
+    u32 pre_t_ep = 0;
+    const bool cache_eligible =
+        raw_size > 0 && raw_size > stream_threshold && raw_size <= std::numeric_limits<u32>::max();
+    if (cache_eligible) {
+        std::tie(pre_c_ep, pre_t_ep) = buffer_cache.ReadCleanFastEpochs();
+        if (pre_c_ep != 0 && (pre_t_ep & 1u) == 0) {
+            const u32 sz32 = static_cast<u32>(raw_size);
+            if (const auto* e = ProbeBindBufCache(addr, sz32, 0, pre_c_ep, pre_t_ep)) {
+                out_size = raw_size;
+                return {e->buffer, e->offset};
+            }
+        }
+    }
+    bool fast_clean = false;
+    const auto [buffer, offset] = ObtainFallbackBufferResolved(
+        addr, raw_size, true, {}, stream_threshold, copy_scope, out_size, &fast_clean);
+    if (fast_clean && cache_eligible && out_size == raw_size) {
+        const u64 offset_aligned = offset & ~(alignment - 1);
+        const u32 adjust = static_cast<u32>(offset - offset_aligned);
+        TryStoreBindBufCacheClean(addr, raw_size, stream_threshold, 0, buffer, offset,
+                                  offset_aligned, out_size + adjust, adjust, pre_c_ep, pre_t_ep);
+    }
+    return {buffer, offset};
 }
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
@@ -3667,6 +3953,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     // One shared-lock hold covers read-only guest V# resolution/stream copies in this stage;
     // armed lazily on the first read-only non-special V# so Flatbuf-only stages pay no lock.
     std::optional<Core::MemoryManager::GuestCopyScope> copy_scope;
+
+    const u64 stream_threshold = buffer_cache.GetStreamThreshold();
+    auto [bind_c_ep, bind_t_ep] = active_stage_view_ ? buffer_cache.ReadCleanFastEpochs()
+                                                     : std::pair<u64, u32>{0, 0};
+    bool bind_fast_valid = active_stage_view_ && bind_c_ep != 0 && (bind_t_ep & 1u) == 0;
 
     const u32 stage_binds = static_cast<u32>(stage.buffers.size());
     ++bindscratch_calls_;
@@ -3676,6 +3967,44 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     if (cp_prof) [[unlikely]] {
         ++cp_prof_cur_.bbuf_calls;
         cp_prof_cur_.bbuf_slots += stage_binds;
+        if (active_stage_view_) {
+            const size_t si = static_cast<size_t>(stage.sw_stage);
+            if (si < prof_stage_vsh_.size()) {
+                thread_local std::vector<StageVshKey> cur_keys;
+                cur_keys.clear();
+                for (u32 ki = 0; ki < stage_binds; ++ki) {
+                    const auto& d = stage.buffers[ki];
+                    if (d.IsSpecial()) {
+                        continue;
+                    }
+                    const auto& pre =
+                        active_stage_view_->buf_slots[active_stage_view_->stage_buf_base + ki];
+                    if (pre.kind == CpPreBufferSlot::Kind::Null ||
+                        (pre.kind == CpPreBufferSlot::Kind::PreCopied &&
+                         !buffer_cache.IsRegionGpuModified(pre.address, pre.size))) {
+                        continue;
+                    }
+                    cur_keys.push_back(StageVshKey{
+                        .addr = pre.address,
+                        .size = pre.size,
+                        .flags = static_cast<u8>((d.is_written ? 1u : 0u) |
+                                                 (d.is_formatted ? 2u : 0u)),
+                        .kind = static_cast<u8>(pre.kind),
+                    });
+                }
+                if (!cur_keys.empty()) {
+                    cp_prof_cur_.bbuf_vsh_stage_cnt += static_cast<u32>(cur_keys.size());
+                    auto& prev = prof_stage_vsh_[si];
+                    if (prev.pgm_hash == stage.pgm_hash && prev.keys.size() == cur_keys.size() &&
+                        std::memcmp(prev.keys.data(), cur_keys.data(),
+                                    cur_keys.size() * sizeof(StageVshKey)) == 0) {
+                        cp_prof_cur_.bbuf_vsh_stage_hit += static_cast<u32>(cur_keys.size());
+                    }
+                    prev.pgm_hash = stage.pgm_hash;
+                    prev.keys = cur_keys;
+                }
+            }
+        }
     }
 
     // Arena buffers never move once handed out, so one pass obtains and binds.
@@ -3696,8 +4025,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             boost::container::throw_bad_alloc();
         }
         const auto& desc = stage.buffers[i];
+        const u32 atomic_tag = (desc.is_written && !desc.IsSpecial() && !desc.is_formatted)
+                                   ? stage.commuting_buf_tags[i]
+                                   : 0u;
         const auto src_access =
-            vk::AccessFlagBits2::eShaderRead |
+            (atomic_tag != 0 ? vk::AccessFlagBits2::eNone : vk::AccessFlagBits2::eShaderRead) |
             (desc.is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone);
         const vk::AccessFlags2 dst_access =
             (is_compute_stage ? vk::AccessFlagBits2::eShaderRead : kGraphicsBufferReadAccess) |
@@ -3835,9 +4167,18 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     flags |= VideoCore::ObtainBufferFlags::IsTexelBuffer;
                 }
                 u64 size = 0;
-                const auto [buffer, offset] =
-                    ObtainFallbackBufferResolved(addr, raw_size, pre_clamped, flags,
-                                                 buffer_cache.GetStreamThreshold(), copy_scope, size);
+                bool fast_clean = false;
+                u64 pre_c_ep = 0;
+                u32 pre_t_ep = 0;
+                const bool cache_eligible = !desc.is_written && active_stage_view_ && pre_clamped &&
+                                            raw_size > 0 && raw_size > stream_threshold &&
+                                            raw_size <= std::numeric_limits<u32>::max();
+                if (cache_eligible) {
+                    std::tie(pre_c_ep, pre_t_ep) = buffer_cache.ReadCleanFastEpochs();
+                }
+                const auto [buffer, offset] = ObtainFallbackBufferResolved(
+                    addr, raw_size, pre_clamped, flags, stream_threshold, copy_scope, size,
+                    &fast_clean);
                 // Power-of-two Vulkan alignment: the generic AlignDown emitted a
                 // hardware divide here at binding rate.
                 const u64 offset_aligned = offset & ~(alignment - 1);
@@ -3845,15 +4186,29 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 if (adjust % 4 != 0) [[unlikely]] {
                     WarnUnalignedBufferBinding(i, stage.pgm_hash);
                 }
+                const vk::Buffer vk_handle = buffer->Handle();
+                const u64 info_range = size + adjust;
                 push_data.AddOffset(binding.buffer, adjust);
                 buffer_infos[info_n++] =
-                    vk::DescriptorBufferInfo{buffer->Handle(), offset_aligned, size + adjust};
+                    vk::DescriptorBufferInfo{vk_handle, offset_aligned, info_range};
+                if (cache_eligible && adjust % 4 == 0) {
+                    if (fast_clean && size == raw_size) {
+                        TryStoreBindBufCacheClean(
+                            addr, raw_size, stream_threshold,
+                            static_cast<u8>(desc.is_formatted ? 1u : 0u), buffer, offset,
+                            offset_aligned, info_range, adjust, pre_c_ep, pre_t_ep, &bind_c_ep,
+                            &bind_t_ep);
+                    } else {
+                        std::tie(bind_c_ep, bind_t_ep) = buffer_cache.ReadCleanFastEpochs();
+                    }
+                    bind_fast_valid = bind_c_ep != 0 && (bind_t_ep & 1u) == 0;
+                }
                 CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
                     if ((buffer != untracked_buf && !buffer->is_stream_buffer) || desc.is_written) {
-                        bound_buffers.emplace_back(buffer, offset, size, src_access);
+                        bound_buffers.emplace_back(buffer, offset, size, src_access, atomic_tag);
                         needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size,
                                                                   desc.is_written, dst_stage,
-                                                                  dst_access);
+                                                                  dst_access, atomic_tag);
                     }
                     if (desc.is_written) {
                         // Raw storage-buffer writes can also make an aliased cached image stale.
@@ -3868,20 +4223,70 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 if (pre.kind == CpPreBufferSlot::Kind::Null) {
                     buffer_infos[info_n++] =
                         vk::DescriptorBufferInfo{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
-                } else if (pre.kind == CpPreBufferSlot::Kind::PreCopied &&
-                           !buffer_cache.IsRegionGpuModified(pre.address, pre.size)) {
-                    ++cache_precopy_hits_;
-                    if (cp_prof) [[unlikely]] {
-                        ++cp_prof_cur_.bbuf_vsharp;
-                    }
-                    push_data.AddOffset(binding.buffer, 0);
-                    buffer_infos[info_n++] = vk::DescriptorBufferInfo{
-                        active_stage_view_->front_stream_buf->Handle(), pre.front_offset, pre.size};
                 } else {
-                    if (pre.kind == CpPreBufferSlot::Kind::PreCopied) {
-                        ++cache_precopy_veto_;
+                    const u64 pt0 = cp_prof ? Common::FencedRDTSC() : 0;
+                    if (pre.kind == CpPreBufferSlot::Kind::PreCopied &&
+                        !buffer_cache.IsRegionGpuModified(pre.address, pre.size)) {
+                        ++cache_precopy_hits_;
+                        if (cp_prof) [[unlikely]] {
+                            ++cp_prof_cur_.bbuf_vsharp;
+                            ++cp_prof_cur_.bbuf_pre_cnt;
+                            ++cp_prof_cur_.pre_vsh_cnt;
+                            cp_prof_cur_.pre_vsh_bytes += pre.size;
+                            if (buffer_cache.IsUploadClean(pre.address, pre.size)) {
+                                ++cp_prof_cur_.pre_vsh_cln_cnt;
+                                cp_prof_cur_.pre_vsh_cln_bytes += pre.size;
+                                if (ProbePreCopySeen(pre.address, pre.size)) {
+                                    ++cp_prof_cur_.pre_vsh_rep_cnt;
+                                    cp_prof_cur_.pre_vsh_rep_bytes += pre.size;
+                                }
+                            }
+                        }
+                        push_data.AddOffset(binding.buffer, 0);
+                        buffer_infos[info_n++] = vk::DescriptorBufferInfo{
+                            active_stage_view_->front_stream_buf->Handle(), pre.front_offset,
+                            pre.size};
+                        if (cp_prof) [[unlikely]] {
+                            cp_prof_cur_.bbuf_pre_ticks += Common::FencedRDTSC() - pt0;
+                        }
+                    } else {
+                        if (pre.kind == CpPreBufferSlot::Kind::PreCopied) {
+                            ++cache_precopy_veto_;
+                        }
+                        bool cache_hit = false;
+                        if (!desc.is_written && pre.size > 0 && pre.size > stream_threshold &&
+                            bind_fast_valid) {
+                            const u8 is_fmt = static_cast<u8>(desc.is_formatted ? 1u : 0u);
+                            if (const auto* e = ProbeBindBufCache(pre.address, pre.size, is_fmt,
+                                                                  bind_c_ep, bind_t_ep)) {
+                                if (cp_prof) [[unlikely]] {
+                                    ++cp_prof_cur_.bbuf_vsharp;
+                                    ++cp_prof_cur_.bbuf_res_cnt;
+                                    ++cp_prof_cur_.bbuf_vsh_256_hit;
+                                }
+                                push_data.AddOffset(binding.buffer, e->adjust);
+                                buffer_infos[info_n++] = vk::DescriptorBufferInfo{
+                                    e->vk_handle, e->offset_aligned, e->info_range};
+                                CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
+                                    bound_buffers.emplace_back(e->buffer, e->offset, e->size,
+                                                               src_access);
+                                    needs_barrier |= runtime.IsBufferAccessed(
+                                        e->buffer, e->offset, e->size, false, dst_stage,
+                                        dst_access);
+                                });
+                                cache_hit = true;
+                            }
+                        }
+                        if (!cache_hit) {
+                            if (cp_prof) [[unlikely]] {
+                                ++cp_prof_cur_.bbuf_res_cnt;
+                            }
+                            bind_resolved(pre.address, pre.size, true);
+                        }
+                        if (cp_prof) [[unlikely]] {
+                            cp_prof_cur_.bbuf_res_ticks += Common::FencedRDTSC() - pt0;
+                        }
                     }
-                    bind_resolved(pre.address, pre.size, true);
                 }
             } else {
                 const auto vsharp = desc.GetSharp(stage);
@@ -4792,6 +5197,8 @@ void Rasterizer::Resolve() {
                                  regs.color_buffers[1].Address()));
     runtime.ResolveImage(&mrt0_image, &mrt1_image, mrt0_desc.view_info.range,
                          mrt1_desc.view_info.range);
+    buffer_cache.InvalidateC52fDedupRange(mrt1_image.info.ResidentAddress(),
+                                          mrt1_image.info.ResidentSize());
     ScopeMarkerEnd();
 }
 
@@ -4822,14 +5229,25 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
         regs.depth_buffer.StencilWriteAddress()));
 
     runtime.CopyDepthStencil(&read_image, &write_image, sub_range);
+    buffer_cache.InvalidateC52fDedupRange(write_image.info.ResidentAddress(),
+                                          write_image.info.ResidentSize());
 
     ScopeMarkerEnd();
 }
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
+        const bool fprof = front_prof_active_ && Core::MemoryManager::OnGpuThreadFast();
+        const u64 fd0 = fprof ? Common::FencedRDTSC() : 0;
+        const u64 syn0 = fprof ? front_prof_cur_.syn_ticks : 0;
         if (!is_gds && !IsMapped(address, num_bytes)) {
-            RunOnCacheThreadSync([&] { FillBuffer(address, num_bytes, value, is_gds); });
+            RunOnCacheThreadSync([&] { FillBuffer(address, num_bytes, value, is_gds); },
+                                 SyncWaitSite::DmaUnmapped);
+            if (fprof) {
+                const u64 dt = Common::FencedRDTSC() - fd0;
+                const u64 syn_dt = front_prof_cur_.syn_ticks - syn0;
+                front_prof_cur_.dma_ticks += dt > syn_dt ? (dt - syn_dt) : 0;
+            }
             return;
         }
         if (!is_gds) {
@@ -4840,6 +5258,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         const CpDmaFillPayload payload{address, num_bytes, value, static_cast<u8>(is_gds)};
         std::memcpy(dst, &payload, sizeof(payload));
         cp_stage_stream_->CommitPacket(!in_packet_run_);
+        if (fprof) {
+            front_prof_cur_.dma_ticks += Common::FencedRDTSC() - fd0;
+        }
         return;
     }
     scheduler.ResumeAsync();
@@ -4868,8 +5289,17 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
+        const bool fprof = front_prof_active_ && Core::MemoryManager::OnGpuThreadFast();
+        const u64 fd0 = fprof ? Common::FencedRDTSC() : 0;
+        const u64 syn0 = fprof ? front_prof_cur_.syn_ticks : 0;
         if ((!dst_gds && !IsMapped(dst, num_bytes)) || (!src_gds && !IsMapped(src, num_bytes))) {
-            RunOnCacheThreadSync([&] { CopyBuffer(dst, src, num_bytes, dst_gds, src_gds); });
+            RunOnCacheThreadSync([&] { CopyBuffer(dst, src, num_bytes, dst_gds, src_gds); },
+                                 SyncWaitSite::DmaUnmapped);
+            if (fprof) {
+                const u64 dt = Common::FencedRDTSC() - fd0;
+                const u64 syn_dt = front_prof_cur_.syn_ticks - syn0;
+                front_prof_cur_.dma_ticks += dt > syn_dt ? (dt - syn_dt) : 0;
+            }
             return;
         }
         if (!src_gds || !dst_gds) {
@@ -4880,6 +5310,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
                                        static_cast<u8>(src_gds)};
         std::memcpy(out, &payload, sizeof(payload));
         cp_stage_stream_->CommitPacket(!in_packet_run_);
+        if (fprof) {
+            front_prof_cur_.dma_ticks += Common::FencedRDTSC() - fd0;
+        }
         return;
     }
     scheduler.ResumeAsync();
@@ -4924,11 +5357,13 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
         u32 value = 0;
-        RunOnCacheThreadSync([&] {
-            FinishOnCacheThread();
-            auto* gds_buf = buffer_cache.GetGdsBuffer();
-            std::memcpy(&value, gds_buf->mapped_data.data() + gds_offset, sizeof(u32));
-        });
+        RunOnCacheThreadSync(
+            [&] {
+                FinishOnCacheThread();
+                auto* gds_buf = buffer_cache.GetGdsBuffer();
+                std::memcpy(&value, gds_buf->mapped_data.data() + gds_offset, sizeof(u32));
+            },
+            SyncWaitSite::GdsRead);
         return value;
     }
     auto* gds_buf = buffer_cache.GetGdsBuffer();
@@ -5109,6 +5544,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
         SendCacheCommandSync([this, addr, size] { UnmapMemory(addr, size); });
         return;
     }
+    buffer_cache.InvalidateC52fDedupRange(addr, size);
     buffer_cache.DropGpuModified(addr, size);
     texture_cache.UnmapMemory(addr, size);
     page_manager.OnGpuUnmap(addr, size);
@@ -5505,6 +5941,9 @@ void Rasterizer::SealFrontChunkThunk(void* ctx, u64 chunk_seq) {
     if (!self->cp_stage_stream_) {
         return;
     }
+    if (self->perf_log_) [[unlikely]] {
+        self->perf_seal_chunk_cnt_.fetch_add(1, std::memory_order_relaxed);
+    }
     u8* dst = self->cp_stage_stream_->BeginPacket(CpStageOp::SealFrontChunk,
                                                   sizeof(CpSealFrontChunkPayload));
     const CpSealFrontChunkPayload payload{chunk_seq};
@@ -5523,14 +5962,28 @@ void Rasterizer::DropCopyHoldForStageWait() {
     DropCopyHold(hold_drops_wait_);
 }
 
-void Rasterizer::RunOnCacheThreadSync(Common::UniqueFunction<void> fn) {
+void Rasterizer::RunOnCacheThreadSync(Common::UniqueFunction<void> fn, SyncWaitSite site) {
     if (!cp_stage_stream_ || Core::MemoryManager::OnCacheThreadFast()) {
         fn();
         return;
     }
+    const bool fprof = front_prof_active_ && Core::MemoryManager::OnGpuThreadFast();
+    const bool prof = perf_log_;
+    const u64 t0 = (prof || fprof) ? Common::FencedRDTSC() : 0;
     DropCopyHold(hold_drops_wait_);
     auto invoker = [](void* p) { (*static_cast<Common::UniqueFunction<void>*>(p))(); };
     cp_stage_stream_->RunSync(invoker, &fn);
+    if (prof || fprof) [[unlikely]] {
+        const u64 dt = Common::FencedRDTSC() - t0;
+        if (prof) {
+            const size_t idx = static_cast<size_t>(site);
+            sync_wait_cnt_[idx].fetch_add(1, std::memory_order_relaxed);
+            sync_wait_ticks_[idx].fetch_add(dt, std::memory_order_relaxed);
+        }
+        if (fprof) {
+            front_prof_cur_.syn_ticks += dt;
+        }
+    }
 }
 
 void Rasterizer::SendCacheCommandSync(Common::UniqueFunction<void> fn) {
@@ -5551,11 +6004,58 @@ void Rasterizer::WaitCacheIdle() {
 void Rasterizer::OnBeforeCpWrite() {
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast() &&
         (front_pending_dma_copy_ || front_pending_fence_sync_ || !cp_async_sync_fence_)) {
+        const bool fprof = front_prof_active_ && Core::MemoryManager::OnGpuThreadFast();
+        const bool prof = perf_log_;
+        const u64 t0 = (prof || fprof) ? Common::FencedRDTSC() : 0;
         DropCopyHold(hold_drops_wait_);
         cp_stage_stream_->WaitDrained();
         front_pending_dma_copy_ = false;
         front_pending_fence_sync_ = false;
+        front_fence_from_c52f_seq_ = false;
+        front_fence_from_rbw_ = false;
+        if (prof || fprof) [[unlikely]] {
+            const u64 dt = Common::FencedRDTSC() - t0;
+            if (prof) {
+                const size_t idx = static_cast<size_t>(SyncWaitSite::BeforeCpWrite);
+                sync_wait_cnt_[idx].fetch_add(1, std::memory_order_relaxed);
+                sync_wait_ticks_[idx].fetch_add(dt, std::memory_order_relaxed);
+            }
+            if (fprof) {
+                front_prof_cur_.syn_ticks += dt;
+            }
+        }
     }
+}
+
+void Rasterizer::ResetCpCacheProbes() noexcept {
+    static constexpr size_t kPreProbeSlots = 4096;
+    if (prof_pre_probe_.size() != kPreProbeSlots) {
+        prof_pre_probe_.assign(kPreProbeSlots, PreProbeEntry{});
+        prof_pre_gen_ = 1;
+    } else if (++prof_pre_gen_ == 0) {
+        std::fill(prof_pre_probe_.begin(), prof_pre_probe_.end(), PreProbeEntry{});
+        prof_pre_gen_ = 1;
+    }
+    for (auto& st : prof_stage_vsh_) {
+        st.pgm_hash = 0;
+        st.keys.clear();
+    }
+}
+
+bool Rasterizer::ProbePreCopySeen(VAddr addr, u32 size) noexcept {
+    const size_t mask = prof_pre_probe_.size() - 1;
+    const size_t start = ((addr >> 4) ^ (addr >> 16) ^ size) & mask;
+    for (size_t step = 0; step < 8; ++step) {
+        auto& e = prof_pre_probe_[(start + step) & mask];
+        if (e.gen != prof_pre_gen_) {
+            e = PreProbeEntry{addr, size, prof_pre_gen_};
+            return false;
+        }
+        if (e.addr == addr && e.size == size) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool Rasterizer::HasCacheWaiterWork() const noexcept {
@@ -5879,6 +6379,9 @@ void Rasterizer::FrontExtractResources(const Pipeline* pipeline) {
                             slot.kind = CpPreBufferSlot::Kind::PreCopied;
                             slot.size = ubo_size;
                             slot.front_offset = memo.offset;
+                            if (prof) {
+                                ++front_prof_cur_.pre_flat_hit;
+                            }
                         } else {
                             const auto alloc = reserve_front(ubo_size);
                             std::memcpy(alloc.dst, stage->flat_ud, ubo_size);
@@ -5894,6 +6397,8 @@ void Rasterizer::FrontExtractResources(const Pipeline* pipeline) {
                             if (prof) {
                                 ++front_prof_cur_.precopy_cnt;
                                 front_prof_cur_.precopy_bytes += ubo_size;
+                                ++front_prof_cur_.pre_flat_cnt;
+                                front_prof_cur_.pre_flat_bytes += ubo_size;
                             }
                         }
                     } else if (stage->flat_ud != nullptr) {
@@ -5906,6 +6411,8 @@ void Rasterizer::FrontExtractResources(const Pipeline* pipeline) {
                         if (prof) {
                             ++front_prof_cur_.precopy_cnt;
                             front_prof_cur_.precopy_bytes += ubo_size;
+                            ++front_prof_cur_.pre_flat_cnt;
+                            front_prof_cur_.pre_flat_bytes += ubo_size;
                         }
                     } else {
                         slot.kind = CpPreBufferSlot::Kind::Null;
@@ -5931,6 +6438,8 @@ void Rasterizer::FrontExtractResources(const Pipeline* pipeline) {
                         if (prof) {
                             ++front_prof_cur_.precopy_cnt;
                             front_prof_cur_.precopy_bytes += kClipBytes;
+                            ++front_prof_cur_.pre_clip_cnt;
+                            front_prof_cur_.pre_clip_bytes += kClipBytes;
                         }
                     }
                 } else {
@@ -5967,6 +6476,8 @@ void Rasterizer::FrontExtractResources(const Pipeline* pipeline) {
                         if (prof) {
                             ++front_prof_cur_.precopy_cnt;
                             front_prof_cur_.precopy_bytes += clamped;
+                            ++front_prof_cur_.pre_vsh_cnt;
+                            front_prof_cur_.pre_vsh_bytes += clamped;
                         }
                     } else {
                         slot.kind = CpPreBufferSlot::Kind::Resolve;
@@ -6015,9 +6526,10 @@ void Rasterizer::FrontExtractVertexAndIndex(
 
     const bool is_dyn = instance.IsVertexInputDynamicState();
     const bool layout_memo = vertex_layout_memo_ && is_dyn;
+    bool layout_matched = false;
     if (is_dyn) {
         if (layout_memo) {
-            ReadVertexLayout(pipeline, front_guest_vtx_tmp_);
+            layout_matched = ReadVertexLayout(pipeline, front_guest_vtx_tmp_);
         } else {
             VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
             pipeline->GetVertexInputs(layout_attributes_, layout_bindings_, divisors,
@@ -6034,7 +6546,7 @@ void Rasterizer::FrontExtractVertexAndIndex(
         layout_attributes_.clear();
     }
 
-    if (is_dyn &&
+    if (is_dyn && !(layout_matched && front_vtx_input_valid_) &&
         (!front_vtx_input_valid_ ||
          !std::ranges::equal(layout_bindings_, front_last_vtx_bindings_) ||
          !std::ranges::equal(layout_attributes_, front_last_vtx_attribs_))) {
@@ -6045,6 +6557,48 @@ void Rasterizer::FrontExtractVertexAndIndex(
     } else {
         out_has_vtx_input = false;
     }
+
+    const auto precopy_clean_memo = [&](VAddr addr, u32 bytes, const void* backing,
+                                        u64& out_front_off, bool& out_copied) {
+        const u64 cur_chunk_seq = front_stream_buffer_->ActiveChunkSeq();
+        const u64 ep0 = buffer_cache.QueryCleanEpochPublic(addr, bytes);
+        const size_t set = ((addr >> 4) ^ (addr >> 16) ^ bytes) & (kFrontPreCopySets - 1);
+        const size_t base = set * kFrontPreCopyWays;
+        if (ep0 != 0) {
+            for (size_t w = 0; w < kFrontPreCopyWays; ++w) {
+                const auto& e = front_precopy_memo_[base + w];
+                if (e.chunk_seq == cur_chunk_seq && e.clean_epoch == ep0 && e.addr == addr &&
+                    e.size == bytes) {
+                    if ((front_precopy_rr_[set] & (kFrontPreCopyWays - 1)) == w) {
+                        ++front_precopy_rr_[set];
+                    }
+                    out_front_off = e.front_offset;
+                    out_copied = false;
+                    return;
+                }
+            }
+        }
+        const auto alloc = reserve_front(bytes);
+        front_memo_chunk_seq_ = alloc.chunk_seq;
+        if (backing != nullptr) {
+            std::memcpy(alloc.dst, backing, bytes);
+        } else {
+            memory->CopySparseMemory(addr, alloc.dst, bytes);
+        }
+        out_front_off = alloc.offset;
+        out_copied = true;
+        if (ep0 != 0 && buffer_cache.IsUploadCleanLockFree(addr, bytes) &&
+            buffer_cache.QueryCleanEpochPublic(addr, bytes) == ep0) {
+            const size_t way = front_precopy_rr_[set]++ & (kFrontPreCopyWays - 1);
+            front_precopy_memo_[base + way] = FrontPreCopyEntry{
+                .addr = addr,
+                .clean_epoch = ep0,
+                .front_offset = alloc.offset,
+                .chunk_seq = alloc.chunk_seq,
+                .size = bytes,
+            };
+        }
+    };
 
     if (!front_guest_vtx_tmp_.empty()) {
         bool can_clamp_auto = auto_vertex_limit > 0;
@@ -6116,17 +6670,14 @@ void Rasterizer::FrontExtractVertexAndIndex(
             r.clamped_size = clamped;
             if (clamped > 0 && clamped <= stream_threshold &&
                 !FrontHasPendingC52fWrite(r.base_address, clamped)) {
-                const auto alloc = reserve_front(clamped);
-                front_memo_chunk_seq_ = alloc.chunk_seq;
-                if (backing != nullptr) {
-                    std::memcpy(alloc.dst, backing, clamped);
-                } else {
-                    memory->CopySparseMemory(r.base_address, alloc.dst, clamped);
-                }
-                r.front_offset = alloc.offset;
-                if (front_prof_active_) {
+                bool copied_now = false;
+                precopy_clean_memo(r.base_address, static_cast<u32>(clamped), backing,
+                                   r.front_offset, copied_now);
+                if (copied_now && front_prof_active_) {
                     ++front_prof_cur_.precopy_cnt;
                     front_prof_cur_.precopy_bytes += clamped;
+                    ++front_prof_cur_.pre_vtx_cnt;
+                    front_prof_cur_.pre_vtx_bytes += clamped;
                 }
             }
         }
@@ -6158,17 +6709,14 @@ void Rasterizer::FrontExtractVertexAndIndex(
             out_idx_ok = true;
             if (aligned_size <= stream_threshold &&
                 !FrontHasPendingC52fWrite(index_address, aligned_size)) {
-                const auto alloc = reserve_front(aligned_size);
-                front_memo_chunk_seq_ = alloc.chunk_seq;
-                if (backing != nullptr) {
-                    std::memcpy(alloc.dst, backing, aligned_size);
-                } else {
-                    memory->CopySparseMemory(index_address, alloc.dst, aligned_size);
-                }
-                out_idx_front_off = alloc.offset;
-                if (front_prof_active_) {
+                bool copied_now = false;
+                precopy_clean_memo(index_address, aligned_size, backing, out_idx_front_off,
+                                   copied_now);
+                if (copied_now && front_prof_active_) {
                     ++front_prof_cur_.precopy_cnt;
                     front_prof_cur_.precopy_bytes += aligned_size;
+                    ++front_prof_cur_.pre_idx_cnt;
+                    front_prof_cur_.pre_idx_bytes += aligned_size;
                 }
             }
         }
@@ -6233,6 +6781,10 @@ void Rasterizer::FrontDraw(bool is_indexed, u32 index_offset) {
     SyncFrontRtRegs();
     SyncFrontDynRegs();
     front_gfx_stamp_ = gfx_stamp;
+    const u64 t1r = prof ? Common::FencedRDTSC() : 0;
+    if (prof) {
+        front_prof_cur_.regs_ticks += t1r - t1;
+    }
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
@@ -6249,7 +6801,7 @@ void Rasterizer::FrontDraw(bool is_indexed, u32 index_offset) {
     FrontExtractResources(pipeline);
     const u64 t2 = prof ? Common::FencedRDTSC() : 0;
     if (prof) {
-        front_prof_cur_.res_ticks += t2 - t1;
+        front_prof_cur_.res_ticks += t2 - t1r;
     }
 
     bool has_vtx_input = false;
@@ -6281,6 +6833,7 @@ void Rasterizer::FrontDraw(bool is_indexed, u32 index_offset) {
                          front_buf_slots_.size() * sizeof(CpPreBufferSlot) +
                          front_img_slots_.size() * sizeof(CpPreImageSlot) +
                          front_smp_slots_.size() * sizeof(CpPreSamplerSlot));
+    const u64 tpkt = prof ? Common::FencedRDTSC() : 0;
     u8* dst = cp_stage_stream_->BeginPacket(CpStageOp::Draw, payload_bytes);
     const CpDrawPayload header{
         .pipeline = pipeline,
@@ -6339,11 +6892,15 @@ void Rasterizer::FrontDraw(bool is_indexed, u32 index_offset) {
     }
     front_stream_buffer_->FlushPendingNonCoherent();
     cp_stage_stream_->CommitPacket(false);
+    if (prof) {
+        front_prof_cur_.pkt_ticks += Common::FencedRDTSC() - tpkt;
+    }
 }
 
 void Rasterizer::FrontDrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
                                    u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                                    u16 instance_sgpr_offset) {
+    ScopedCpBucket indir_guard{front_prof_active_, front_prof_cur_.indir_ticks};
     const u64 gfx_stamp = liverpool->GetGfxStateStamp();
     if (!liverpool->IsGfxStampActive() || gfx_stamp != filter_true_stamp_) {
         bool depth_copy = false;
@@ -6512,17 +7069,23 @@ void Rasterizer::FrontDispatchDirect() {
         }
     }
 
+    const u64 treg0 = prof ? Common::FencedRDTSC() : 0;
     SyncFrontDynRegs();
+    const u64 treg1 = prof ? Common::FencedRDTSC() : 0;
     FrontExtractResources(pipeline);
     if (owned_hold && !in_packet_run_) {
         DropCopyHold(hold_drops_cmd_);
     }
     if (prof) {
-        front_prof_cur_.res_ticks += Common::FencedRDTSC() - t1;
+        const u64 tdone = Common::FencedRDTSC();
+        const u64 reg_dt = treg1 - treg0;
+        const u64 tot_dt = tdone - t1;
+        front_prof_cur_.regs_ticks += reg_dt;
+        front_prof_cur_.res_ticks += tot_dt > reg_dt ? (tot_dt - reg_dt) : 0;
     }
 
-    FrontMarkComputeFenceSync(cs);
     u64 c52f_seq = 0;
+    bool matched_small_c52f = false;
     if (cs.pgm_hash == kLinearCopyShaderHash && EmulatorSettings.IsC52fCpuCopy()) {
         LinearCopyMatch m{};
         if (MatchSmallLinearCopyC52f(cs, cs_program, front_buf_slots_.data(),
@@ -6530,7 +7093,12 @@ void Rasterizer::FrontDispatchDirect() {
                                      buffer_cache.GetStreamThreshold(), m)) {
             c52f_seq = FrontRecordPendingC52fWrite(m.dst->address, m.copy_size);
             front_pending_fence_sync_ = true;
+            front_fence_from_c52f_seq_ = true;
+            matched_small_c52f = true;
         }
+    }
+    if (!matched_small_c52f) {
+        FrontMarkComputeFenceSync(cs);
     }
 
     const u32 hle_bytes = static_cast<u32>(front_hle_ctrls_.size() * sizeof(CpHleCopyCtrl));
@@ -6540,6 +7108,7 @@ void Rasterizer::FrontDispatchDirect() {
                          front_img_slots_.size() * sizeof(CpPreImageSlot) +
                          front_smp_slots_.size() * sizeof(CpPreSamplerSlot)) +
         hle_bytes;
+    const u64 tpkt = prof ? Common::FencedRDTSC() : 0;
     u8* dst = cp_stage_stream_->BeginPacket(CpStageOp::Dispatch, payload_bytes);
     const CpDispatchPayload header{
         .pipeline = pipeline,
@@ -6566,6 +7135,9 @@ void Rasterizer::FrontDispatchDirect() {
     append_vec(front_hle_ctrls_);
     front_stream_buffer_->FlushPendingNonCoherent();
     cp_stage_stream_->CommitPacket(!in_packet_run_);
+    if (prof) {
+        front_prof_cur_.pkt_ticks += Common::FencedRDTSC() - tpkt;
+    }
 }
 
 void Rasterizer::FrontMarkComputeFenceSync(const Shader::Info& cs) noexcept {
@@ -6576,31 +7148,19 @@ void Rasterizer::FrontMarkComputeFenceSync(const Shader::Info& cs) noexcept {
         if (slot.is_written && slot.size > 0 &&
             slot.size <= VideoCore::BufferCache::kReadbackWatchMaxBytes) {
             front_pending_fence_sync_ = true;
+            front_fence_from_rbw_ = true;
             return;
         }
     }
 }
 
 void Rasterizer::FrontDispatchIndirect(VAddr address, u32 offset, u32 size) {
-    const bool prof = front_prof_active_;
-    const u64 t0 = prof ? Common::FencedRDTSC() : 0;
-    if (prof) {
-        ++front_prof_cur_.dispatches;
-    }
-
+    ScopedCpBucket indir_guard{front_prof_active_, front_prof_cur_.indir_ticks};
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
-        if (prof) {
-            front_prof_cur_.pipe_ticks += Common::FencedRDTSC() - t0;
-        }
         return;
     }
-    const u64 t1 = prof ? Common::FencedRDTSC() : 0;
-    if (prof) {
-        front_prof_cur_.pipe_ticks += t1 - t0;
-    }
-
     const bool owned_hold = !run_copy_hold_;
     if (owned_hold) {
         ArmCopyHold();
@@ -6612,9 +7172,6 @@ void Rasterizer::FrontDispatchIndirect(VAddr address, u32 offset, u32 size) {
         DropCopyHold(hold_drops_cmd_);
     }
     FrontMarkComputeFenceSync(pipeline->GetStage(Shader::SwStage::Compute));
-    if (prof) {
-        front_prof_cur_.res_ticks += Common::FencedRDTSC() - t1;
-    }
 
     const u32 payload_bytes =
         sizeof(CpDispatchIndirectPayload) +
@@ -6677,6 +7234,7 @@ void Rasterizer::ExecCacheDraw(const CpDrawPayload& p, const u8* trailing) {
         cur += p.num_vtx_attribs * sizeof(vk::VertexInputAttributeDescription2EXT);
         cache_vtx_bindings_.assign(b, b + p.num_vtx_bindings);
         cache_vtx_attribs_.assign(a, a + p.num_vtx_attribs);
+        cache_vtx_input_dirty_ = true;
     }
 
     CpStageResourceView view{};
@@ -6709,6 +7267,7 @@ void Rasterizer::ExecCacheDraw(const CpDrawPayload& p, const u8* trailing) {
             ptr = nullptr;
         }
     } view_guard{active_stage_view_};
+    cp_take(cp_prof_cur_.view_ticks);
 
     const GraphicsPipeline* pipeline = p.pipeline;
     auto& gens = Skipcache::Framework::Instance().Gens();
@@ -6809,10 +7368,14 @@ void Rasterizer::ExecCacheDraw(const CpDrawPayload& p, const u8* trailing) {
     cp_take(cp_prof_cur_.dyn_draw_ticks);
 
     ResetBindings(false);
+    const u64 tfl = cp_prof ? Common::FencedRDTSC() : 0;
     if (front_stream_buffer_ && front_stream_buffer_->ShouldFlushForWaiter()) {
         scheduler.Flush(Scheduler::FlushReason::Drain);
     } else if (flush_draw_interval_ != 0) {
         MaybeIntervalFlush(false);
+    }
+    if (cp_prof) [[unlikely]] {
+        cp_prof_cur_.flush_ticks += Common::FencedRDTSC() - tfl;
     }
 }
 
@@ -6829,6 +7392,7 @@ void Rasterizer::ExecCacheDrawIndirect(const CpDrawIndirectPayload& p, const u8*
         cur += p.num_vtx_attribs * sizeof(vk::VertexInputAttributeDescription2EXT);
         cache_vtx_bindings_.assign(b, b + p.num_vtx_bindings);
         cache_vtx_attribs_.assign(a, a + p.num_vtx_attribs);
+        cache_vtx_input_dirty_ = true;
     }
 
     CpStageResourceView view{};
@@ -7138,7 +7702,8 @@ void Rasterizer::ExecCacheDispatch(const CpDispatchPayload& p, const u8* trailin
     }
     LinearCopyMatch dedup_match{};
     bool is_dedup_candidate = false;
-    if (pipeline) {
+    const bool verify_dedup_hash = EmulatorSettings.IsC52fDedupHashEnabled();
+    if (EmulatorSettings.IsC52fDedupEnabled() && pipeline) {
         const auto& cs_stage = pipeline->GetStage(Shader::SwStage::Compute);
         if (cs_stage.pgm_hash == kLinearCopyShaderHash) {
             const u64 min_excl = std::max<u64>(buffer_cache.GetStreamThreshold(),
@@ -7150,9 +7715,21 @@ void Rasterizer::ExecCacheDispatch(const CpDispatchPayload& p, const u8* trailin
                 if (perf_log_) [[unlikely]] {
                     ++perf_c52f_big_calls_;
                 }
-                if (buffer_cache.TrySkipC52fDedup(dedup_match.src->address,
-                                                  dedup_match.dst->address,
-                                                  dedup_match.copy_size)) {
+                u8 miss_code = 0;
+                bool hash_checked = false;
+                const bool skipped = buffer_cache.TrySkipC52fDedup(
+                    dedup_match.src->address, dedup_match.dst->address, dedup_match.copy_size,
+                    verify_dedup_hash, perf_log_ ? &miss_code : nullptr,
+                    perf_log_ ? &hash_checked : nullptr);
+                if (perf_log_) [[unlikely]] {
+                    if (hash_checked) {
+                        ++perf_c52f_big_hash_chk_;
+                    }
+                    if (!skipped && miss_code == 8) {
+                        ++perf_c52f_big_hash_miss_;
+                    }
+                }
+                if (skipped) {
                     if (perf_log_) [[unlikely]] {
                         ++perf_c52f_big_skip_;
                     }
@@ -7192,7 +7769,7 @@ void Rasterizer::ExecCacheDispatch(const CpDispatchPayload& p, const u8* trailin
     FlushAfterComputeDispatch(true);
     if (is_dedup_candidate) {
         buffer_cache.RecordC52fDedup(dedup_match.src->address, dedup_match.dst->address,
-                                     dedup_match.copy_size);
+                                     dedup_match.copy_size, verify_dedup_hash);
     }
     if (cp_prof) [[unlikely]] {
         cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
@@ -7391,6 +7968,8 @@ void Rasterizer::ExecuteCpStagePacket(const CpStageHeader& hdr, const u8* payloa
             scheduler.ProfStartFrame();
             texture_cache.BeginUpimgProfile();
             cp_prof_cur_ = {};
+            ResetCpCacheProbes();
+            cp_prof_sleep_base_ = cp_stage_stream_ ? cp_stage_stream_->TotalSleepTicks() : 0;
             cp_prof_start_tsc_ = Common::FencedRDTSC();
             cp_prof_active_ = true;
             buffer_cache.SetObtainProfile(&cp_prof_cur_);
@@ -7426,7 +8005,7 @@ void Rasterizer::ExecuteCpStagePacket(const CpStageHeader& hdr, const u8* payloa
         CpRunSyncPayload p{};
         std::memcpy(&p, payload, sizeof(p));
         p.fn(p.arg);
-        p.done->release();
+        p.waiter->NotifyDone();
         break;
     }
     case CpStageOp::Wrap:

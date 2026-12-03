@@ -317,7 +317,8 @@ Frame* Presenter::DispatchCachePrepare(Fn&& fn) {
     if (rasterizer && rasterizer->IsCpAsync()) {
         Frame* out = nullptr;
         if (liverpool && liverpool->OnGpuThread()) {
-            rasterizer->RunOnCacheThreadSync([&] { out = fn(); });
+            rasterizer->RunOnCacheThreadSync([&] { out = fn(); },
+                                             Vulkan::Rasterizer::SyncWaitSite::Presenter);
         } else {
             rasterizer->SendCacheCommandSync([&] { out = fn(); });
         }
