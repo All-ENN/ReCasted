@@ -1990,13 +1990,21 @@ void Rasterizer::OnSubmit() {
     if (parked_for_telemetry) {
         cp_stage_stream_->Unpark();
     }
+    pipeline_cache.PublishAsyncPipelines();
     if (pipeline_cache.IsPipelineCacheDirty()) {
         static u64 last_vk_cache_save_frame = 0;
-        if (frame - last_vk_cache_save_frame >= 60 || pipeline_cache.GetNewPipelinesCount() >= 16) {
+        const bool async_save = EmulatorSettings.IsAsyncPipelineSaveEnabled();
+        const u64 min_frames = async_save ? 1800 : 120;
+        const u64 min_cooldown = async_save ? 300 : 60;
+        const u32 min_pipes = async_save ? 256 : 32;
+        const u64 since_last = frame - last_vk_cache_save_frame;
+        if (since_last >= min_frames ||
+            (since_last >= min_cooldown && pipeline_cache.GetNewPipelinesCount() >= min_pipes)) {
             last_vk_cache_save_frame = frame;
-            pipeline_cache.SaveVkPipelineCache();
+            pipeline_cache.SaveVkPipelineCache(false);
         }
     }
+    pipeline_cache.TickShaderProf();
     if (cp_stage_stream_) {
         cp_stage_stream_->BeginPacket(CpStageOp::TickFrame, 0);
         cp_stage_stream_->CommitPacket(true);

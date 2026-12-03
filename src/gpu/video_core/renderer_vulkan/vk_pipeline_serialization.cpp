@@ -6,6 +6,7 @@
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <limits>
 #include <span>
 #include <vector>
@@ -494,6 +495,10 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
     it.value() = std::make_unique<ComputePipeline>(
         instance, scheduler, desc_heap, share_layouts ? &layouts : nullptr, profile,
         *pipeline_cache, compute_key, *infos[0], modules[0], sdata, true);
+    if (shader_prof.enabled) {
+        shader_prof.warmup_cs_vk_ns += it->second->VkCreateNs();
+        ++shader_prof.warmup_cs_pipes;
+    }
 
     infos.fill(nullptr);
     modules.fill(nullptr);
@@ -585,6 +590,10 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         instance, scheduler, desc_heap, share_layouts ? &layouts : nullptr, profile, graphics_key,
         *pipeline_cache, infos, runtime_infos, fetch_data.Empty() ? nullptr : &fetch_data, modules,
         sdata, true);
+    if (shader_prof.enabled) {
+        shader_prof.warmup_gfx_vk_ns += it->second->VkCreateNs();
+        ++shader_prof.warmup_gfx_pipes;
+    }
 
     infos.fill(nullptr);
     modules.fill(nullptr);
@@ -668,6 +677,7 @@ void PipelineCache::WarmUp() {
         return;
     }
 
+    const auto warmup_t0 = std::chrono::steady_clock::now();
     Storage::DataBase::Instance().Open();
 
     // Check if cache is compatible
@@ -737,6 +747,12 @@ void PipelineCache::WarmUp() {
     }
 
     Storage::DataBase::Instance().FinishPreload();
+    if (shader_prof.enabled) {
+        shader_prof.warmup_total_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - warmup_t0)
+                .count());
+    }
 }
 
 void PipelineCache::Sync() {

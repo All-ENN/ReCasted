@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -25,6 +26,10 @@ struct Archive;
 }
 
 namespace Shader {
+
+namespace Gcn {
+struct FetchSnapshot;
+}
 
 enum class Qualifier : u8 {
     None,
@@ -146,6 +151,14 @@ struct Info : InfoPersistent {
     // Non-persistent per-buffer commuting atomic tags derived from compiled SPIR-V.
     // Zero means ordinary read/write tracking; non-zero identifies compatible atomic ops.
     std::array<u32, NUM_BUFFERS> commuting_buf_tags{};
+
+    // Non-persistent snapshot of parsed fetch shader + attribute V# sharps for async workers.
+    std::shared_ptr<const Gcn::FetchSnapshot> fetch_snapshot{};
+    // Non-persistent async SRT controls:
+    // - skip_srt_refresh: discover srt_info without executing walker_func on guest memory.
+    // - pre_flattened_ud: main-thread SRT snapshot matching flattened_bufsize_dw for workers.
+    bool skip_srt_refresh{};
+    std::vector<u32> pre_flattened_ud{};
 
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)

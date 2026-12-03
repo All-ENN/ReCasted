@@ -4,9 +4,12 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <variant>
 #include <tsl/robin_map.h>
+#include <tsl/robin_set.h>
 #include "common/assert.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
@@ -37,6 +40,8 @@ struct Info;
 
 namespace Vulkan {
 
+class AsyncCompiler;
+struct AsyncGraphicsJob;
 class Instance;
 class Scheduler;
 class ShaderCache;
@@ -240,7 +245,11 @@ public:
     void DumpDescHeapStats();
     void DumpSpecFpStats();
     void DumpSharpReadStats();
-    void SaveVkPipelineCache();
+    void SaveVkPipelineCache(bool synchronous = false);
+    void PublishAsyncPipelines();
+    void TickShaderProf();
+    static void ScanCommutingBufferAtomics(Shader::Info& info, std::span<const u32> spv,
+                                           u32 start_unified, bool merge);
     [[nodiscard]] bool IsPipelineCacheDirty() const {
         return num_new_pipelines > 0;
     }
@@ -252,17 +261,70 @@ public:
     }
 
 private:
+    struct AsyncStageCapture {
+        bool active{};
+        bool needs_compile{};
+        bool is_new_program{};
+        bool frontend_done{true};
+        bool discover_srt_only{};
+        bool prescan_checked{};
+        u8 prescan_mrt_mask{};
+        bool prescan_maybe_writes_storage{};
+        bool prescan_has_fetch_shader{};
+        u32 prescan_fetch_sgpr_base{};
+        Shader::HwStage hw_stage{};
+        Shader::SwStage sw_stage{};
+        u64 pgm_hash{};
+        u32 out_slot{};
+        u64 perm_hash{};
+        u32 perm_idx{};
+        const Program* program{};
+        const Shader::PersistentSrtInfo* srt_info{};
+        vk::ShaderModule module{};
+        VAddr pgm_base{};
+        std::span<const u32> code_span{};
+        std::array<u32, Shader::NUM_USER_DATA_REGS> user_data_copy{};
+        Shader::RuntimeInfo runtime_info_copy{};
+        std::unique_ptr<Shader::StageCompileSession> session;
+        u64 fe_ns{};
+        bool has_candidates{};
+    };
+    struct AsyncPlan {
+        bool active{};
+        bool has_any_pending{};
+        bool has_new_program_stage{};
+        std::array<AsyncStageCapture, MaxShaderStages> stages{};
+    };
+
     bool RefreshGraphicsKey();
     bool RefreshGraphicsStages(bool track_hash_diff);
     bool ReuseGraphicsKey(u64 pipe_gen);
     bool RefreshComputeKey();
 
+    [[nodiscard]] bool IsDrawAsyncEligibleBeforeStages() const noexcept;
+    [[nodiscard]] bool IsDrawAsyncEligibleAfterStages() const noexcept;
+    void PublishCompletedJobs();
+    void DiscardAsyncJob(std::unique_ptr<AsyncGraphicsJob> job);
+    [[nodiscard]] u64 ComputeAsyncDedupKey(const AsyncPlan& plan) noexcept;
+    [[nodiscard]] const Program* CommitCompiledStage(u64 pgm_hash, Shader::Info&& compiled_info,
+                                                     Shader::StageSpecialization&& spec,
+                                                     vk::ShaderModule module,
+                                                     std::vector<u32>&& spv, u32& out_perm_idx,
+                                                     u64& out_perm_hash);
+    [[nodiscard]] const GraphicsPipeline* CreateGraphicsPipelineSync(u64 pipe_gen,
+                                                                   bool from_fallback = false);
+    [[nodiscard]] const GraphicsPipeline* HandleAsyncMiss(AsyncPlan& plan, u64 pipe_gen);
+    [[nodiscard]] const GraphicsPipeline* FallbackSyncFromPlan(AsyncPlan& plan, u64 pipe_gen);
+    void InitDeferredKnownStage(Shader::HwStage stage, Shader::SwStage l_stage,
+                                const Shader::ShaderParams& params,
+                                const Shader::RuntimeInfo& runtime_info, const Program* program,
+                                u32 out_slot, bool needs_compile, bool has_candidates);
+    void EnsureAsyncStageFrontend(AsyncStageCapture& st);
+
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
     std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::HwStage stage, size_t perm_idx,
                                                    std::string_view ext);
-    static void ScanCommutingBufferAtomics(Shader::Info& info, std::span<const u32> spv,
-                                           u32 start_unified, bool merge);
     static void MergeCommutingBufferTags(Shader::Info& dst, const Shader::Info& src);
     vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                    const std::span<const u32>& code, size_t perm_idx,
@@ -510,10 +572,108 @@ private:
     // (sig, sig2) permutation resolve in GetProgram; off means byte-identical legacy behavior.
     bool spec_fp_cache{};
 
+    struct ShaderProf {
+        bool enabled{};
+        bool dirty{};
+        bool in_init{};
+        u64 threshold_ns{};
+        std::chrono::steady_clock::time_point last_summary_tp{};
+
+        u64 cache_load_ns{};
+        size_t cache_init_bytes{};
+        u64 warmup_total_ns{};
+        u64 warmup_gfx_vk_ns{};
+        u64 warmup_cs_vk_ns{};
+        u32 warmup_gfx_pipes{};
+        u32 warmup_cs_pipes{};
+        u64 init_save_ns{};
+        size_t init_save_bytes{};
+
+        struct Lookup {
+            u32 compiled_stages{};
+            u32 compiled_mask{};
+            u64 tr_ns{};
+            u64 spv_ns{};
+            u64 mod_ns{};
+            u64 total_ns{};
+        } cur{};
+
+        u64 new_programs{};
+        u64 compiled_modules{};
+        u64 tr_total_ns{};
+        u64 tr_max_ns{};
+        u64 spv_total_ns{};
+        u64 spv_max_ns{};
+        u64 mod_total_ns{};
+        u64 mod_max_ns{};
+        u64 compile_total_ns{};
+        u64 compile_max_ns{};
+
+        u64 gfx_pipes{};
+        u64 gfx_total_ns{};
+        u64 gfx_vk_total_ns{};
+        u64 gfx_max_ns{};
+        u64 gfx_vk_max_ns{};
+
+        u64 cs_pipes{};
+        u64 cs_total_ns{};
+        u64 cs_vk_total_ns{};
+        u64 cs_max_ns{};
+        u64 cs_vk_max_ns{};
+
+        u64 hook_total_ns{};
+        u64 reg_total_ns{};
+
+        u64 saves{};
+        u64 save_vk_get_total_ns{};
+        u64 save_io_total_ns{};
+        u64 save_max_ns{};
+        size_t last_save_bytes{};
+
+        u64 async_enqueued{};
+        u64 async_dedup_skips{};
+        u64 async_sync_fallbacks{};
+        u64 async_sync_no_off{};
+        u64 async_sync_no_val{};
+        u64 async_sync_no_hs{};
+        u64 async_sync_no_cb{};
+        u64 async_fb_nocb{};
+        u64 async_fb_imgw{};
+        u64 async_fb_bufw{};
+        u64 async_jobs_done{};
+        u64 async_fe_total_ns{};
+        u64 async_fe_max_ns{};
+        u64 async_pub_total_ns{};
+        u64 async_pub_max_ns{};
+        u64 async_be_total_ns{};
+        u64 async_be_max_ns{};
+        u64 async_pipe_total_ns{};
+        u64 async_vk_total_ns{};
+        u64 async_vk_max_ns{};
+    } shader_prof{};
+
+    void RecordShaderCompileProf(u64 tr_ns, u64 spv_ns, u64 mod_ns, u64 total_ns,
+                                 Shader::SwStage stage);
+    void FinishPipelineProf(bool is_compute, u64 hash, u64 hook_ns, u64 pipe_ns, u64 vk_ns,
+                            u64 reg_ns, u32 active_stage_mask, bool built_pipeline);
+    void DumpShaderProfSummary(bool final_dump);
+
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,
                    std::vector<std::variant<GraphicsPipelineKey, ComputePipelineKey>>>
         module_related_pipelines;
+
+    bool async_shaders_{};
+    bool async_pipeline_save_{};
+    u64 async_generation_{0};
+    AsyncPlan* active_async_plan_{};
+    bool async_probe_only_{false};
+    bool async_probe_missed_{false};
+    tsl::robin_set<u64> in_flight_jobs_{};
+    tsl::robin_map<u64, Shader::PersistentSrtInfo> srt_cache_{};
+    tsl::robin_map<u64, Shader::FrontendPrescan> prescan_cache_{};
+    std::array<Shader::Info, MaxShaderStages> deferred_stub_infos_{};
+    std::unique_ptr<AsyncCompiler> async_compiler;
 };
 
 } // namespace Vulkan

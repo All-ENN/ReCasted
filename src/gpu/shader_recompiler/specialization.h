@@ -127,20 +127,29 @@ struct StageSpecialization {
         fetch_shader_data.instance_offset_sgpr = -1;
         if (info_.sw_stage == SwStage::Vertex && Gcn::ParseFetchShader(info_, fetch_shader_data)) {
             // Specialize shader on VS input number types to follow spec.
-            ForEachSharp(vs_attribs, fetch_shader_data.attributes,
-                         [this](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
-                             using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
-                             if (const auto step_rate = desc.GetStepRate();
-                                 step_rate != InstanceIdType::None) {
-                                 spec.divisor = step_rate == InstanceIdType::OverStepRate0
-                                                    ? runtime_info.sw.vs.step_rate_0
-                                                    : (step_rate == InstanceIdType::OverStepRate1
-                                                           ? runtime_info.sw.vs.step_rate_1
-                                                           : 1);
-                             }
-                             spec.num_class = AmdGpu::GetNumberClass(sharp.GetNumberFmt());
-                             spec.dst_select = sharp.DstSelect();
-                         });
+            const auto add_attrib = [&](const Shader::Gcn::VertexAttribute& desc,
+                                        const AmdGpu::Buffer& sharp) {
+                auto& spec = vs_attribs.emplace_back();
+                if (!sharp) {
+                    return;
+                }
+                using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
+                if (const auto step_rate = desc.GetStepRate(); step_rate != InstanceIdType::None) {
+                    spec.divisor = step_rate == InstanceIdType::OverStepRate0
+                                       ? runtime_info.sw.vs.step_rate_0
+                                       : (step_rate == InstanceIdType::OverStepRate1
+                                              ? runtime_info.sw.vs.step_rate_1
+                                              : 1);
+                }
+                spec.num_class = AmdGpu::GetNumberClass(sharp.GetNumberFmt());
+                spec.dst_select = sharp.DstSelect();
+            };
+            for (u32 i = 0; i < fetch_shader_data.attributes.size(); ++i) {
+                const auto& desc = fetch_shader_data.attributes[i];
+                const auto sharp =
+                    info_.fetch_snapshot ? info_.fetch_snapshot->sharps[i] : desc.GetSharp(info_);
+                add_attrib(desc, sharp);
+            }
         }
         u32 binding{};
         ForEachSharp(binding, buffers, info->buffers,

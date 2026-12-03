@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <mutex>
 #include <unordered_map>
 #include <boost/container/flat_map.hpp>
 #include <queue>
@@ -28,14 +30,18 @@
 using namespace Xbyak::util;
 
 static Xbyak::CodeGenerator g_srt_codegen(32_MB);
-static const u8* g_srt_codegen_start = nullptr;
+static std::mutex g_srt_codegen_mutex;
+static std::atomic<const u8*> g_srt_codegen_start{nullptr};
+static std::atomic<const u8*> g_srt_codegen_end{nullptr};
 
 namespace Shader {
 
 PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
+    std::scoped_lock lock{g_srt_codegen_mutex};
     const auto func_addr = (PFN_SrtWalker)g_srt_codegen.getCurr();
     g_srt_codegen.db(ptr, size);
     g_srt_codegen.ready();
+    g_srt_codegen_end.store(g_srt_codegen.getCurr(), std::memory_order_release);
     return func_addr;
 }
 
@@ -70,10 +76,10 @@ static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t code
 
 static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
     // Only handle if the fault address is within the SRT code range
-    const u8* code_start = g_srt_codegen_start;
-    const u8* code_end = code_start + g_srt_codegen.getSize();
+    const u8* code_start = g_srt_codegen_start.load(std::memory_order_acquire);
+    const u8* code_end = g_srt_codegen_end.load(std::memory_order_acquire);
     const void* code = Common::GetRip(context);
-    if (code < code_start || code >= code_end) {
+    if (!code_start || code < code_start || code >= code_end) {
         return false; // Not in SRT code range
     }
 
@@ -124,6 +130,7 @@ using namespace Shader;
 
 struct PassInfo {
     struct PointerListCompare {
+        const std::unordered_map<const IR::Block*, u32>* block_order{};
         bool operator()(const IR::Value& a, const IR::Value& b) const {
             // Keep order with the following criteria:
             // 1. If immediate, sort by immediate value
@@ -137,7 +144,14 @@ struct PassInfo {
                 auto a_block = a_inst->GetParent();
                 auto b_block = b_inst->GetParent();
                 if (a_block != b_block) {
-                    return a_block < b_block; // Sort by block address
+                    if (block_order) {
+                        const auto it_a = block_order->find(a_block);
+                        const auto it_b = block_order->find(b_block);
+                        if (it_a != block_order->end() && it_b != block_order->end()) {
+                            return it_a->second < it_b->second;
+                        }
+                    }
+                    return a_block < b_block; // Fallback sort by block address
                 }
 
                 auto it = a_block->Instructions().iterator_to(*a_inst);
@@ -158,6 +172,7 @@ struct PassInfo {
     using PtrUserList =
         boost::container::flat_map<IR::Value, Shader::IR::Inst*, PointerListCompare>;
 
+    std::unordered_map<const IR::Block*, u32> block_order;
     Optimization::SrtGvnTable gvn_table;
     // keys are GetUserData, ReadConst or ReadConstBuffer instructions that are used as pointers
     std::unordered_map<IR::Inst*, PtrUserList> pointer_uses;
@@ -634,38 +649,43 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
 }
 
 static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
-    Xbyak::CodeGenerator& c = g_srt_codegen;
-
     if (pass_info.srt_roots.empty()) {
         return;
     }
 
-    // Register the signal handler for SRT walker, if not already registered
-    if (g_srt_codegen_start == nullptr) {
-        g_srt_codegen_start = c.getCurr();
-        auto* signals = Core::Signals::Instance();
-        // Call after the memory invalidation handler
-        constexpr u32 priority = 1;
-        signals->RegisterAccessViolationHandler(SrtWalkerSignalHandler, priority);
+    const u8* dump_ptr = nullptr;
+    {
+        std::scoped_lock lock{g_srt_codegen_mutex};
+        Xbyak::CodeGenerator& c = g_srt_codegen;
+
+        // Register the signal handler for SRT walker, if not already registered
+        if (g_srt_codegen_start.load(std::memory_order_relaxed) == nullptr) {
+            g_srt_codegen_start.store(c.getCurr(), std::memory_order_release);
+            auto* signals = Core::Signals::Instance();
+            // Call after the memory invalidation handler
+            constexpr u32 priority = 1;
+            signals->RegisterAccessViolationHandler(SrtWalkerSignalHandler, priority);
+        }
+
+        info.srt_info.walker_func = c.getCurr<PFN_SrtWalker>();
+        pass_info.dst_off_dw = NUM_USER_DATA_REGS;
+        ASSERT(pass_info.dst_off_dw == info.srt_info.flattened_bufsize_dw);
+
+        for (const auto& [sgpr_base, root] : pass_info.srt_roots) {
+            VisitPointer(IR::Value(static_cast<u32>(sgpr_base)), root, pass_info, c);
+        }
+
+        c.ret();
+        c.ready();
+        g_srt_codegen_end.store(c.getCurr(), std::memory_order_release);
+
+        info.srt_info.walker_func_size =
+            c.getCurr() - reinterpret_cast<const u8*>(info.srt_info.walker_func);
+        dump_ptr = reinterpret_cast<const u8*>(info.srt_info.walker_func);
     }
-
-    info.srt_info.walker_func = c.getCurr<PFN_SrtWalker>();
-    pass_info.dst_off_dw = NUM_USER_DATA_REGS;
-    ASSERT(pass_info.dst_off_dw == info.srt_info.flattened_bufsize_dw);
-
-    for (const auto& [sgpr_base, root] : pass_info.srt_roots) {
-        VisitPointer(IR::Value(static_cast<u32>(sgpr_base)), root, pass_info, c);
-    }
-
-    c.ret();
-    c.ready();
-
-    info.srt_info.walker_func_size =
-        c.getCurr() - reinterpret_cast<const u8*>(info.srt_info.walker_func);
 
     if (EmulatorSettings.IsDumpShaders()) {
-        DumpSrtProgram(info, reinterpret_cast<const u8*>(info.srt_info.walker_func),
-                       info.srt_info.walker_func_size);
+        DumpSrtProgram(info, dump_ptr, info.srt_info.walker_func_size);
     }
 
     info.srt_info.flattened_bufsize_dw = pass_info.dst_off_dw;
@@ -746,6 +766,10 @@ void SimplifyReadConstAddressAdd(IR::Inst& inst) {
 void FlattenExtendedUserdataPass(IR::Program& program) {
     auto& post_order = program.post_order_blocks;
     PassInfo pass_info;
+    u32 block_idx = 0;
+    for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+        pass_info.block_order.emplace(*it, block_idx++);
+    }
 
     // traverse at end and assign offsets to duplicate readconsts, using
     // vn_to_inst as the source
@@ -835,7 +859,8 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
         IR::Inst* ptr_lo = base->Arg(0).Inst();
         ptr_lo = pass_info.DeduplicateInstruction(ptr_lo);
 
-        auto ptr_uses_kv = pass_info.pointer_uses.try_emplace(ptr_lo, PassInfo::PtrUserList{});
+        auto ptr_uses_kv = pass_info.pointer_uses.try_emplace(
+            ptr_lo, PassInfo::PtrUserList{PassInfo::PointerListCompare{&pass_info.block_order}});
         PassInfo::PtrUserList& user_list = ptr_uses_kv.first->second;
 
         user_list[inst->Arg(1)] = inst;
@@ -855,6 +880,17 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
         SetFlatbufOffset(readconst, GetFlatbufOffset(original));
     }
 
+    if (program.info.skip_srt_refresh && program.info.srt_info.walker_func != nullptr) {
+        return;
+    }
+    if (!program.info.pre_flattened_ud.empty()) {
+        ASSERT_MSG(program.info.pre_flattened_ud.size() == program.info.srt_info.flattened_bufsize_dw,
+                   "Pre-flattened SRT buffer size mismatch ({} != {})",
+                   program.info.pre_flattened_ud.size(), program.info.srt_info.flattened_bufsize_dw);
+        program.info.flattened_ud_buf = std::move(program.info.pre_flattened_ud);
+        program.info.flat_ud = program.info.flattened_ud_buf.data();
+        return;
+    }
     program.info.RefreshFlatBuf();
 }
 

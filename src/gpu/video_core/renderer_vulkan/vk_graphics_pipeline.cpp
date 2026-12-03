@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 #include <boost/container/small_vector.hpp>
 
@@ -399,8 +400,12 @@ GraphicsPipeline::GraphicsPipeline(
         .layout = pipeline_layout,
     };
 
+    const auto vk_t0 = std::chrono::steady_clock::now();
     auto [pipeline_result, pipe] =
         device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+    vk_create_ns = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - vk_t0)
+            .count());
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
@@ -418,6 +423,13 @@ void GraphicsPipeline::GetVertexInputs(
         return;
     }
     const auto& vs_info = GetStage(Shader::SwStage::Vertex);
+    if (vs_info.fetch_snapshot) {
+        GetVertexInputs(attributes, bindings, divisors,
+                        std::span<const AmdGpu::Buffer>{vs_info.fetch_snapshot->sharps.data(),
+                                                        vs_info.fetch_snapshot->sharps.size()},
+                        step_rate_0, step_rate_1);
+        return;
+    }
     for (const auto& attrib : fetch_shader.attributes) {
         guest_buffers.emplace_back(attrib.GetSharp(vs_info));
     }
@@ -491,10 +503,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading, std::string_view debu
             continue;
         }
         const auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
-        for (const auto& buffer : stage->buffers) {
-            const auto sharp =
-                preloading ? AmdGpu::Buffer{}
-                           : buffer.GetSharp(*stage); // See for the comment in compute PL creation
+        for ([[maybe_unused]] const auto& buffer : stage->buffers) {
             bindings.push_back({
                 .binding = binding++,
                 .descriptorType = vk::DescriptorType::eStorageBuffer,

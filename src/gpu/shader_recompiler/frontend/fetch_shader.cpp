@@ -79,6 +79,10 @@ bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data)
     if (!info.has_fetch_shader) {
         return false;
     }
+    if (info.fetch_snapshot) {
+        out_fetch_data = info.fetch_snapshot->data;
+        return true;
+    }
 
     const auto* code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
     // Heap backed: only the pointer lives in thread-local storage, since fetch
@@ -193,6 +197,21 @@ bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data)
         entry.words.clear();
     }
     return true;
+}
+
+void CaptureFetchSnapshot(Shader::Info& info) {
+    if (!info.has_fetch_shader || info.fetch_snapshot) {
+        return;
+    }
+    auto snap = std::make_shared<FetchSnapshot>();
+    if (!ParseFetchShader(info, snap->data)) {
+        return;
+    }
+    snap->sharps.reserve(snap->data.attributes.size());
+    for (const auto& attrib : snap->data.attributes) {
+        snap->sharps.emplace_back(attrib.GetSharp(info));
+    }
+    info.fetch_snapshot = std::move(snap);
 }
 
 } // namespace Shader::Gcn

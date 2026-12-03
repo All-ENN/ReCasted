@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -86,6 +87,7 @@ public:
                     vk::DescriptorSetLayoutCreateFlags flags,
                     const vk::PushConstantRange& push_constants, std::string_view debug_name);
     size_t NumLayouts() const noexcept {
+        std::scoped_lock lock{mutex};
         return layouts.size();
     }
 
@@ -95,6 +97,7 @@ private:
         vk::UniquePipelineLayout pipeline;
     };
     const Instance& instance;
+    mutable std::mutex mutex;
     tsl::robin_map<std::string, Entry> layouts;
 };
 

@@ -66,8 +66,14 @@ struct FetchShaderData {
     bool Deserialize(Serialization::Archive& buffer);
 };
 
+struct FetchSnapshot {
+    FetchShaderData data{};
+    SmallVector<AmdGpu::Buffer, 16> sharps{};
+};
+
 const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base);
 
 bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data);
+void CaptureFetchSnapshot(Shader::Info& info);
 
 } // namespace Shader::Gcn
