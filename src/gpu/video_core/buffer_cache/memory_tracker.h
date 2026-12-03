@@ -4,10 +4,12 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <vector>
 
 #include "common/types.h"
+#include "core/memory.h"
 #include "video_core/buffer_cache/region_manager.h"
 
 namespace VideoCore {
@@ -30,12 +32,32 @@ public:
         }
         const u64 page_offset = cpu_addr & HIGHER_PAGE_MASK;
         if (size <= HIGHER_PAGE_SIZE - page_offset) [[likely]] {
-            auto* region = top_tier[cpu_addr >> HIGHER_PAGE_BITS];
+            auto* region = GetRegionFast(cpu_addr >> HIGHER_PAGE_BITS);
             return region && region->template IsRegionModified<Type::GPU>(page_offset, size);
         }
         return IteratePages(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
             return manager->template IsRegionModified<Type::GPU>(offset, size);
         });
+    }
+
+    /// Returns true only when every page in [cpu_addr, cpu_addr + size) is GPU modified.
+    bool IsRegionFullyGpuModified(VAddr cpu_addr, u64 size) noexcept {
+        if (size == 0) [[unlikely]] {
+            return false;
+        }
+        u64 page_index = cpu_addr >> HIGHER_PAGE_BITS;
+        u64 page_offset = cpu_addr & HIGHER_PAGE_MASK;
+        while (size > 0) {
+            const u64 amount = std::min(HIGHER_PAGE_SIZE - page_offset, size);
+            auto* region = GetRegionFast(page_index);
+            if (!region || !region->template IsRegionFullyModified<Type::GPU>(page_offset, amount)) {
+                return false;
+            }
+            ++page_index;
+            page_offset = 0;
+            size -= amount;
+        }
+        return true;
     }
 
     /// Returns true if a region has been modified from the CPU
@@ -52,7 +74,7 @@ public:
         u64 page_offset = cpu_addr & HIGHER_PAGE_MASK;
         while (size > 0) {
             const u64 amount = std::min(HIGHER_PAGE_SIZE - page_offset, size);
-            auto* region = top_tier[page_index];
+            auto* region = GetRegionFast(page_index);
             if (!region || region->template IsRegionModified<Type::CPU>(page_offset, amount)) {
                 return false;
             }
@@ -63,10 +85,38 @@ public:
         return true;
     }
 
+    /// Lock-free variant safe to call from CP-Front concurrently with CacheThread/faults.
+    bool IsUploadCleanLockFree(VAddr cpu_addr, u64 size) noexcept {
+        if (readbacks_mode == GpuReadbacksMode::Disabled || size == 0) {
+            return false;
+        }
+        u64 page_index = cpu_addr >> HIGHER_PAGE_BITS;
+        u64 page_offset = cpu_addr & HIGHER_PAGE_MASK;
+        while (size > 0) {
+            const u64 amount = std::min(HIGHER_PAGE_SIZE - page_offset, size);
+            auto* region =
+                std::atomic_ref<RegionManager*>(top_tier[page_index]).load(std::memory_order_acquire);
+            if (!region || region->IsRegionCpuModifiedLockFree(page_offset, amount)) {
+                return false;
+            }
+            ++page_index;
+            page_offset = 0;
+            size -= amount;
+        }
+        return true;
+    }
+
     /// Mark region as modified from the host GPU without uploading it again
     void MarkRegionAsGpuModified(VAddr cpu_addr, u64 size) noexcept {
         IteratePages<true>(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
             manager->template ChangeRegionState<StateOp::None, StateOp::Set>(offset, size);
+        });
+    }
+
+    /// Mark region as GPU-modified and arm targeted CPU read protection even in Relaxed mode.
+    void MarkRegionAsGpuReadWatch(VAddr cpu_addr, u64 size) noexcept {
+        IteratePages<true>(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
+            manager->MarkReadWatch(offset, size);
         });
     }
 
@@ -89,14 +139,21 @@ public:
 
     /// Unmarks a range of one region as GPU modified and returns true if no GPU write was marked
     /// in it since GpuWriteSeq returned write_seq.
-    bool TryUnmarkRegionAsGpuModified(VAddr cpu_addr, u64 size, u64 write_seq) noexcept {
+    bool TryUnmarkRegionAsGpuModified(VAddr cpu_addr, u64 size, u64 write_seq,
+                                      bool mark_cpu = false) noexcept {
         auto* manager = top_tier[cpu_addr >> HIGHER_PAGE_BITS];
         const u64 offset = cpu_addr & HIGHER_PAGE_MASK;
         const auto bounds = manager->GetBounds(offset, size);
         manager->Lock(bounds);
         const bool unwritten = manager->GpuWriteSeq(offset, size) == write_seq;
         if (unwritten) {
-            manager->template ChangeRegionState<StateOp::None, StateOp::Clear, false>(offset, size);
+            if (mark_cpu) {
+                manager->template ChangeRegionState<StateOp::Set, StateOp::Clear, false>(offset,
+                                                                                        size);
+            } else {
+                manager->template ChangeRegionState<StateOp::None, StateOp::Clear, false>(offset,
+                                                                                         size);
+            }
         }
         manager->Unlock(bounds);
         return unwritten;
@@ -211,7 +268,8 @@ private:
         auto* new_manager = free_managers.back();
         new_manager->SetCpuAddress(base_cpu_addr);
         free_managers.pop_back();
-        top_tier[page_index] = new_manager;
+        std::atomic_ref<RegionManager*>(top_tier[page_index])
+            .store(new_manager, std::memory_order_release);
         return new_manager;
     }
 
@@ -220,6 +278,28 @@ private:
     std::deque<std::array<RegionManager, MANAGER_POOL_SIZE>> manager_pool;
     std::vector<RegionManager*> free_managers;
     std::array<RegionManager*, NUM_HIGH_PAGES> top_tier{};
+    static constexpr size_t kTopTierCacheSize = 256;
+    struct TopTierCacheEntry {
+        u64 page_index{~u64{0}};
+        RegionManager* region{nullptr};
+    };
+    std::array<TopTierCacheEntry, kTopTierCacheSize> top_tier_gpu_cache_{};
+
+    RegionManager* GetRegionFast(u64 page_index) noexcept {
+        if (Core::MemoryManager::OnCacheThreadFast()) [[likely]] {
+            auto& entry = top_tier_gpu_cache_[page_index & (kTopTierCacheSize - 1)];
+            if (entry.page_index == page_index) [[likely]] {
+                return entry.region;
+            }
+            RegionManager* const region = top_tier[page_index];
+            if (region) [[likely]] {
+                entry.page_index = page_index;
+                entry.region = region;
+            }
+            return region;
+        }
+        return top_tier[page_index];
+    }
 };
 
 } // namespace VideoCore

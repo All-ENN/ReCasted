@@ -51,13 +51,23 @@ public:
         return untracked_buffer;
     }
 
+    void SetFrontStreamBuffer(const VideoCore::Buffer* buffer) {
+        front_untracked_buffer = buffer;
+    }
+
+    const VideoCore::Buffer* GetFrontStreamBuffer() const noexcept {
+        return front_untracked_buffer;
+    }
+
     static constexpr size_t kTexelAliasShift = 18;
     static constexpr size_t kTexelAliasBuckets = 1024;
     static constexpr size_t kTexelSuperShift = 25;
     static constexpr size_t kTexelSuperBuckets = 256;
-    void SetTexelAliasBuckets(std::atomic<u32>* buckets, std::atomic<u32>* super_buckets) noexcept {
+    void SetTexelAliasBuckets(std::atomic<u32>* buckets, std::atomic<u32>* super_buckets,
+                              std::atomic<u32>* global_epoch) noexcept {
         texel_alias_buckets_ = buckets;
         texel_super_buckets_ = super_buckets;
+        texel_global_epoch_ = global_epoch;
     }
 
     /// stream_barrier_skip telemetry: accesses of the untracked buffer left unrecorded.
@@ -100,12 +110,14 @@ public:
     void SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing = true);
 
     void AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
-                      vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access);
+                      vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+                      u32 atomic_tag = 0);
 
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access, vk::PipelineStageFlags2 dst_stage,
-                          vk::AccessFlags2 dst_access) {
-        if (size == 0 || handle == untracked_buffer) {
+                          vk::AccessFlags2 dst_access, u32 atomic_tag = 0) {
+        if (size == 0 || handle == untracked_buffer || handle == front_untracked_buffer ||
+            (!check_read_access && handle->is_stream_buffer)) {
             return false;
         }
         if (handle->rt_bar_gen != rt_bar_gen_) [[unlikely]] {
@@ -117,7 +129,8 @@ public:
         if (active_write_spans_ == 0 && (!check_read_access || active_read_resources_ == 0)) {
             return false;
         }
-        return IsBufferAccessedSlow(handle, offset, size, check_read_access, dst_stage, dst_access);
+        return IsBufferAccessedSlow(handle, offset, size, check_read_access, dst_stage, dst_access,
+                                    atomic_tag);
     }
 
     /// Barriers any unconsumed GPU buffer writes for shaders reading via BDA (uses_dma).
@@ -137,6 +150,7 @@ private:
         vk::AccessFlags2 src_access{};
         vk::PipelineStageFlags2 vis_stage{};
         vk::AccessFlags2 vis_access{};
+        u32 atomic_tag{};
     };
 
     struct PendingBufferBarrier {
@@ -168,11 +182,12 @@ private:
     BufferBarriers* FindResource(const VideoCore::Buffer* handle);
     bool IsBufferAccessedSlow(const VideoCore::Buffer* handle, u64 offset, u64 size,
                               bool check_read_access, vk::PipelineStageFlags2 dst_stage,
-                              vk::AccessFlags2 dst_access);
+                              vk::AccessFlags2 dst_access, u32 atomic_tag);
     void MakeCurrent(const VideoCore::Buffer* handle);
     void AddPendingBarrier(const PendingBufferBarrier& barrier);
     void ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_new_write,
-                           vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);
+                           vk::PipelineStageFlags2 stage, vk::AccessFlags2 access,
+                           u32 atomic_tag = 0);
     void FinishImageGpuUpdate(VideoCore::Image* dst, VideoCore::ImageFlagBits add_flags,
                               bool lock_mutex = false);
 
@@ -197,9 +212,11 @@ private:
     u64 barrier_adds{};
     u64 barrier_skips{};
     const VideoCore::Buffer* untracked_buffer{};
+    const VideoCore::Buffer* front_untracked_buffer{};
     u64 untracked_skips{};
     std::atomic<u32>* texel_alias_buckets_{nullptr};
     std::atomic<u32>* texel_super_buckets_{nullptr};
+    std::atomic<u32>* texel_global_epoch_{nullptr};
 };
 
 } // namespace Vulkan

@@ -379,20 +379,74 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    static constexpr std::array queue_priorities = {1.0f};
-    const vk::DeviceQueueCreateInfo queue_info = {
-        .queueFamilyIndex = queue_family_index,
-        .queueCount = static_cast<u32>(queue_priorities.size()),
-        .pQueuePriorities = queue_priorities.data(),
-    };
+    async_copy_queue_family_index = queue_family_index;
+    has_distinct_async_copy_family = false;
+    bool async_copy_queue_enabled = false;
+    u32 async_copy_queue_index = 0;
+
+    static constexpr std::array gfx_priority_single = {1.0f};
+    static constexpr std::array gfx_priority_dual = {1.0f, 0.5f};
+    static constexpr std::array transfer_priority = {1.0f};
+
+    std::optional<u32> pure_transfer;
+    std::optional<u32> compute_transfer;
+    for (std::size_t i = 0; i < family_properties.size(); i++) {
+        const u32 index = static_cast<u32>(i);
+        if (index == queue_family_index || family_properties[i].queueCount == 0) {
+            continue;
+        }
+        const auto flags = family_properties[i].queueFlags;
+        if (!(flags & vk::QueueFlagBits::eTransfer) || (flags & vk::QueueFlagBits::eGraphics)) {
+            continue;
+        }
+        if (!(flags & vk::QueueFlagBits::eCompute)) {
+            if (!pure_transfer) {
+                pure_transfer = index;
+            }
+        } else if (!compute_transfer) {
+            compute_transfer = index;
+        }
+    }
+
+    std::vector<vk::DeviceQueueCreateInfo> queue_infos;
+    if (const auto chosen = pure_transfer ? pure_transfer : compute_transfer) {
+        queue_infos.push_back(vk::DeviceQueueCreateInfo{
+            .queueFamilyIndex = queue_family_index,
+            .queueCount = static_cast<u32>(gfx_priority_single.size()),
+            .pQueuePriorities = gfx_priority_single.data(),
+        });
+        async_copy_queue_family_index = *chosen;
+        has_distinct_async_copy_family = true;
+        async_copy_queue_enabled = true;
+        async_copy_queue_index = 0;
+        queue_infos.push_back(vk::DeviceQueueCreateInfo{
+            .queueFamilyIndex = async_copy_queue_family_index,
+            .queueCount = static_cast<u32>(transfer_priority.size()),
+            .pQueuePriorities = transfer_priority.data(),
+        });
+    } else if (family_properties[queue_family_index].queueCount >= 2) {
+        queue_infos.push_back(vk::DeviceQueueCreateInfo{
+            .queueFamilyIndex = queue_family_index,
+            .queueCount = static_cast<u32>(gfx_priority_dual.size()),
+            .pQueuePriorities = gfx_priority_dual.data(),
+        });
+        async_copy_queue_enabled = true;
+        async_copy_queue_index = 1;
+    } else {
+        queue_infos.push_back(vk::DeviceQueueCreateInfo{
+            .queueFamilyIndex = queue_family_index,
+            .queueCount = static_cast<u32>(gfx_priority_single.size()),
+            .pQueuePriorities = gfx_priority_single.data(),
+        });
+    }
 
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
-            .queueCreateInfoCount = 1u,
-            .pQueueCreateInfos = &queue_info,
+            .queueCreateInfoCount = static_cast<u32>(queue_infos.size()),
+            .pQueueCreateInfos = queue_infos.data(),
             .enabledExtensionCount = static_cast<u32>(enabled_extensions.size()),
             .ppEnabledExtensionNames = enabled_extensions.data(),
         },
@@ -598,6 +652,14 @@ bool Instance::CreateDevice() {
 
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
+    if (async_copy_queue_enabled) {
+        async_copy_queue = device->getQueue(async_copy_queue_family_index, async_copy_queue_index);
+        LOG_INFO(Render_Vulkan,
+                 "Vulkan async copy queue: gfx_family={}, copy_family={}, queue_index={}, "
+                 "distinct={}",
+                 queue_family_index, async_copy_queue_family_index, async_copy_queue_index,
+                 has_distinct_async_copy_family);
+    }
 
     if (calibrated_timestamps) {
         const auto [time_domains_result, time_domains] =

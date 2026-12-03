@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -13,9 +14,11 @@
 #include "common/enum.h"
 #include "common/interval_set.h"
 #include "common/types.h"
+#include "common/unique_function.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
+#include "video_core/buffer_cache/subpage_watch.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 #include "video_core/texture_cache/image.h"
 
@@ -28,6 +31,7 @@ class MemoryManager;
 }
 
 namespace Vulkan {
+class CommandPool;
 class GraphicsPipeline;
 struct SubmitInfo;
 class Runtime;
@@ -48,6 +52,7 @@ enum class ObtainBufferFlags {
     IsTexelBuffer = 1 << 1,
     IgnoreStreamBuffer = 1 << 2,
     InvalidateTextureCache = 1 << 3,
+    ReadbackWatch = 1 << 4,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ObtainBufferFlags)
 
@@ -89,6 +94,29 @@ public:
         return stream_buffer;
     }
 
+    [[nodiscard]] u64 GetStreamThreshold() const noexcept {
+        return stream_threshold;
+    }
+
+    struct CacheCommandSink {
+        void* ctx{};
+        bool (*on_thread)(void* ctx){};
+        void (*send_sync)(void* ctx, Common::UniqueFunction<void> fn){};
+        void (*send_async)(void* ctx, Common::UniqueFunction<void> fn){};
+    };
+
+    void SetCacheCommandSink(CacheCommandSink sink) noexcept {
+        cache_cmd_sink_ = sink;
+    }
+
+private:
+    CacheCommandSink cache_cmd_sink_{};
+    bool OnCacheThread() const noexcept;
+    void SendCacheCommandSync(Common::UniqueFunction<void> fn) const;
+    void SendCacheCommandAsync(Common::UniqueFunction<void> fn) const;
+
+public:
+
     /// Returns minimum granularity of a sparse memory bind.
     u32 GetSparsePageShift() const noexcept {
         return block_shift;
@@ -122,7 +150,7 @@ public:
     /// Variant of ObtainBuffer that consumes a pre-resolved backing pointer for stream copies.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferResolved(
         VAddr device_addr, u32 size, const void* resolved_backing,
-        ObtainBufferFlags flags = ObtainBufferFlags::None);
+        ObtainBufferFlags flags = ObtainBufferFlags::None, bool* out_fast_clean = nullptr);
 
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
@@ -133,8 +161,42 @@ public:
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
 
+    /// Return true only when every page in `[addr, addr + size)` is modified from the GPU
+    [[nodiscard]] bool IsRegionFullyGpuModified(VAddr addr, u64 size) noexcept;
+
+    /// True when no page in `[addr, addr + size)` has a pending CPU upload.
+    [[nodiscard]] bool IsUploadClean(VAddr addr, u64 size) noexcept;
+
+    /// Thread-safe variant of `IsUploadClean` safe to call concurrently from CP-Front.
+    [[nodiscard]] bool IsUploadCleanLockFree(VAddr addr, u64 size) noexcept;
+
+    /// Lock-free query of clean bucket mutation epoch for `[addr, addr + size)`.
+    [[nodiscard]] u64 QueryCleanEpochPublic(VAddr addr, u64 size) const noexcept {
+        return QueryCleanEpoch(addr, size);
+    }
+
+    /// Returns global clean and texel alias epochs used by `ObtainBufferImpl`'s fast path.
+    [[nodiscard]] std::pair<u64, u32> ReadCleanFastEpochs() const noexcept;
+
+    /// Invalidates any cached large `0xc52f5136` slice copies overlapping `[addr, addr + size)`.
+    /// Must only be called on the command-recording thread.
+    void InvalidateC52fDedupRange(VAddr addr, u64 size) noexcept;
+
+    /// Returns true if a large non-overlapping `0xc52f5136` linear copy `(src -> dst, size)`
+    /// matches a previously executed copy whose source and destination have not been mutated.
+    /// Must only be called on the command-recording thread.
+    [[nodiscard]] bool TrySkipC52fDedup(VAddr src, VAddr dst, u64 size, bool verify_hash = false,
+                                        u8* out_miss = nullptr,
+                                        bool* out_hash_checked = nullptr) noexcept;
+
+    /// Records a completed large non-overlapping `0xc52f5136` linear copy `(src -> dst, size)`
+    /// for subsequent redundancy skipping. Must only be called on the command-recording thread.
+    void RecordC52fDedup(VAddr src, VAddr dst, u64 size, bool compute_hash = false) noexcept;
+
     /// Mark region as modified from the GPU
     void MarkRegionAsGpuModified(VAddr addr, size_t size);
+
+    static constexpr u64 kReadbackWatchMaxBytes = 64_KB;
 
     /// Synchronizes all buffers needed for DMA.
     void SynchronizeDmaBuffers();
@@ -157,6 +219,28 @@ public:
     }
     void SetObtainProfile(CpFrameProfile* prof) noexcept {
         obtain_prof_ = prof;
+    }
+    void SetWriteSourceDebug(u8 kind, u64 hash) noexcept {
+        cur_write_kind_ = kind;
+        cur_write_hash_ = hash;
+    }
+    /// Performs an HLE CPU write directly to backing memory when destination pages are CPU-owned.
+    bool TryHleCpuWrite(VAddr dst_addr, const void* src_ptr, u64 size);
+    bool ConsumePendingReadbackWatchFlush() noexcept {
+        return std::exchange(pending_readback_watch_flush_, false);
+    }
+    [[nodiscard]] std::pair<VAddr, u64> PeekReadbackWatchTarget() const noexcept {
+        return {last_rbw_addr_, last_rbw_size_};
+    }
+    [[nodiscard]] bool IsReadbackSubpageEnabled() const noexcept {
+        return readback_subpage_enabled_;
+    }
+    [[nodiscard]] bool HasSubpageWatch(VAddr page_addr) const noexcept {
+        return subpage_watch_.HasPage(page_addr);
+    }
+    [[nodiscard]] SubpageWatchTable::QueryResult QuerySubpageDisjointRead(
+        VAddr addr, u64 size, VAddr fault_page) noexcept {
+        return subpage_watch_.QueryDisjointRead(addr, size, fault_page);
     }
 
 private:
@@ -197,15 +281,38 @@ private:
     /// Records and submits the download of a readback window. Runs on the GPU thread.
     void RecordReadback(Readback& job);
 
+    /// Snapshots per-256KB-word GPU write sequences when a readback spans multiple tracker words.
+    void CaptureWatchWordSeqs(Readback& job, u64 win_size) noexcept;
+
     /// Writes a signaled readback to guest memory and unmarks its window if no GPU write was
-    /// marked in it since the copy.
-    void FinishReadback(const Readback& job);
+    /// marked in it since the copy. Returns true if the window was unmarked.
+    bool FinishReadback(const Readback& job);
+
+    /// True when a list of readback windows overlaps [addr, addr + size). Requires readback_mutex.
+    bool IsWindowListPending(const std::vector<VAddr>& windows, VAddr addr, u64 size) const;
 
     /// True when a pending readback window overlaps the range. Requires readback_mutex.
     bool IsReadbackPending(VAddr addr, u64 size) const;
 
     /// Merges the vetoed readback ranges back into gpu_modified_ranges. Requires readback_mutex.
     void MergeReadbackReturns();
+
+    [[nodiscard]] bool HasPendingBindFor(const Buffer* arena) const noexcept;
+    void SubmitAsyncCopyJob(Readback& job);
+    void RecordGpuWriteTick(VAddr addr, u64 size, u64 tick) noexcept;
+    [[nodiscard]] u64 QueryMaxGpuWriteTick(VAddr addr, u64 size) const noexcept;
+    void FenceAsyncReadbacksForGpuWrite(VAddr addr, u64 size);
+    void NoteGpuBufferWrite(VAddr addr, u64 size);
+    void ArmSubpageReadWatch(VAddr device_addr, u64 size);
+
+    struct GpuWriteSourceInfo {
+        u64 hash{0};
+        u64 addr{0};
+        u64 size{0};
+        u64 tick{0};
+        u8 kind{0};
+    };
+    [[nodiscard]] GpuWriteSourceInfo QueryLatestWriteSource(VAddr addr, u64 size) const noexcept;
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer, u64* uploaded_bytes = nullptr);
@@ -218,7 +325,8 @@ private:
 
     std::pair<const Buffer*, u64> ObtainBufferImpl(VAddr device_addr, u32 size,
                                                    const void* resolved_backing,
-                                                   ObtainBufferFlags flags);
+                                                   ObtainBufferFlags flags,
+                                                   bool* out_fast_clean = nullptr);
 
     struct CleanArenaEntry {
         VAddr addr{0};
@@ -227,15 +335,67 @@ private:
         u64 offset{0};
         u32 size{0};
         u32 texel_epoch{0};
+        u32 fast_gen{0};
     };
     static constexpr size_t kCleanEpochShift = 18; // 256 KB granularity (matches RC_FAULT_WINDOW)
-    static constexpr size_t kCleanEpochBuckets = 1024;
-    static constexpr size_t kCleanMemoMaxBuckets = 16; // memoize fine ranges up to 4 MB
+    static constexpr size_t kCleanEpochBuckets = 8192; // 2 GB wrap period
+    static constexpr size_t kCleanMemoMaxBuckets = 32; // memoize fine ranges up to 8 MB
     static constexpr size_t kCleanSuperShift = 25;     // 32 MB granularity for large V# pools
-    static constexpr size_t kCleanSuperBuckets = 256;
+    static constexpr size_t kCleanSuperBuckets = 1024; // 32 GB wrap period
     static constexpr size_t kCleanSuperMaxBuckets = 129; // covers all u32 sizes up to 4 GB
-    static constexpr size_t kCleanArenaSets = 2048;
+    static constexpr size_t kCleanArenaSets = 4096;
     static constexpr size_t kCleanArenaWays = 4;
+
+    struct GpuCleanEntry {
+        VAddr addr{0};
+        u32 size{0};
+        u32 epoch{0};
+    };
+    static constexpr size_t kGpuCleanShift = 18; // 256 KB buckets
+    static constexpr size_t kGpuCleanBuckets = 4096;
+    static constexpr size_t kGpuCleanMemoSets = 1024;
+    static constexpr size_t kGpuCleanMemoWays = 2;
+    struct GpuCleanBucket {
+        u32 epoch{1};
+    };
+    std::array<GpuCleanEntry, kGpuCleanMemoSets * kGpuCleanMemoWays> gpu_clean_memo_{};
+    u8 gpu_clean_rr_[kGpuCleanMemoSets]{};
+    std::array<GpuCleanBucket, kGpuCleanBuckets> gpu_clean_buckets_{};
+    u32 gpu_clean_multi_epoch_{1};
+
+    void InvalidateAllGpuCleanMemo() noexcept {
+        for (auto& entry : gpu_clean_memo_) {
+            entry.epoch = 0;
+        }
+        for (auto& bucket : gpu_clean_buckets_) {
+            bucket.epoch = 1;
+        }
+        gpu_clean_multi_epoch_ = 1;
+    }
+
+    void BumpGpuCleanEpoch(VAddr addr, u64 size) noexcept {
+        if (size == 0) {
+            return;
+        }
+        const u32 next_multi = (gpu_clean_multi_epoch_ + 1u) & 0x7FFF'FFFFu;
+        if (next_multi == 0) [[unlikely]] {
+            InvalidateAllGpuCleanMemo();
+            return;
+        }
+        gpu_clean_multi_epoch_ = next_multi;
+        const u64 b0 = addr >> kGpuCleanShift;
+        const u64 b1 = (addr + size - 1) >> kGpuCleanShift;
+        const size_t n = std::min<u64>(b1 - b0 + 1, kGpuCleanBuckets);
+        for (size_t i = 0; i < n; ++i) {
+            auto& bucket = gpu_clean_buckets_[(b0 + i) & (kGpuCleanBuckets - 1)];
+            const u32 next = (bucket.epoch + 1u) & 0x7FFF'FFFFu;
+            if (next == 0) [[unlikely]] {
+                InvalidateAllGpuCleanMemo();
+                return;
+            }
+            bucket.epoch = next;
+        }
+    }
     struct CleanEpochBucket {
         // Low 16 bits hold active_writers; high 48 bits hold the mutation epoch.
         std::atomic<u64> state{u64{2} << 16};
@@ -243,13 +403,22 @@ private:
     struct CleanEpochState {
         std::array<CleanEpochBucket, kCleanEpochBuckets> fine{};
         std::array<CleanEpochBucket, kCleanSuperBuckets> super{};
+        std::atomic<u64> global_state{u64{2} << 16};
     };
     std::array<CleanArenaEntry, kCleanArenaSets * kCleanArenaWays> clean_arena_memo_{};
     u8 clean_arena_rr_[kCleanArenaSets]{};
+    u64 clean_fast_global_{0};
+    u32 clean_fast_texel_{0};
+    u32 clean_fast_gen_{1};
     CleanEpochState clean_epochs_{};
 
     static constexpr size_t CleanBucketIndex(VAddr addr) noexcept {
         return (addr >> kCleanEpochShift) & (kCleanEpochBuckets - 1);
+    }
+
+    u64 ReadCleanGlobalEpoch() const noexcept {
+        const u64 gs = clean_epochs_.global_state.load(std::memory_order_acquire);
+        return (gs & 0xFFFFULL) == 0 ? (gs >> 16) : 0;
     }
 
     static u64 ReadBucketSpanEpoch(const CleanEpochBucket* buckets, size_t num_buckets, u64 b0,
@@ -278,6 +447,81 @@ private:
     u64 ReadCleanBucketEpoch(u64 b0, size_t nb, bool use_super) const noexcept {
         return use_super ? ReadBucketSpanEpoch(clean_epochs_.super.data(), kCleanSuperBuckets, b0, nb)
                          : ReadBucketSpanEpoch(clean_epochs_.fine.data(), kCleanEpochBuckets, b0, nb);
+    }
+
+    [[nodiscard]] u64 QueryCleanEpoch(VAddr addr, u64 size) const noexcept {
+        if (size == 0) {
+            return 0;
+        }
+        const u64 f0 = addr >> kCleanEpochShift;
+        const u64 f1 = (addr + size - 1) >> kCleanEpochShift;
+        if (f1 - f0 + 1 <= kCleanMemoMaxBuckets) {
+            return ReadCleanBucketEpoch(f0, static_cast<size_t>(f1 - f0 + 1), false);
+        }
+        const u64 s0 = addr >> kCleanSuperShift;
+        const u64 s1 = (addr + size - 1) >> kCleanSuperShift;
+        if (s1 - s0 + 1 <= kCleanSuperMaxBuckets) {
+            return ReadCleanBucketEpoch(s0, static_cast<size_t>(s1 - s0 + 1), true);
+        }
+        return 0;
+    }
+
+    struct C52fDedupEntry {
+        VAddr dst{0};
+        VAddr dst_end{0};
+        VAddr src{0};
+        VAddr src_end{0};
+        u64 src_clean_epoch{0};
+        u64 dst_clean_epoch{0};
+        u64 src_hash{0};
+        u32 last_used_seq{0};
+        bool has_src_hash{false};
+        bool valid{false};
+    };
+    static constexpr size_t kC52fDedupSets = 64;
+    static constexpr size_t kC52fDedupWays = 4;
+    std::array<C52fDedupEntry, kC52fDedupSets * kC52fDedupWays> c52f_dedup_entries_{};
+    u64 c52f_dedup_bloom_{0};
+    u32 c52f_dedup_active_{0};
+    u32 c52f_dedup_seq_{0};
+
+    void EvictC52fDedupEntry(C52fDedupEntry& e) noexcept {
+        if (e.valid) {
+            e.valid = false;
+            --c52f_dedup_active_;
+            RebuildC52fBloom();
+        }
+    }
+
+    static constexpr u64 C52fBloomMask(VAddr addr, u64 size) noexcept {
+        if (size == 0) {
+            return 0;
+        }
+        const u64 b0 = addr >> 20;
+        const u64 b1 = (addr + size - 1) >> 20;
+        if (b1 - b0 >= 63) {
+            return ~u64{0};
+        }
+        u64 mask = 0;
+        for (u64 b = b0; b <= b1; ++b) {
+            mask |= u64{1} << (b & 63);
+        }
+        return mask;
+    }
+
+    static constexpr size_t C52fDedupSetIndex(VAddr dst, u64 size) noexcept {
+        return ((dst >> 8) ^ (dst >> 18) ^ (size >> 8)) & (kC52fDedupSets - 1);
+    }
+
+    void RebuildC52fBloom() noexcept {
+        u64 bloom = 0;
+        for (const auto& e : c52f_dedup_entries_) {
+            if (e.valid) {
+                bloom |= C52fBloomMask(e.dst, e.dst_end - e.dst);
+                bloom |= C52fBloomMask(e.src, e.src_end - e.src);
+            }
+        }
+        c52f_dedup_bloom_ = bloom;
     }
 
     struct CleanMutationGuard {
@@ -313,17 +557,24 @@ private:
         CleanEpochState& state;
         Span<kCleanEpochBuckets> fine_span{};
         Span<kCleanSuperBuckets> super_span{};
+        bool active{false};
 
         CleanMutationGuard(CleanEpochState& s, VAddr addr, u64 size) noexcept : state{s} {
             if (size == 0) {
                 return;
             }
+            active = true;
+            state.global_state.fetch_add((u64{1} << 16) + 1ULL, std::memory_order_acq_rel);
             fine_span.Begin(state.fine, addr, size, kCleanEpochShift);
             super_span.Begin(state.super, addr, size, kCleanSuperShift);
         }
         ~CleanMutationGuard() noexcept {
+            if (!active) {
+                return;
+            }
             fine_span.End(state.fine);
             super_span.End(state.super);
+            state.global_state.fetch_add((u64{1} << 16) - 1ULL, std::memory_order_release);
         }
     };
 
@@ -380,14 +631,60 @@ private:
     FastPathStats fast_stats{};
 
     bool readback_offload{};
+    bool readback_subpage_enabled_{false};
     u64 readback_window_size{};
+    SubpageWatchTable subpage_watch_;
     std::mutex readback_mutex;
     std::condition_variable readback_cv;
     /// Readback windows with a submitted download that the faulting thread has yet to finish,
     /// at most one per window.
     std::vector<VAddr> pending_readbacks;
+    /// Readback windows claimed by an OffloadReadback thread before SendCacheCommandSync returns.
+    /// Checked only by OffloadReadback so CP-Cache waiters never deadlock on an unqueued claim.
+    std::vector<VAddr> claiming_windows;
     /// Ranges of vetoed readbacks, merged back into gpu_modified_ranges on the GPU thread.
     std::vector<std::pair<VAddr, u64>> readback_returns;
+
+    static constexpr u32 kFineWriteBuckets = 16384;
+    static constexpr u32 kMidWriteBuckets = 8192;
+    static constexpr size_t kLargeWriteSlots = 128;
+    struct LargeWriteEntry {
+        VAddr start{0};
+        VAddr end{0};
+        u64 tick{0};
+    };
+    std::array<u64, kFineWriteBuckets> gpu_write_fine_ticks_{};
+    std::array<u64, kMidWriteBuckets> gpu_write_mid_ticks_{};
+    std::array<LargeWriteEntry, kLargeWriteSlots> large_gpu_writes_{};
+    u32 large_gpu_write_cursor_{0};
+    u64 large_gpu_write_overflow_tick_{0};
+    bool track_write_sources_{false};
+    u8 cur_write_kind_{0};
+    u64 cur_write_hash_{0};
+    std::vector<GpuWriteSourceInfo> gpu_write_fine_srcs_{};
+    std::vector<GpuWriteSourceInfo> gpu_write_mid_srcs_{};
+
+    static constexpr u32 kAsyncStagingSlots = 64;
+    static constexpr u64 kAsyncStagingSlotBytes = 32_KB;
+    struct AsyncReadbackSlot {
+        VAddr window{0};
+        u64 win_size{0};
+        u64 rb_tick{0};
+        bool gpu_submitted{false};
+        bool active{false};
+    };
+    bool async_rb_enabled_{false};
+    Vulkan::Semaphore async_rb_semaphore_;
+    std::unique_ptr<Buffer> async_rb_staging_;
+    std::unique_ptr<Vulkan::CommandPool> async_rb_cmd_pool_;
+    std::mutex async_copy_mutex_;
+    std::array<AsyncReadbackSlot, kAsyncStagingSlots> async_slots_{};
+    u64 async_slot_busy_mask_{0};
+    std::atomic<u64> async_slot_busy_atomic_{0};
+    u64 pending_async_rb_wait_tick_{0};
+    bool pending_readback_watch_flush_{false};
+    VAddr last_rbw_addr_{0};
+    u64 last_rbw_size_{0};
 };
 
 } // namespace VideoCore

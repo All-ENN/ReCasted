@@ -62,12 +62,13 @@ std::size_t ResourcePool::ManageOverflow() {
 
 constexpr std::size_t COMMAND_BUFFER_POOL_SIZE = 4;
 
-CommandPool::CommandPool(const Instance& instance, Semaphore* work_semaphore)
+CommandPool::CommandPool(const Instance& instance, Semaphore* work_semaphore,
+                         std::optional<u32> queue_family_override)
     : ResourcePool{work_semaphore, COMMAND_BUFFER_POOL_SIZE}, instance{instance} {
     const vk::CommandPoolCreateInfo pool_create_info = {
         .flags = vk::CommandPoolCreateFlagBits::eTransient |
                  vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
-        .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
+        .queueFamilyIndex = queue_family_override.value_or(instance.GetGraphicsQueueFamilyIndex()),
     };
     const vk::Device device = instance.GetDevice();
     auto [pool_result, pool] = device.createCommandPoolUnique(pool_create_info);
@@ -183,10 +184,14 @@ DescriptorHeap::~DescriptorHeap() {
 }
 
 vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
+    return CommitAtTick(set_layout, work_semaphore->CurrentTick());
+}
+
+vk::DescriptorSet DescriptorHeap::CommitAtTick(vk::DescriptorSetLayout set_layout, u64 tick) {
     if (recycle) {
-        return CommitRecycled(set_layout);
+        return CommitRecycled(set_layout, tick);
     }
-    ++perf_commits_;
+    perf_commits_.fetch_add(1, std::memory_order_relaxed);
     const u64 set_key = std::bit_cast<u64>(set_layout);
     const auto [it, _] = descriptor_sets.try_emplace(set_key);
 
@@ -194,7 +199,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     if (!it->second.empty()) {
         const auto desc_set = it->second.back();
         it.value().pop_back();
-        ++perf_reused_;
+        perf_reused_.fetch_add(1, std::memory_order_relaxed);
         return desc_set;
     }
 
@@ -203,7 +208,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     // Attempt to allocate the descriptor set batch.
     auto result = AllocateBatch(set_layout, desc_sets);
     if (result == vk::Result::eSuccess) {
-        perf_fresh_ += DescriptorSetBatch;
+        perf_fresh_.fetch_add(DescriptorSetBatch, std::memory_order_relaxed);
         const auto desc_set = desc_sets.back();
         desc_sets.pop_back();
         it.value() = std::move(desc_sets);
@@ -214,8 +219,9 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
     ASSERT_MSG(result == vk::Result::eErrorOutOfPoolMemory ||
                    result == vk::Result::eErrorFragmentedPool,
                "Unexpected error during descriptor set allocation: {}", vk::to_string(result));
-    pending_pools.emplace_back(curr_pool, work_semaphore->CurrentTick());
-    if (const auto [pool, tick] = pending_pools.front(); work_semaphore->IsFree(tick)) {
+    pending_pools.emplace_back(curr_pool, tick);
+    if (const auto [pool, pending_tick] = pending_pools.front();
+        work_semaphore->IsFree(pending_tick)) {
         curr_pool = pool;
         pending_pools.pop_front();
 
@@ -224,13 +230,14 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
                    "Unexpected error resetting descriptor pool: {}", vk::to_string(reset_result));
     } else {
         CreateDescriptorPool();
+        pool_count_.store(pending_pools.size() + 1, std::memory_order_relaxed);
     }
 
     // Attempt to allocate again with fresh pool.
     result = AllocateBatch(set_layout, desc_sets);
     ASSERT_MSG(result == vk::Result::eSuccess,
                "Unexpected error during descriptor set allocation {}", vk::to_string(result));
-    perf_fresh_ += DescriptorSetBatch;
+    perf_fresh_.fetch_add(DescriptorSetBatch, std::memory_order_relaxed);
 
     // We've changed pool so also reset descriptor batch cache.
     descriptor_sets.clear();
@@ -251,10 +258,10 @@ vk::Result DescriptorHeap::AllocateBatch(vk::DescriptorSetLayout set_layout, Des
     return device.allocateDescriptorSets(&alloc_info, out.data());
 }
 
-vk::DescriptorSet DescriptorHeap::CommitRecycled(vk::DescriptorSetLayout set_layout) {
+vk::DescriptorSet DescriptorHeap::CommitRecycled(vk::DescriptorSetLayout set_layout, u64 tick) {
     auto& ring = recycled[std::bit_cast<u64>(set_layout)];
-    ++commits_;
-    ++perf_commits_;
+    commits_.fetch_add(1, std::memory_order_relaxed);
+    perf_commits_.fetch_add(1, std::memory_order_relaxed);
     if (ring.empty() || ring.front().tick > work_semaphore->KnownGpuTick()) {
         // Nothing retired: a fresh batch goes to the front with tick 0 so it
         // is consumed before any set still in flight.
@@ -266,6 +273,7 @@ vk::DescriptorSet DescriptorHeap::CommitRecycled(vk::DescriptorSetLayout set_lay
                        "Unexpected error during descriptor set allocation: {}",
                        vk::to_string(result));
             full_pools.push_back(curr_pool);
+            pool_count_.store(full_pools.size() + 1, std::memory_order_relaxed);
             CreateDescriptorPool();
             result = AllocateBatch(set_layout, batch);
             ASSERT_MSG(result == vk::Result::eSuccess,
@@ -275,20 +283,21 @@ vk::DescriptorSet DescriptorHeap::CommitRecycled(vk::DescriptorSetLayout set_lay
         for (const auto set : batch) {
             ring.push_front(RecycledSet{set, 0});
         }
-        fresh_ += DescriptorSetBatch;
-        perf_fresh_ += DescriptorSetBatch;
-        live_ += DescriptorSetBatch;
-        if (live_ > 16384 && !warned_) {
+        fresh_.fetch_add(DescriptorSetBatch, std::memory_order_relaxed);
+        perf_fresh_.fetch_add(DescriptorSetBatch, std::memory_order_relaxed);
+        const u64 live =
+            live_.fetch_add(DescriptorSetBatch, std::memory_order_relaxed) + DescriptorSetBatch;
+        if (live > 16384 && !warned_) {
             warned_ = true;
-            LOG_WARNING(Render_Vulkan, "descriptor heap ring holds {} live sets", live_);
+            LOG_WARNING(Render_Vulkan, "descriptor heap ring holds {} live sets", live);
         }
     } else {
-        ++reused_;
-        ++perf_reused_;
+        reused_.fetch_add(1, std::memory_order_relaxed);
+        perf_reused_.fetch_add(1, std::memory_order_relaxed);
     }
     const vk::DescriptorSet set = ring.front().set;
     ring.pop_front();
-    ring.push_back(RecycledSet{set, work_semaphore->CurrentTick()});
+    ring.push_back(RecycledSet{set, tick});
     return set;
 }
 
@@ -300,15 +309,23 @@ void DescriptorHeap::Forget(vk::DescriptorSetLayout set_layout) {
 }
 
 DescriptorHeap::Stats DescriptorHeap::DrainStats() {
-    const Stats out{commits_, reused_, fresh_, live_, full_pools.size() + 1};
-    commits_ = reused_ = fresh_ = 0;
-    return out;
+    return Stats{
+        .commits = commits_.exchange(0, std::memory_order_relaxed),
+        .reused = reused_.exchange(0, std::memory_order_relaxed),
+        .fresh = fresh_.exchange(0, std::memory_order_relaxed),
+        .live = live_.load(std::memory_order_relaxed),
+        .pools = pool_count_.load(std::memory_order_relaxed),
+    };
 }
 
 DescriptorHeap::Stats DescriptorHeap::DrainPerfStats() {
-    const Stats out{perf_commits_, perf_reused_, perf_fresh_, live_, full_pools.size() + 1};
-    perf_commits_ = perf_reused_ = perf_fresh_ = 0;
-    return out;
+    return Stats{
+        .commits = perf_commits_.exchange(0, std::memory_order_relaxed),
+        .reused = perf_reused_.exchange(0, std::memory_order_relaxed),
+        .fresh = perf_fresh_.exchange(0, std::memory_order_relaxed),
+        .live = live_.load(std::memory_order_relaxed),
+        .pools = pool_count_.load(std::memory_order_relaxed),
+    };
 }
 
 void DescriptorHeap::CreateDescriptorPool() {

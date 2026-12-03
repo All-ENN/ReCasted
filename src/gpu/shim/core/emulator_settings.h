@@ -69,13 +69,6 @@ public:
         }();
         return value;
     }
-    bool IsUncappedVblank() {
-        static const bool value = [] {
-            const long hz = Number("RC_VBLANK_HZ", "BB_VBLANK_HZ", 60);
-            return hz <= 0 || hz > 120;
-        }();
-        return value;
-    }
     u32 GetFrameLimit() {
         static const u32 value = u32(std::max(0L, Number("RC_FPS_LIMIT", "BB_FPS_LIMIT", 0)));
         return value;
@@ -117,21 +110,33 @@ public:
     bool IsGatherInputMemo() { return true; }
     u32 GetTrackerLockSpinRounds() { static const auto value = u32(Number("RC_TRACKER_SPIN", "BB_TRACKER_SPIN", 32)); return value; }
     bool IsGpuThreadCoreReserve() { static const auto value = Flag("RC_GPU_THREAD_CORE_RESERVE", "BB_GPU_THREAD_CORE_RESERVE", true); return value; }
-    bool IsOneThreadPerCore() { return false; }
+    bool IsVkBackendEnabled() { static const auto value = Flag("RC_VK_BACKEND", "BB_VK_BACKEND", false); return value; }
+    u32 GetVkBackendSpinUs() {
+        static const auto value =
+            static_cast<u32>(std::clamp(Number("RC_VK_BACKEND_SPIN_US", "BB_VK_BACKEND_SPIN_US", 0), 0L, 2000L));
+        return value;
+    }
+    bool IsCpAsyncEnabled() { static const auto value = Flag("RC_CP_ASYNC", "BB_CP_ASYNC", false); return value; }
+    u32 GetCpAsyncSpinUs() {
+        static const auto value =
+            static_cast<u32>(std::clamp(Number("RC_CP_ASYNC_SPIN_US", "BB_CP_ASYNC_SPIN_US", 0), 0L, 2000L));
+        return value;
+    }
+    bool IsCpAsyncSyncFence() { static const auto value = Flag("RC_CP_ASYNC_SYNC_FENCE", "BB_CP_ASYNC_SYNC_FENCE", true); return value; }
     bool IsVertexLayoutMemo() { return true; }
     bool IsCoveredRangeSkip() { return true; }
     bool IsResidencyBitmap() { return true; }
     bool IsStreamBarrierSkip() { return true; }
     bool IsCleanSyncPeek() { return true; }
     bool IsReadbackOffload() { static const auto value = Flag("RC_READBACK_OFFLOAD", "BB_READBACK_OFFLOAD", true); return value; }
-    u32 GetRingDrainFlushDraws() { return 64; }
+    u32 GetRingDrainFlushDraws() { static const auto value = u32(Number("RC_RING_DRAIN_FLUSH_DRAWS", "BB_RING_DRAIN_FLUSH_DRAWS", 256)); return value; }
     u32 GetPendingPopThrottle() { return 64; }
     u32 GetStreamCopyWorkers() { static const auto value = u32(Number("RC_STREAM_WORKERS", "BB_STREAM_WORKERS", 0)); return value; }
     bool IsSpecFpCache() { return true; }
     bool IsDynStateMemo() { return true; }
     bool IsRuntimeInfoStampGate() { return true; }
     bool IsOccludeAll() { static const auto value = Flag("RC_OCCLUDE_ALL", nullptr, false); return value; }
-    u32 GetFlushDrawInterval() { return 384; }
+    u32 GetFlushDrawInterval() { static const auto value = u32(Number("RC_FLUSH_DRAW_INTERVAL", "BB_FLUSH_DRAW_INTERVAL", 512)); return value; }
     bool IsPipelineKeyStampReuse() { return true; }
     bool IsShaderParamsMemo() { return true; }
     u32 GetSpecFpCanonical() { return 2; }
@@ -147,7 +152,6 @@ public:
     u32 GetFindimgMemoEntries() { return 4096; }
     bool IsBindNoopMemo() { return true; }
     u32 GetSpecKeyFast() { return 2; }
-    bool IsBackingWriteMemo() { return true; }
     bool IsImageUpdateDirect() { return true; }
     bool IsDescLayoutShare() { return true; }
     bool IsRuntimeInfoInputMemo() { return true; }
@@ -162,7 +166,7 @@ public:
     u32 GetStreamCopyIdleUs() { static const auto value = u32(Number("RC_STREAM_COPY_IDLE_US", "BB_STREAM_COPY_IDLE_US", 20)); return value; }
     u32 GetStreamCopyLaneThreads() { static const auto value = u32(Number("RC_STREAM_COPY_LANE_THREADS", "BB_STREAM_COPY_LANE_THREADS", 1)); return value; }
     u32 GetStreamCopySpinRounds() { static const auto value = u32(Number("RC_STREAM_COPY_SPIN_ROUNDS", "BB_STREAM_COPY_SPIN_ROUNDS", 4)); return value; }
-    s64 GetCpIdleSpinUs() { static const auto value = s64(Number("RC_CP_SPIN_US", "BB_CP_SPIN_US", -1)); return value; }
+    s64 GetCpIdleSpinUs() { static const auto value = s64(Number("RC_CP_SPIN_US", "BB_CP_SPIN_US", 0)); return value; }
     bool IsTextureInvalidateFilter() { return true; }
     bool IsRtStateStamp() { return true; }
     bool IsPushVpMemo() { return true; }
@@ -181,6 +185,11 @@ public:
     bool IsSpecMruPermProbe() { static const auto value = Flag("RC_SPEC_MRU_PERM_PROBE", "BB_SPEC_MRU_PERM_PROBE", true); return value; }
     bool IsClampAutoVtx() { static const auto value = Flag("RC_CLAMP_AUTO_VTX", "BB_CLAMP_AUTO_VTX", true); return value; }
     bool IsPerfLog() { static const auto value = Flag("RC_PERF_LOG", "BB_PERF_LOG", false); return value; }
+    bool IsReadbackSubpage() { static const auto value = Flag("RC_READBACK_SUBPAGE", "BB_READBACK_SUBPAGE", true); return value; }
+    bool IsC52fCpuCopy() { static const auto value = Flag("RC_C52F_CPU_COPY", "BB_C52F_CPU_COPY", true); return value; }
+    bool IsC52fDedupEnabled() { static const auto value = Flag("RC_C52F_DEDUP", "BB_C52F_DEDUP", true); return value; }
+    bool IsC52fDedupHashEnabled() { static const auto value = Flag("RC_C52F_DEDUP_HASH", "BB_C52F_DEDUP_HASH", false); return value; }
+    bool IsComputeClear9e9bHleEnabled() { static const auto value = Flag("RC_9E9B_HLE", "BB_9E9B_HLE", true); return value; }
     u64 GetReadbackWindow() {
         static const auto value = [] {
             const char* env = std::getenv("RC_READBACK_WINDOW");
@@ -241,7 +250,6 @@ public:
     bool IsTrophyPopupDisabled() { return false; }
     int GetVolumeSlider() { return 100; }
     int GetAudioBackend() { return 0; } // 0 = SDL
-    std::string GetSDLMainOutputDevice() { return "Default Device"; }
 };
 
 #define EmulatorSettings (*EmulatorSettingsImpl::GetInstance())

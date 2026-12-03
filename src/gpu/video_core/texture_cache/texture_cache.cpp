@@ -122,7 +122,8 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     for (auto& bucket : texel_super_buckets_) {
         bucket.store(2, std::memory_order_relaxed);
     }
-    runtime.SetTexelAliasBuckets(texel_alias_buckets_.data(), texel_super_buckets_.data());
+    runtime.SetTexelAliasBuckets(texel_alias_buckets_.data(), texel_super_buckets_.data(),
+                                 &texel_global_epoch_);
 
     invalidate_cover_ = std::make_unique<std::atomic<u64>[]>(CoverWords);
     addr_filter_.resize(slot_images.MaxIndexCapacity());
@@ -180,6 +181,7 @@ void TextureCache::ProcessDownloadImages() {
             recorded |= DownloadImageMemoryAsync(image_id);
         }
         download_images.clear();
+        has_pending_downloads_.store(false, std::memory_order_release);
         if (recorded) {
             // Makes the copies visible to the background writer's host reads.
             const vk::MemoryBarrier2 barrier = {
@@ -188,10 +190,8 @@ void TextureCache::ProcessDownloadImages() {
                 .dstStageMask = vk::PipelineStageFlagBits2::eHost,
                 .dstAccessMask = vk::AccessFlagBits2::eHostRead,
             };
-            scheduler.CommandBuffer().pipelineBarrier2(vk::DependencyInfo{
-                .memoryBarrierCount = 1,
-                .pMemoryBarriers = &barrier,
-            });
+            scheduler.ResumeAsync();
+            scheduler.PipelineBarrier2(&barrier, {}, {});
         }
         return;
     }
@@ -231,6 +231,7 @@ void TextureCache::ProcessDownloadImages() {
         });
     }
     download_images.clear();
+    has_pending_downloads_.store(false, std::memory_order_release);
 
     if (pending_writes.empty()) {
         return;
@@ -445,9 +446,15 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, u64 w
     bool marked = false;
     const bool record_prof = upimg_prof_active_.load(std::memory_order_relaxed);
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
-        // Only consider images that match base address.
-        // TODO: Maybe also consider subresources
-        if (image.info.ResidentAddress() != address) {
+        const VAddr img_addr = image.info.ResidentAddress();
+        const u64 img_size = image.mapped_size ? image.mapped_size : image.info.ResidentSize();
+        const bool exact_base = (img_addr == address);
+        const bool inside_multi_subres =
+            (image.info.resources.layers > 1 || image.info.resources.levels > 1) &&
+            address > img_addr && max_size > 0 &&
+            address <= std::numeric_limits<VAddr>::max() - max_size &&
+            (address + max_size) <= (img_addr + img_size);
+        if (!exact_base && !inside_multi_subres) {
             return;
         }
         // Ensure image is reuploaded when accessed again.
@@ -570,6 +577,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         // When creating a depth buffer through overlap resolution don't clear it on first use.
         new_image.info.meta_info.htile_clear_mask = 0;
         runtime.CopyColorAndDepth(&cache_image, &new_image);
+        InvalidateC52fDedupRange(new_image.info.ResidentAddress(), new_image.info.ResidentSize());
 
         // Free the cache image.
         FreeImage(cache_image_id);
@@ -924,6 +932,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     new_image.flags &= ~ImageFlagBits::Dirty;
     if (src_has_gpu_data) {
         runtime.CopyImage(&src_image, &new_image);
+        InvalidateC52fDedupRange(new_image.info.ResidentAddress(), new_image.info.ResidentSize());
         new_image.flags |= src_image.flags & ImageFlagBits::GpuModified;
     }
     FreeImage(image_id);
@@ -1467,6 +1476,7 @@ void TextureCache::FindTextureStorage(Image& image, ImageId image_id) {
         image.info.guest_address != 0) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
+        has_pending_downloads_.store(true, std::memory_order_release);
     }
     UpdateImage(image, image_id, RefreshSite::Stor);
     PhotoReadback::Track(image, image_id);
@@ -1541,6 +1551,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
+        has_pending_downloads_.store(true, std::memory_order_release);
     }
     image.usage.render_target = 1u;
     UpdateImage(image, image_id, RefreshSite::RT);
@@ -1784,6 +1795,8 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
 
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
+    const bool is_cpu_or_maybe_dirty =
+        True(image.flags & (ImageFlagBits::CpuDirty | ImageFlagBits::MaybeCpuDirty));
 
     SmallVector<vk::BufferImageCopy, 14> image_copies;
     AppendResidentMipCopies(image, image_copies);
@@ -1873,6 +1886,11 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
                 .cause = cause,
                 .site = site_u8,
                 .writer_kind = writer_kind,
+                .vk_fmt = static_cast<u16>(image.info.pixel_format),
+                .layers = static_cast<u16>(std::min<u32>(image.info.resources.layers, 0xFFFFu)),
+                .img_type = static_cast<u8>(image.info.type),
+                .levels = static_cast<u8>(std::min<u32>(image.info.resources.levels, 0xFFu)),
+                .base_level = static_cast<u8>(std::min<u32>(image.info.base_level, 0xFFu)),
                 .tiled = tiled,
                 .gmod = gmod,
                 .gpubuf = gpubuf,
@@ -1880,6 +1898,12 @@ void TextureCache::RefreshImage(Image& image, RefreshSite site) {
         }
     }
 
+    const bool pure_gpu_buffer_sync =
+        is_gpu_dirty && !is_cpu_or_maybe_dirty && is_gpu_modified &&
+        in_buffer->mem_type == MemoryType::Sparse;
+    if (!pure_gpu_buffer_sync) {
+        InvalidateC52fDedupRange(resident_addr, resident_size);
+    }
     runtime.UploadImage(&image, buffer, image_copies);
 }
 
@@ -2069,6 +2093,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
         InvalidateMemoForImage(info);
     }
     BumpTexelBuckets(reg_addr, info.ResidentSize());
+    InvalidateC52fDedupRange(reg_addr, reg_size);
     Skipcache::Framework::Instance().BumpTexGen();
     if (upimg_prof_active_.load(std::memory_order_relaxed)) [[unlikely]] {
         upimg_prof_created_.fetch_add(1, std::memory_order_relaxed);
@@ -2105,6 +2130,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     if (findimg_range_inval) {
         InvalidateMemoForImage(image.info);
     }
+    InvalidateC52fDedupRange(reg_addr, reg_size);
     Skipcache::Framework::Instance().BumpTexGen();
 }
 
@@ -2157,7 +2183,10 @@ SHAD_NO_INLINE void TextureCache::InvalidateMemoRange(VAddr addr, u64 size) {
     // The side array and the memo's valid bits are written by this walk and by
     // the populate, both on the GPU command thread; InvalidateMemoForImage
     // sends every other thread to a generation bump.
-    DEBUG_ASSERT_MSG(liverpool == nullptr || liverpool->OnGpuThread(),
+    DEBUG_ASSERT_MSG(
+        liverpool == nullptr || (EmulatorSettings.IsCpAsyncEnabled()
+                                     ? Core::MemoryManager::OnCacheThreadFast()
+                                     : liverpool->OnGpuThread()),
                      "image memo range invalidation off the GPU command thread");
     const MemoRange r = MemoRangeOf(addr, size);
     if (memo_range_batching_ && memo_range_batch_count_ < MemoRangeBatchMax) {
@@ -2174,7 +2203,9 @@ void TextureCache::InvalidateMemoForImage(const ImageInfo& info) {
     // registration route and UnmapMemory), which must not write the side array
     // the memo probe reads. They bump the generation instead, after the page
     // table edit, so no entry certified before the edit outlives it.
-    if (liverpool != nullptr && liverpool->OnGpuThread()) {
+    if (liverpool != nullptr &&
+        (EmulatorSettings.IsCpAsyncEnabled() ? Core::MemoryManager::OnCacheThreadFast()
+                                             : liverpool->OnGpuThread())) {
         InvalidateMemoRange(info.ResidentAddress(), info.ResidentSize());
     } else {
         BumpImgMemoGen();
@@ -2462,6 +2493,7 @@ void TextureCache::DeleteImage(ImageId image_id) {
         std::unique_lock lk{download_images_mutex};
         if (download_images.contains(image_id)) {
             download_images.erase(image_id);
+            has_pending_downloads_.store(!download_images.empty(), std::memory_order_release);
         }
     }
 

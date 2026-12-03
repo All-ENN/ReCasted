@@ -8,6 +8,7 @@
 #include "common/adaptive_mutex.h"
 #include "common/assert.h"
 #include "common/debug.h"
+#include "common/decoder.h"
 #include "common/div_ceil.h"
 #include "common/error.h"
 #include "common/multi_level_page_table.h"
@@ -455,6 +456,8 @@ public:
 struct SignalImpl : public PageManager::Impl {
     SignalImpl(Vulkan::Rasterizer* rasterizer_) : Impl() {
         rasterizer = rasterizer_;
+        // Warm up Zydis decoder singleton before any VEH read fault can fire.
+        (void)Common::Decoder::Instance();
 
         // Should be called first.
         constexpr auto priority = std::numeric_limits<u32>::min();
@@ -489,12 +492,15 @@ struct SignalImpl : public PageManager::Impl {
         }
 
         const auto size = std::min<u64>(8, PageManager::GetNextPageAddr(addr) - addr);
-        const auto is_gpu_thread =
-            std::this_thread::get_id() == rasterizer->GetGpuCommandProcessorThread();
+        const bool is_cache_thread = Core::MemoryManager::OnCacheThreadFast();
         if (is_write) {
-            return rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
+            return rasterizer->InvalidateMemory(addr, size, is_cache_thread);
         } else {
-            return rasterizer->ReadMemory(addr, size, is_gpu_thread);
+            if (!is_cache_thread && !Common::IsExecuteError(context) &&
+                rasterizer->TryHandleDisjointReadFault(context, addr)) {
+                return true;
+            }
+            return rasterizer->ReadMemory(addr, size, is_cache_thread);
         }
         return false;
     }

@@ -1844,6 +1844,10 @@ bool PipelineCache::RefreshComputeKey() {
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
                                               Shader::Backend::Bindings& binding) {
+    if (pre_compile_hook_) {
+        pre_compile_hook_(pre_compile_user_);
+    }
+    const u32 start_unified = binding.unified;
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
@@ -1859,8 +1863,10 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
+        ScanCommutingBufferAtomics(info, *patch, start_unified, false);
         module = CompileSPV(*patch, instance.GetDevice());
     } else {
+        ScanCommutingBufferAtomics(info, spv, start_unified, false);
         module = CompileSPV(spv, instance.GetDevice());
     }
 
@@ -2307,6 +2313,7 @@ u64 PipelineCache::ResolvePermutationSlow(HwStage stage, SwStage l_stage,
         auto new_info = Shader::Info(stage, l_stage, params);
         auto ri_compile = runtime_info;
         module = CompileModule(new_info, ri_compile, params.code, perm_idx, binding);
+        MergeCommutingBufferTags(info, new_info);
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         program->AddPermut(module, std::move(spec));
@@ -2360,6 +2367,11 @@ u64 PipelineCache::ResolvePermutationSlow(HwStage stage, SwStage l_stage,
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                              std::span<const u32> spv_code) {
+    if (pre_replace_hook_) {
+        pre_replace_hook_(pre_replace_user_);
+    } else {
+        scheduler.Finish();
+    }
     std::optional<vk::ShaderModule> new_module{};
     for (const auto& [_, program] : program_cache) {
         for (auto& m : program->modules) {
@@ -2368,6 +2380,9 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
                 d.destroyShaderModule(m.module);
                 m.module = CompileSPV(spv_code, d);
                 new_module = m.module;
+                const bool has_siblings = program->modules.size() > 1;
+                ScanCommutingBufferAtomics(program->info, spv_code, m.spec.start.unified,
+                                           has_siblings);
                 // Index-keyed memos (spec_fp_lru, perm_index_by_sig) survive the in-place
                 // swap; the pipe_gen bump below covers the pipeline memo.
             }

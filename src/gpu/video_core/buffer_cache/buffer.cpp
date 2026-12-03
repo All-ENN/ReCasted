@@ -132,10 +132,19 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
     : cpu_addr{cpu_addr_}, size_bytes{size_bytes_}, mem_type{mem_type_},
       buffer{instance.GetDevice(), instance.GetAllocator()} {
 
+    const std::array sparse_queue_families = {
+        instance.GetGraphicsQueueFamilyIndex(),
+        instance.GetAsyncCopyQueueFamilyIndex(),
+    };
+    const bool concurrent_sparse =
+        mem_type_ == MemoryType::Sparse && instance.HasDistinctAsyncCopyQueueFamily();
     vk::BufferCreateInfo buffer_ci = {
         .size = size_bytes,
         .usage = AllFlags,
-        .sharingMode = vk::SharingMode::eExclusive,
+        .sharingMode =
+            concurrent_sparse ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        .queueFamilyIndexCount = concurrent_sparse ? 2u : 0u,
+        .pQueueFamilyIndices = concurrent_sparse ? sparse_queue_families.data() : nullptr,
     };
     VmaAllocationInfo alloc_info{};
     buffer.Create(buffer_ci, mem_type, &alloc_info);
@@ -179,6 +188,7 @@ StreamBuffer::StreamBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& 
                            MemoryType mem_type, u64 size_bytes)
     : Buffer{instance, 0, size_bytes, mem_type}, scheduler{scheduler_},
       non_coherent_atom_size{instance.NonCoherentAtomSize()} {
+    is_stream_buffer = true;
     ReserveWatches(current_watches, WATCHES_INITIAL_RESERVE);
     ReserveWatches(previous_watches, WATCHES_INITIAL_RESERVE);
     Vulkan::SetObjectName(instance.GetDevice(), Handle(), "StreamBuffer({}):{:#x}",
@@ -205,6 +215,7 @@ bool StreamBuffer::PrepareMap(u64 size, u64 alignment, bool allow_wait) {
         invalidation_mark = current_watch_cursor;
         current_watch_cursor = 0;
         offset = 0;
+        ++wrap_epoch_;
 
         // Swap watches and reset waiting cursors.
         std::swap(previous_watches, current_watches);

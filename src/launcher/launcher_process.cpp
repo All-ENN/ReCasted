@@ -96,6 +96,8 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     // Always pass RC_FPS_LIMIT ("0" when uncapped) so disabling the limiter overrides any
     // previous value inherited across launches or from the host shell.
     envs["RC_FPS_LIMIT"] = std::to_string(config.graphics.fps_limit > 0 ? config.graphics.fps_limit : 0);
+    envs["RC_VK_BACKEND"] = config.graphics.vk_backend ? "1" : "0";
+    envs["RC_CP_ASYNC"] = config.graphics.cp_async ? "1" : "0";
 
     envs["RC_OCCLUDE_ALL"] = config.experimental.occlude_all ? "1" : "0";
     envs["RC_RED_ZONE"] = config.experimental.red_zone ? "1" : "0";
@@ -144,6 +146,12 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     if (config.graphics.fps_limit > 0) {
         overrides.push_back({"RC_FPS_LIMIT", std::to_string(config.graphics.fps_limit)});
+    }
+    if (config.graphics.vk_backend) {
+        overrides.push_back({"RC_VK_BACKEND", "1"});
+    }
+    if (config.graphics.cp_async) {
+        overrides.push_back({"RC_CP_ASYNC", "1"});
     }
     if (config.experimental.occlude_all) {
         overrides.push_back({"RC_OCCLUDE_ALL", "1"});
@@ -490,6 +498,7 @@ bool ProcessManager::Launch(
         "RC_READBACKS", "RC_READBACK_LINEAR", "RC_READBACK_LINEAR_ASYNC",
         "RC_NEO_MODE", "RC_FULLSCREEN", "RC_WINDOW_WIDTH", "RC_WINDOW_HEIGHT",
         "RC_INTERNAL_WIDTH", "RC_INTERNAL_HEIGHT", "RC_VBLANK_HZ", "RC_FPS_LIMIT",
+        "RC_VK_BACKEND", "RC_CP_ASYNC",
         "RC_OCCLUDE_ALL", "RC_RED_ZONE", "RC_MOUSE_LOOK", "RC_MOUSE_RAW", "RC_MOUSE_SENSITIVITY",
         "RC_MOUSE_INVERT_Y", "RC_LANGUAGE", "RC_AUDIO_LANG", "RC_AUDIO_VOLUME",
         "RC_DMEM_MB", "RC_CONFIG",

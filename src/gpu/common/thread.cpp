@@ -489,6 +489,10 @@ std::vector<CoreInfo> EnumeratePhysicalCores(unsigned) {
     auto* p = base;
     while (reinterpret_cast<std::byte*>(p) < buf.data() + len) {
         if (p->Relationship == RelationProcessorCore && p->Processor.GroupCount > 0) {
+            if (p->Processor.GroupCount > 1 || p->Processor.GroupMask[0].Group != 0) {
+                cores.clear();
+                return cores;
+            }
             const u64 m = static_cast<u64>(p->Processor.GroupMask[0].Mask);
             if (m != 0) {
                 cores.push_back(CoreInfo{m, static_cast<u8>(p->Processor.EfficiencyClass)});
@@ -518,27 +522,36 @@ ReservedCoreDecision DecideReservedCores() {
     }
     constexpr u64 GUEST_MASK = (1ULL << 7) - 1; // the guest's CPUs 0..6
     const std::vector<CoreInfo> cores = EnumeratePhysicalCores(hw);
-    const u8 top_efficiency = cores.empty() ? u8{0} : cores.back().efficiency_class;
-
+    if (cores.empty()) {
+        return result;
+    }
+    const u8 top_efficiency = cores.back().efficiency_class;
+    unsigned fast = 0;
+    unsigned slow = 0;
+    u64 fast_mask = 0;
+    u64 slow_mask = 0;
+    for (const auto& ci : cores) {
+        if (ci.efficiency_class >= top_efficiency) {
+            ++fast;
+            fast_mask |= ci.mask;
+        } else {
+            ++slow;
+            slow_mask |= ci.mask;
+        }
+    }
     {
         static std::once_flag log_once;
         std::call_once(log_once, [&] {
-            unsigned fast = 0, slow = 0;
-            u64 fast_mask = 0, slow_mask = 0;
-            for (const auto& ci : cores) {
-                if (ci.efficiency_class >= top_efficiency) {
-                    ++fast;
-                    fast_mask |= ci.mask;
-                } else {
-                    ++slow;
-                    slow_mask |= ci.mask;
-                }
-            }
             LOG_INFO(Common,
                      "CPU topology: {} performant cores (mask={:#x}, class {}), {} efficient "
                      "cores (mask={:#x})",
                      fast, fast_mask, top_efficiency, slow, slow_mask);
         });
+    }
+    if (fast <= 4) {
+        // 4c/8t (e.g. i7-4790K, Steam Deck) and 4P+XE laptops: keep all fast cores shared
+        // across CP-Front, CP-Cache, VkBackend, and the game threads.
+        return result;
     }
 
     // First choice: CPU 7's physical core when it lies wholly outside the guest range (Linux
@@ -738,30 +751,6 @@ void StartPeriodicAffinityRewalk() {
             }
         }).detach();
     });
-}
-
-void RestrictProcessToOneThreadPerCore() {
-#ifdef _WIN32
-    const auto cores = EnumeratePhysicalCores(0);
-    u64 mask = 0;
-    u64 all = 0;
-    for (const auto& core : cores) {
-        mask |= core.mask & (~core.mask + 1); // lowest logical CPU of the core
-        all |= core.mask;
-    }
-    if (cores.size() < 4 || mask == all) {
-        LOG_INFO(Common, "one_thread_per_core: {} physical cores, mask {:#x}: nothing to do",
-                 cores.size(), all);
-        return;
-    }
-    if (SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(mask))) {
-        LOG_INFO(Common, "one_thread_per_core: process affinity {:#x} of {:#x} ({} cores)", mask,
-                 all, cores.size());
-    } else {
-        LOG_ERROR(Common, "one_thread_per_core: SetProcessAffinityMask({:#x}) failed: {}", mask,
-                  GetLastErrorMsg());
-    }
-#endif
 }
 
 } // namespace Common

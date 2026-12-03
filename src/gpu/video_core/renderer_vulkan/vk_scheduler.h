@@ -8,7 +8,9 @@
 #include <bit>
 #include <condition_variable>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <queue>
 
@@ -20,13 +22,19 @@
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 #include "vulkan/vulkan.hpp"
 
+namespace Shader {
+struct PushData;
+}
+
 namespace tracy {
 class VkCtxScope;
 }
 
 namespace Vulkan {
 
+class DescriptorHeap;
 class Instance;
+class VkCmdStream;
 
 struct RenderAttachment {
     vk::ImageView image_view;
@@ -428,8 +436,32 @@ public:
         Count,
     };
 
-    explicit Scheduler(const Instance& instance);
+    explicit Scheduler(const Instance& instance, bool async_backend = false);
     ~Scheduler();
+
+    [[nodiscard]] bool UseAsyncStream() const noexcept {
+        return cmd_stream_ != nullptr && !direct_mode_;
+    }
+    void ResumeAsync() noexcept {
+        if (cmd_stream_) {
+            direct_mode_ = false;
+        }
+    }
+    void SyncBackend();
+    void SyncBackendIfAny() {
+        if (cmd_stream_) {
+            SyncBackend();
+        }
+    }
+    [[nodiscard]] const VkCmdStream* GetCmdStream() const noexcept {
+        return cmd_stream_.get();
+    }
+    [[nodiscard]] u64 PendingOpsCount() const noexcept {
+        return pending_ops_count.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool IsDirectMode() const noexcept {
+        return direct_mode_;
+    }
 
     /// Enables per-submit GPU timestamp queries on this scheduler (draw scheduler).
     void EnableTimestamps();
@@ -487,6 +519,15 @@ public:
         u64 gpu_ts_drop{};
     };
     PerfSnapshot DrainPerfStats();
+
+    struct OpenSubmitInfo {
+        u32 draws{};
+        u32 disp{};
+        u32 rp{};
+        u64 age_ticks{};
+        FlushReason prev_reason{FlushReason::Other};
+    };
+    [[nodiscard]] OpenSubmitInfo PeekOpenSubmitInfo() const noexcept;
 
     enum class GpuProfKind : u8 {
         RenderPass,
@@ -553,6 +594,12 @@ public:
     /// Waits for the given tick to trigger on the GPU.
     void Wait(u64 tick);
 
+    /// Waits only until the async VkBackend has submitted `tick` to the Vulkan queue.
+    void WaitSubmittedOnly(u64 tick) const;
+
+    /// Returns the highest tick handed to vkQueueSubmit (or CurrentTick when direct).
+    [[nodiscard]] u64 SubmittedTick() const noexcept;
+
     /// Attempts to execute operations whose tick the GPU has caught up with.
     void PopPendingOperations();
 
@@ -567,9 +614,6 @@ public:
 
     /// Starts a new session.
     void BeginSession();
-
-    /// Returns the current command buffer used for uploads.
-    vk::CommandBuffer UploadCommandBuffer();
 
     /// Sets a function to be called on every session finalization.
     void SetSessionCallback(SessionFunc&& on_session) {
@@ -591,10 +635,55 @@ public:
         return dynamic_state;
     }
 
-    /// Returns the current command buffer.
-    vk::CommandBuffer CommandBuffer() const {
-        return sessions.back().primary;
-    }
+    /// Returns the current command buffer. Synchronizes and parks async backend if enabled.
+    vk::CommandBuffer CommandBuffer();
+
+    void BindPipeline(vk::PipelineBindPoint point, vk::Pipeline handle);
+    void SetVertexInput(std::span<const vk::VertexInputBindingDescription2EXT> bindings,
+                        std::span<const vk::VertexInputAttributeDescription2EXT> attributes);
+    void BindVertexBuffers(bool is_dyn, std::span<const vk::Buffer> buffers,
+                           std::span<const vk::DeviceSize> offsets,
+                           std::span<const vk::DeviceSize> sizes,
+                           std::span<const vk::DeviceSize> strides);
+    void BindIndexBuffer(bool is_maint5, vk::Buffer buffer, vk::DeviceSize offset,
+                         vk::DeviceSize size, vk::IndexType index_type);
+    void CommitDynamicState(const Instance& inst);
+    void PushConstants(bool direct_push, vk::PipelineBindPoint bind_point,
+                       vk::PipelineLayout layout, vk::ShaderStageFlags stage_flags,
+                       const Shader::PushData& push_data);
+    void PushDescriptors(bool direct_push, vk::PipelineBindPoint bind_point,
+                         vk::PipelineLayout layout, vk::ShaderStageFlags stage_flags,
+                         std::span<const vk::WriteDescriptorSet> writes);
+    void BindHeapDescSet(DescriptorHeap* heap, vk::DescriptorSetLayout desc_layout,
+                         vk::PipelineLayout pipeline_layout, vk::PipelineBindPoint bind_point,
+                         u64 logical_tick, std::span<const vk::WriteDescriptorSet> writes);
+    void ForgetDescLayout(DescriptorHeap* heap, vk::DescriptorSetLayout desc_layout);
+    void PipelineBarrier2(const vk::MemoryBarrier2* mem,
+                          std::span<const vk::BufferMemoryBarrier2> bufs,
+                          std::span<const vk::ImageMemoryBarrier2> imgs,
+                          vk::DependencyFlags dep_flags = {});
+    void Draw(u32 num_indices, u32 num_instances, u32 vertex_offset, u32 instance_offset);
+    void DrawIndexed(u32 num_indices, u32 num_instances, u32 first_index, s32 vertex_offset,
+                     u32 instance_offset);
+    void DrawIndirect(bool is_indexed, bool has_count, vk::Buffer buffer, u64 offset,
+                      vk::Buffer count_buffer, u64 count_offset, u32 max_count, u32 stride);
+    void Dispatch(u32 dim_x, u32 dim_y, u32 dim_z);
+    void DispatchIndirect(vk::Buffer buffer, u64 offset);
+    void CopyBuffer(vk::Buffer src, vk::Buffer dst, std::span<const vk::BufferCopy> copies);
+    void FillBuffer(vk::Buffer dst, u64 offset, u64 size, u32 value);
+    void UpdateBuffer(vk::Buffer dst, u64 offset, u32 size, const void* data);
+    void CopyBufferToImage(vk::Buffer src, vk::Image dst, vk::ImageLayout layout,
+                           std::span<const vk::BufferImageCopy> regions);
+    void CopyImageToBuffer(vk::Image src, vk::ImageLayout layout, vk::Buffer dst,
+                           std::span<const vk::BufferImageCopy> regions);
+    void CopyImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
+                   vk::ImageLayout dst_layout, std::span<const vk::ImageCopy> regions);
+    void ResolveImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
+                      vk::ImageLayout dst_layout, std::span<const vk::ImageResolve> regions);
+    void ClearColorImage(vk::Image image, vk::ImageLayout layout,
+                         const vk::ClearColorValue& color,
+                         std::span<const vk::ImageSubresourceRange> ranges);
+    void SetViewportScissor(const vk::Viewport& viewport, const vk::Rect2D& scissor);
 
     /// Returns the current command buffer tick.
     [[nodiscard]] u64 CurrentTick() const noexcept {
@@ -651,6 +740,20 @@ public:
     static std::mutex submit_mutex;
 
 private:
+    friend class VkCmdStream;
+
+    vk::CommandBuffer BackendCmdBuf() const noexcept {
+        return sessions.back().primary;
+    }
+    void BackendBeginRendering(const RenderState& new_state);
+    void BackendEndRendering();
+    void BackendSubmit(SubmitInfo& info, u64 signal_tick, FlushReason reason);
+    void BackendProfStartFrame();
+    void BackendProfEndFrame(u64 end_tick);
+    void BackendProfOpenZone(u32 tag, GpuProfKind kind, u64 hash, u32 extra);
+    void BackendProfCloseZone(u32 tag);
+    void BackendProfTagRp(u64 ps_hash);
+
     void EndSession();
 
     void SubmitExecution(SubmitInfo& info, FlushReason reason = FlushReason::Other);
@@ -706,14 +809,20 @@ private:
     u32 ts_tail_{};
     s32 active_ts_slot_{-1};
     bool ts_enabled_{false};
-    u64 submit_count_{};
-    std::array<u64, static_cast<size_t>(FlushReason::Count)> flush_reason_counts_{};
-    u64 submit_cpu_ticks_{};
-    u64 gpu_exec_ns_{};
-    u64 gpu_ts_ok_{};
-    u64 gpu_ts_drop_{};
+    std::atomic<u64> submit_count_{};
+    std::array<std::atomic<u64>, static_cast<size_t>(FlushReason::Count)> flush_reason_counts_{};
+    std::atomic<u64> submit_cpu_ticks_{};
+    std::atomic<u64> gpu_exec_ns_{};
+    std::atomic<u64> gpu_ts_ok_{};
+    std::atomic<u64> gpu_ts_drop_{};
+    u32 open_sub_draws_{};
+    u32 open_sub_disp_{};
+    u32 open_sub_rp_{};
+    u64 open_sub_start_tsc_{};
+    FlushReason last_flush_reason_{FlushReason::Other};
     static constexpr u32 kGpuProfQueries = 4096;
     struct GpuProfZone {
+        u32 tag{kInvalidProfZone};
         GpuProfKind kind{};
         u32 q_start{kInvalidProfZone};
         u32 q_end{kInvalidProfZone};
@@ -728,10 +837,15 @@ private:
     u32 prof_frame_q_end_{kInvalidProfZone};
     u32 prof_active_rp_{kInvalidProfZone};
     u32 prof_drops_{};
+    u32 prof_tag_seq_{0};
     u64 prof_end_tick_{};
     bool gpu_prof_active_{false};
     bool gpu_prof_pending_{false};
+    bool backend_is_rendering_{false};
+    bool backend_prof_active_{false};
+    bool direct_mode_{false};
     tracy::VkCtxScope* profiler_scope{};
+    std::unique_ptr<VkCmdStream> cmd_stream_{};
 };
 
 } // namespace Vulkan

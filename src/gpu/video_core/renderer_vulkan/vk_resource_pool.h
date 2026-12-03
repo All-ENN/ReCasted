@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <deque>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -54,7 +56,8 @@ protected:
 
 class CommandPool final : public ResourcePool {
 public:
-    explicit CommandPool(const Instance& instance, Semaphore* work_semaphore);
+    explicit CommandPool(const Instance& instance, Semaphore* work_semaphore,
+                         std::optional<u32> queue_family_override = std::nullopt);
     ~CommandPool() override;
 
     void Allocate(std::size_t begin, std::size_t end) override;
@@ -105,6 +108,7 @@ public:
     ~DescriptorHeap();
 
     vk::DescriptorSet Commit(vk::DescriptorSetLayout set_layout);
+    vk::DescriptorSet CommitAtTick(vk::DescriptorSetLayout set_layout, u64 tick);
     /// Drops every set cached under a layout that is about to be destroyed.
     void Forget(vk::DescriptorSetLayout set_layout);
     struct Stats {
@@ -124,7 +128,7 @@ private:
     using DescSetBatch = boost::container::static_vector<vk::DescriptorSet, DescriptorSetBatch>;
     void CreateDescriptorPool();
     vk::Result AllocateBatch(vk::DescriptorSetLayout set_layout, DescSetBatch& out);
-    vk::DescriptorSet CommitRecycled(vk::DescriptorSetLayout set_layout);
+    vk::DescriptorSet CommitRecycled(vk::DescriptorSetLayout set_layout, u64 tick);
 
 private:
     vk::Device device;
@@ -146,13 +150,14 @@ private:
     std::vector<vk::DescriptorPool> full_pools;
     bool recycle{};
     bool warned_{};
-    u64 commits_{};
-    u64 reused_{};
-    u64 fresh_{};
-    u64 live_{};
-    u64 perf_commits_{};
-    u64 perf_reused_{};
-    u64 perf_fresh_{};
+    std::atomic<u64> commits_{};
+    std::atomic<u64> reused_{};
+    std::atomic<u64> fresh_{};
+    std::atomic<u64> live_{};
+    std::atomic<u64> pool_count_{1};
+    std::atomic<u64> perf_commits_{};
+    std::atomic<u64> perf_reused_{};
+    std::atomic<u64> perf_fresh_{};
 };
 
 } // namespace Vulkan

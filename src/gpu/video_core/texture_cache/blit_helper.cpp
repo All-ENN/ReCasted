@@ -99,9 +99,9 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
     state.depth_stencil_attachment.image_layout = vk::ImageLayout::eDepthAttachmentOptimal;
     state.depth_stencil_attachment.has_depth = true;
     state.depth_stencil_attachment.depth_clear = true;
+    scheduler.ResumeAsync();
     scheduler.BeginRendering(state);
 
-    const auto cmdbuf = scheduler.CommandBuffer();
     const vk::DescriptorImageInfo image_info = {
         .sampler = VK_NULL_HANDLE,
         .imageView = color_view,
@@ -116,8 +116,9 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
         .pImageInfo = &image_info,
     };
     VideoCore::Skipcache::Framework::Instance().BumpForeignPushGen(0);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *single_texture_pl_layout, 0U,
-                                texture_write);
+    scheduler.PushDescriptors(false, vk::PipelineBindPoint::eGraphics, *single_texture_pl_layout,
+                              vk::ShaderStageFlagBits::eFragment,
+                              std::span<const vk::WriteDescriptorSet>{&texture_write, 1});
 
     const MsPipelineKey key{num_samples, dst_pixel_format, false};
     auto it = std::ranges::find(color_to_ms_depth_pl, key, &MsPipeline::first);
@@ -125,7 +126,7 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
         CreateColorToMSDepthPipeline(key);
         it = --color_to_ms_depth_pl.end();
     }
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *it->second);
+    scheduler.BindPipeline(vk::PipelineBindPoint::eGraphics, *it->second);
     VideoCore::Skipcache::Framework::Instance().BumpForeignPipelineGen(0);
 
     const vk::Viewport viewport = {
@@ -136,15 +137,13 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
         .minDepth = 0.f,
         .maxDepth = 1.f,
     };
-    cmdbuf.setViewportWithCount(viewport);
-
     const vk::Rect2D scissor = {
         .offset = {0, 0},
         .extent = {state.width, state.height},
     };
-    cmdbuf.setScissorWithCount(scissor);
+    scheduler.SetViewportScissor(viewport, scissor);
 
-    cmdbuf.draw(3, 1, 0, 0);
+    scheduler.Draw(3, 1, 0, 0);
 
     scheduler.EndRendering();
     scheduler.GetDynamicState().Invalidate();
@@ -202,9 +201,9 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
     state.color_attachments[0].image_view = dst_view;
     state.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
     state.color_attachments[0].is_clear = true;
+    scheduler.ResumeAsync();
     scheduler.BeginRendering(state);
 
-    const auto cmdbuf = scheduler.CommandBuffer();
     const vk::DescriptorImageInfo image_info = {
         .sampler = VK_NULL_HANDLE,
         .imageView = src_view,
@@ -219,8 +218,9 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
         .pImageInfo = &image_info,
     };
     VideoCore::Skipcache::Framework::Instance().BumpForeignPushGen(0);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *single_texture_pl_layout, 0U,
-                                texture_write);
+    scheduler.PushDescriptors(false, vk::PipelineBindPoint::eGraphics, *single_texture_pl_layout,
+                              vk::ShaderStageFlagBits::eFragment,
+                              std::span<const vk::WriteDescriptorSet>{&texture_write, 1});
 
     const MsPipelineKey key{num_samples, pixel_format, src_msaa};
     auto it = std::ranges::find(ms_image_copy_pl, key, &MsPipeline::first);
@@ -228,7 +228,7 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
         CreateMsCopyPipeline(key);
         it = --ms_image_copy_pl.end();
     }
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *it->second);
+    scheduler.BindPipeline(vk::PipelineBindPoint::eGraphics, *it->second);
     VideoCore::Skipcache::Framework::Instance().BumpForeignPipelineGen(0);
 
     const vk::Viewport viewport = {
@@ -239,15 +239,13 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
         .minDepth = 0.f,
         .maxDepth = 1.f,
     };
-    cmdbuf.setViewportWithCount(viewport);
-
     const vk::Rect2D scissor = {
         .offset = {0, 0},
         .extent = {state.width, state.height},
     };
-    cmdbuf.setScissorWithCount(scissor);
+    scheduler.SetViewportScissor(viewport, scissor);
 
-    cmdbuf.draw(3, 1, 0, 0);
+    scheduler.Draw(3, 1, 0, 0);
 
     scheduler.EndRendering();
     scheduler.GetDynamicState().Invalidate();

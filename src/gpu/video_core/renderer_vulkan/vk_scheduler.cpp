@@ -9,6 +9,7 @@
 #include "core/emulator_settings.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/buffer_cache/stream_copy_lane.h"
+#include "video_core/renderer_vulkan/vk_cmd_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/skipcache/skipcache.h"
@@ -17,28 +18,48 @@ namespace Vulkan {
 
 std::mutex Scheduler::submit_mutex;
 
-Scheduler::Scheduler(const Instance& instance)
+Scheduler::Scheduler(const Instance& instance, bool async_backend)
     : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
 #if TRACY_GPU_ENABLED
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
     pop_poll_throttle_ = std::max<u32>(EmulatorSettings.GetPendingPopThrottle(), 1u);
     BeginSession();
+    dynamic_state.Invalidate();
+    if (async_backend) {
+        cmd_stream_ = std::make_unique<VkCmdStream>(instance, *this,
+                                                    EmulatorSettings.GetVkBackendSpinUs());
+    }
     priority_pending_ops_thread =
         std::jthread(std::bind_front(&Scheduler::PriorityPendingOpsThread, this));
 }
 
 Scheduler::~Scheduler() {
+    SyncBackendIfAny();
+    priority_pending_ops_thread = {};
+    cmd_stream_.reset();
 #if TRACY_GPU_ENABLED
     std::free(profiler_scope);
 #endif
 }
 
+vk::CommandBuffer Scheduler::CommandBuffer() {
+    if (cmd_stream_ && !direct_mode_) {
+        SyncBackend();
+        direct_mode_ = true;
+    }
+    return sessions.back().primary;
+}
+
+void Scheduler::SyncBackend() {
+    if (cmd_stream_) {
+        cmd_stream_->SyncAndPark();
+    }
+}
+
 void Scheduler::BeginRendering(const RenderState& new_state) {
     ++rs_calls_;
 #ifndef NDEBUG
-    // While the colour tail is still zeroed by every producer, the narrowed
-    // relation and the whole-struct one must agree exactly.
     DEBUG_ASSERT((render_state == new_state) ==
                  (std::memcmp(&render_state, &new_state, sizeof(RenderState)) == 0));
 #endif
@@ -47,19 +68,61 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         return;
     }
     ++rs_restarts_;
+    ++open_sub_rp_;
     EndRendering();
     is_rendering = true;
     render_state = new_state;
 
-    if (gpu_prof_active_) [[unlikely]] {
-        const u32 extra = (static_cast<u32>(render_state.width) << 16) |
-                          static_cast<u32>(render_state.height);
-        prof_active_rp_ = ProfOpenZone(GpuProfKind::RenderPass, 0, extra);
+    if (UseAsyncStream()) {
+        cmd_stream_->PushBeginRendering(new_state);
+    } else {
+        BackendBeginRendering(new_state);
+    }
+}
+
+void Scheduler::EndRendering() {
+    if (!is_rendering) {
+        return;
+    }
+    is_rendering = false;
+    if (UseAsyncStream()) {
+        cmd_stream_->PushEndRendering();
+    } else {
+        BackendEndRendering();
+    }
+}
+
+void Scheduler::BackendBeginRendering(const RenderState& new_state) {
+    BackendEndRendering();
+    backend_is_rendering_ = true;
+
+    if (backend_prof_active_) [[unlikely]] {
+        const u32 extra =
+            (static_cast<u32>(new_state.width) << 16) | static_cast<u32>(new_state.height);
+        if (prof_next_q_ + 2 <= kGpuProfQueries - 1) {
+            const u32 q_start = prof_next_q_++;
+            const u32 idx = static_cast<u32>(prof_zones_.size());
+            prof_zones_.push_back(GpuProfZone{
+                .tag = kInvalidProfZone,
+                .kind = GpuProfKind::RenderPass,
+                .q_start = q_start,
+                .q_end = kInvalidProfZone,
+                .draws = 0,
+                .extra = extra,
+                .hash = 0,
+            });
+            sessions.back().primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+                                                   *prof_pool_, q_start);
+            prof_active_rp_ = idx;
+        } else {
+            ++prof_drops_;
+            prof_active_rp_ = kInvalidProfZone;
+        }
     }
 
     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
-    for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
-        const auto& cb = render_state.color_attachments[i];
+    for (u32 i = 0; i < new_state.num_color_attachments; ++i) {
+        const auto& cb = new_state.color_attachments[i];
         color_attachments[i] = vk::RenderingAttachmentInfo{
             .imageView = cb.image_view,
             .imageLayout = cb.image_layout,
@@ -69,7 +132,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         };
     }
 
-    const auto& db = render_state.depth_stencil_attachment;
+    const auto& db = new_state.depth_stencil_attachment;
     const vk::RenderingAttachmentInfo depth_attachment = {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
@@ -92,44 +155,42 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .renderArea =
             {
                 .offset = {0, 0},
-                .extent = {render_state.width, render_state.height},
+                .extent = {new_state.width, new_state.height},
             },
-        .layerCount = render_state.num_layers,
-        .colorAttachmentCount = render_state.num_color_attachments,
+        .layerCount = new_state.num_layers,
+        .colorAttachmentCount = new_state.num_color_attachments,
         .pColorAttachments = color_attachments.data(),
         .pDepthAttachment = db.has_depth ? &depth_attachment : nullptr,
         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
     };
 
-    CommandBuffer().beginRendering(rendering_info);
+    sessions.back().primary.beginRendering(rendering_info);
 }
 
-void Scheduler::EndRendering() {
-    if (!is_rendering) {
+void Scheduler::BackendEndRendering() {
+    if (!backend_is_rendering_) {
         return;
     }
-    is_rendering = false;
-    CommandBuffer().endRendering();
-    if (prof_active_rp_ != kInvalidProfZone) [[unlikely]] {
-        ProfCloseZone(prof_active_rp_);
+    backend_is_rendering_ = false;
+    sessions.back().primary.endRendering();
+    if (prof_active_rp_ != kInvalidProfZone && prof_active_rp_ < prof_zones_.size()) [[unlikely]] {
+        auto& z = prof_zones_[prof_active_rp_];
+        if (z.q_end == kInvalidProfZone && prof_pool_ && !sessions.empty()) {
+            if (prof_next_q_ + 1 <= kGpuProfQueries - 1) {
+                const u32 q_end = prof_next_q_++;
+                z.q_end = q_end;
+                sessions.back().primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+                                                       *prof_pool_, q_end);
+            } else {
+                ++prof_drops_;
+            }
+        }
         prof_active_rp_ = kInvalidProfZone;
     }
 }
 
-vk::CommandBuffer Scheduler::UploadCommandBuffer() {
-    auto& upload_cmdbuf = sessions.back().upload;
-    if (upload_cmdbuf) {
-        return upload_cmdbuf;
-    }
-    const vk::CommandBufferBeginInfo begin_info = {
-        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
-    };
-    upload_cmdbuf = command_pool.Commit();
-    Check(upload_cmdbuf.begin(begin_info));
-    return upload_cmdbuf;
-}
-
 void Scheduler::EnableTimestamps() {
+    SyncBackendIfAny();
     if (ts_enabled_ || instance.GetTimestampValidBits() == 0 ||
         instance.GetTimestampPeriod() <= 0.0f) {
         return;
@@ -182,10 +243,11 @@ void Scheduler::DrainTimestamps() {
         }
         if (res == vk::Result::eSuccess) {
             const u64 delta = (stamps[1] - stamps[0]) & mask;
-            gpu_exec_ns_ += static_cast<u64>(static_cast<double>(delta) * period);
-            ++gpu_ts_ok_;
+            gpu_exec_ns_.fetch_add(static_cast<u64>(static_cast<double>(delta) * period),
+                                   std::memory_order_relaxed);
+            gpu_ts_ok_.fetch_add(1, std::memory_order_relaxed);
         } else {
-            ++gpu_ts_drop_;
+            gpu_ts_drop_.fetch_add(1, std::memory_order_relaxed);
         }
         ts_slots_[ts_head_].tick = 0;
         ts_head_ = (ts_head_ + 1) % kTsSlots;
@@ -201,7 +263,7 @@ void Scheduler::BeginSessionTimestamp() {
         work_semaphore.Refresh();
         DrainTimestamps();
         if ((ts_tail_ + 1) % kTsSlots == ts_head_) {
-            ++gpu_ts_drop_;
+            gpu_ts_drop_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
@@ -216,20 +278,104 @@ void Scheduler::BeginSessionTimestamp() {
 
 Scheduler::PerfSnapshot Scheduler::DrainPerfStats() {
     work_semaphore.Refresh();
-    DrainTimestamps();
+    if (!cmd_stream_ || direct_mode_) {
+        DrainTimestamps();
+    }
     PerfSnapshot out;
-    out.submits = std::exchange(submit_count_, 0);
-    out.flush_reasons = flush_reason_counts_;
-    flush_reason_counts_ = {};
-    out.submit_cpu_ticks = std::exchange(submit_cpu_ticks_, 0);
-    out.gpu_exec_ns = std::exchange(gpu_exec_ns_, 0);
-    out.gpu_ts_ok = std::exchange(gpu_ts_ok_, 0);
-    out.gpu_ts_drop = std::exchange(gpu_ts_drop_, 0);
+    out.submits = submit_count_.exchange(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < flush_reason_counts_.size(); ++i) {
+        out.flush_reasons[i] = flush_reason_counts_[i].exchange(0, std::memory_order_relaxed);
+    }
+    out.submit_cpu_ticks = submit_cpu_ticks_.exchange(0, std::memory_order_relaxed);
+    out.gpu_exec_ns = gpu_exec_ns_.exchange(0, std::memory_order_relaxed);
+    out.gpu_ts_ok = gpu_ts_ok_.exchange(0, std::memory_order_relaxed);
+    out.gpu_ts_drop = gpu_ts_drop_.exchange(0, std::memory_order_relaxed);
     return out;
 }
 
+Scheduler::OpenSubmitInfo Scheduler::PeekOpenSubmitInfo() const noexcept {
+    const u64 now = Common::FencedRDTSC();
+    const u64 age = (open_sub_start_tsc_ != 0 && now >= open_sub_start_tsc_)
+                        ? (now - open_sub_start_tsc_)
+                        : 0;
+    return OpenSubmitInfo{
+        .draws = open_sub_draws_,
+        .disp = open_sub_disp_,
+        .rp = open_sub_rp_,
+        .age_ticks = age,
+        .prev_reason = last_flush_reason_,
+    };
+}
+
 void Scheduler::ProfStartFrame() {
-    if (!prof_pool_ || gpu_prof_active_ || gpu_prof_pending_ || sessions.empty()) {
+    if (!prof_pool_ || gpu_prof_active_ || gpu_prof_pending_ ||
+        (!UseAsyncStream() && sessions.empty())) {
+        return;
+    }
+    gpu_prof_active_ = true;
+    prof_tag_seq_ = 1;
+    if (UseAsyncStream()) {
+        cmd_stream_->PushProfStartFrame();
+    } else {
+        BackendProfStartFrame();
+    }
+}
+
+void Scheduler::ProfEndFrame(u64 end_tick) {
+    if (!gpu_prof_active_) {
+        return;
+    }
+    EndRendering();
+    gpu_prof_active_ = false;
+    gpu_prof_pending_ = true;
+    prof_end_tick_ = end_tick;
+    if (UseAsyncStream()) {
+        cmd_stream_->PushProfEndFrame(end_tick);
+    } else {
+        BackendProfEndFrame(end_tick);
+    }
+}
+
+u32 Scheduler::ProfOpenZone(GpuProfKind kind, u64 hash, u32 extra) {
+    if (!gpu_prof_active_ || !prof_pool_ || (!UseAsyncStream() && sessions.empty())) {
+        return kInvalidProfZone;
+    }
+    const u32 tag = prof_tag_seq_++;
+    if (prof_tag_seq_ == kInvalidProfZone) {
+        prof_tag_seq_ = 1;
+    }
+    if (UseAsyncStream()) {
+        cmd_stream_->PushProfZoneOpen(tag, static_cast<u8>(kind), hash, extra);
+    } else {
+        BackendProfOpenZone(tag, kind, hash, extra);
+    }
+    return tag;
+}
+
+void Scheduler::ProfCloseZone(u32 zone_idx) {
+    if (zone_idx == kInvalidProfZone) {
+        return;
+    }
+    if (UseAsyncStream()) {
+        cmd_stream_->PushProfZoneClose(zone_idx);
+    } else {
+        BackendProfCloseZone(zone_idx);
+    }
+}
+
+void Scheduler::ProfTagCurrentRenderPass(u64 ps_hash) {
+    if (!gpu_prof_active_) {
+        return;
+    }
+    if (UseAsyncStream()) {
+        cmd_stream_->PushProfTagRp(ps_hash);
+    } else {
+        BackendProfTagRp(ps_hash);
+    }
+}
+
+void Scheduler::BackendProfStartFrame() {
+    if (!prof_pool_ || sessions.empty()) {
         return;
     }
     const vk::CommandBuffer cmdbuf = sessions.back().primary;
@@ -240,37 +386,34 @@ void Scheduler::ProfStartFrame() {
     prof_active_rp_ = kInvalidProfZone;
     prof_frame_q_start_ = 0;
     prof_frame_q_end_ = kGpuProfQueries - 1;
-    prof_end_tick_ = 0;
-    gpu_prof_active_ = true;
+    backend_prof_active_ = true;
     cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *prof_pool_,
                           prof_frame_q_start_);
 }
 
-void Scheduler::ProfEndFrame(u64 end_tick) {
-    if (!gpu_prof_active_) {
+void Scheduler::BackendProfEndFrame(u64 end_tick) {
+    if (!backend_prof_active_) {
         return;
     }
-    EndRendering();
+    BackendEndRendering();
     if (prof_pool_ && !sessions.empty()) {
         sessions.back().primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
                                                *prof_pool_, prof_frame_q_end_);
     }
-    gpu_prof_active_ = false;
-    gpu_prof_pending_ = true;
-    prof_end_tick_ = end_tick;
+    backend_prof_active_ = false;
 }
 
-u32 Scheduler::ProfOpenZone(GpuProfKind kind, u64 hash, u32 extra) {
-    if (!gpu_prof_active_ || !prof_pool_ || sessions.empty()) {
-        return kInvalidProfZone;
+void Scheduler::BackendProfOpenZone(u32 tag, GpuProfKind kind, u64 hash, u32 extra) {
+    if (!backend_prof_active_ || !prof_pool_ || sessions.empty()) {
+        return;
     }
     if (prof_next_q_ + 2 > kGpuProfQueries - 1) {
         ++prof_drops_;
-        return kInvalidProfZone;
+        return;
     }
     const u32 q_start = prof_next_q_++;
-    const u32 idx = static_cast<u32>(prof_zones_.size());
     prof_zones_.push_back(GpuProfZone{
+        .tag = tag,
         .kind = kind,
         .q_start = q_start,
         .q_end = kInvalidProfZone,
@@ -280,29 +423,30 @@ u32 Scheduler::ProfOpenZone(GpuProfKind kind, u64 hash, u32 extra) {
     });
     sessions.back().primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *prof_pool_,
                                            q_start);
-    return idx;
 }
 
-void Scheduler::ProfCloseZone(u32 zone_idx) {
-    if (zone_idx == kInvalidProfZone || zone_idx >= prof_zones_.size()) {
+void Scheduler::BackendProfCloseZone(u32 tag) {
+    if (!backend_prof_active_ || !prof_pool_ || sessions.empty() || tag == kInvalidProfZone) {
         return;
     }
-    auto& z = prof_zones_[zone_idx];
-    if (z.q_end != kInvalidProfZone || !prof_pool_ || sessions.empty()) {
-        return;
+    for (size_t i = prof_zones_.size(); i-- > 0;) {
+        auto& z = prof_zones_[i];
+        if (z.tag == tag && z.q_end == kInvalidProfZone) {
+            if (prof_next_q_ + 1 > kGpuProfQueries - 1) {
+                ++prof_drops_;
+                return;
+            }
+            const u32 q_end = prof_next_q_++;
+            z.q_end = q_end;
+            sessions.back().primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+                                                   *prof_pool_, q_end);
+            return;
+        }
     }
-    if (prof_next_q_ + 1 > kGpuProfQueries - 1) {
-        ++prof_drops_;
-        return;
-    }
-    const u32 q_end = prof_next_q_++;
-    z.q_end = q_end;
-    sessions.back().primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *prof_pool_,
-                                           q_end);
 }
 
-void Scheduler::ProfTagCurrentRenderPass(u64 ps_hash) {
-    if (!gpu_prof_active_ || prof_active_rp_ == kInvalidProfZone ||
+void Scheduler::BackendProfTagRp(u64 ps_hash) {
+    if (!backend_prof_active_ || prof_active_rp_ == kInvalidProfZone ||
         prof_active_rp_ >= prof_zones_.size()) {
         return;
     }
@@ -315,6 +459,9 @@ void Scheduler::ProfTagCurrentRenderPass(u64 ps_hash) {
 
 bool Scheduler::TryCollectGpuProfile(GpuProfSummary& out) {
     if (!gpu_prof_pending_ || !prof_pool_ || prof_end_tick_ == 0) {
+        return false;
+    }
+    if (cmd_stream_ && cmd_stream_->SubmittedTick() < prof_end_tick_) {
         return false;
     }
     if (!IsFree(prof_end_tick_)) {
@@ -442,8 +589,33 @@ bool Scheduler::TryCollectGpuProfile(GpuProfSummary& out) {
 }
 
 void Scheduler::Flush(SubmitInfo& info, FlushReason reason) {
-    // When flushing, we only send data to the driver; no waiting is necessary.
+    open_sub_draws_ = 0;
+    open_sub_disp_ = 0;
+    open_sub_rp_ = 0;
+    last_flush_reason_ = reason;
+    open_sub_start_tsc_ = Common::FencedRDTSC();
+    if (UseAsyncStream()) {
+        if (submit_hook_) {
+            submit_hook_(submit_hook_user_);
+        }
+        VideoCore::StreamCopyLane::Instance().DrainProducer();
+        const u64 signal_value = work_semaphore.NextTick();
+        VideoCore::Skipcache::Framework::Instance().InvalidateAll();
+        if (on_submit) {
+            on_submit(info);
+        }
+        EndRendering();
+        dynamic_state.Invalidate();
+        cmd_stream_->PushSubmit(info, signal_value, static_cast<u8>(reason));
+        PopPendingOperations();
+        return;
+    }
     SubmitExecution(info, reason);
+    if (cmd_stream_) {
+        direct_mode_ = false;
+        cmd_stream_->Unpark();
+    }
+    PopPendingOperations();
 }
 
 void Scheduler::Flush(FlushReason reason) {
@@ -455,7 +627,7 @@ void Scheduler::Finish() {
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
     SubmitInfo info{};
-    SubmitExecution(info, FlushReason::Finish);
+    Flush(info, FlushReason::Finish);
     const u64 t0 = Common::FencedRDTSC();
     Wait(presubmit_tick);
     RecordWait(WaitSite::Finish, Common::FencedRDTSC() - t0);
@@ -479,7 +651,20 @@ void Scheduler::Wait(u64 tick) {
         SubmitInfo info{};
         Flush(info, FlushReason::Wait);
     }
+    if (cmd_stream_) {
+        cmd_stream_->WaitSubmitted(tick);
+    }
     work_semaphore.Wait(tick);
+}
+
+void Scheduler::WaitSubmittedOnly(u64 tick) const {
+    if (cmd_stream_) {
+        cmd_stream_->WaitSubmitted(tick);
+    }
+}
+
+u64 Scheduler::SubmittedTick() const noexcept {
+    return cmd_stream_ ? cmd_stream_->SubmittedTick() : work_semaphore.CurrentTick();
 }
 
 void Scheduler::PopPendingOperations() {
@@ -526,8 +711,6 @@ void Scheduler::BeginSession() {
     session.primary = command_pool.Commit();
     Check(session.primary.begin(begin_info));
 
-    // Invalidate dynamic state so it gets applied to the new command buffer.
-    dynamic_state.Invalidate();
     BeginSessionTimestamp();
 
 #if TRACY_GPU_ENABLED
@@ -535,7 +718,7 @@ void Scheduler::BeginSession() {
     if (profiler_ctx) {
         static const auto scope_loc =
             GPU_SCOPE_LOCATION("Guest Frame", MarkersPalette::GpuMarkerColor);
-        new (profiler_scope) tracy::VkCtxScope{profiler_ctx, &scope_loc, current_cmdbuf, true};
+        new (profiler_scope) tracy::VkCtxScope{profiler_ctx, &scope_loc, session.primary, true};
     }
 #endif
 }
@@ -554,7 +737,7 @@ void Scheduler::EndSession() {
         Check(session.upload.end());
     }
 
-    EndRendering();
+    BackendEndRendering();
     if (active_ts_slot_ >= 0 && ts_pool_) {
         session.primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *ts_pool_,
                                        static_cast<u32>(active_ts_slot_) * 2 + 1);
@@ -563,32 +746,33 @@ void Scheduler::EndSession() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info, FlushReason reason) {
-    std::scoped_lock lk{submit_mutex};
-    // Every submit of this scheduler runs on the GPU command thread, which is
-    // where the hook's state lives.
     if (submit_hook_) {
         submit_hook_(submit_hook_user_);
     }
-    // Every stream-lane byte this command buffer reads must be in place
-    // before the queue submit.
     VideoCore::StreamCopyLane::Instance().DrainProducer();
     const u64 signal_value = work_semaphore.NextTick();
-    // Cmdbuf rollover: mid-draw submits (stream wraparound flushes) must
-    // synchronously invalidate all skip caches - a draw-entry token snapshot
-    // cannot see this flush.
     VideoCore::Skipcache::Framework::Instance().InvalidateAll();
+    if (on_submit) {
+        on_submit(info);
+    }
+    EndRendering();
+    dynamic_state.Invalidate();
+    BackendSubmit(info, signal_value, reason);
+    if (cmd_stream_) {
+        cmd_stream_->NoteDirectSubmit(signal_value);
+    }
+}
 
+void Scheduler::BackendSubmit(SubmitInfo& info, u64 signal_value, FlushReason reason) {
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
     if (profiler_ctx) {
         profiler_scope->~VkCtxScope();
-        TracyVkCollect(profiler_ctx, current_cmdbuf);
+        if (!sessions.empty()) {
+            TracyVkCollect(profiler_ctx, sessions.back().primary);
+        }
     }
 #endif
-
-    if (on_submit) {
-        on_submit(info);
-    }
 
     EndSession();
 
@@ -630,10 +814,14 @@ void Scheduler::SubmitExecution(SubmitInfo& info, FlushReason reason) {
 
     ImGui::Core::TextureManager::Submit();
     const u64 sub_t0 = Common::FencedRDTSC();
-    auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
-    submit_cpu_ticks_ += Common::FencedRDTSC() - sub_t0;
-    ++submit_count_;
-    ++flush_reason_counts_[static_cast<size_t>(reason)];
+    vk::Result submit_result{};
+    {
+        std::scoped_lock lk{submit_mutex};
+        submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    }
+    submit_cpu_ticks_.fetch_add(Common::FencedRDTSC() - sub_t0, std::memory_order_relaxed);
+    submit_count_.fetch_add(1, std::memory_order_relaxed);
+    flush_reason_counts_[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
     if (active_ts_slot_ >= 0) {
         ts_slots_[active_ts_slot_].tick = signal_value;
         active_ts_slot_ = -1;
@@ -641,10 +829,317 @@ void Scheduler::SubmitExecution(SubmitInfo& info, FlushReason reason) {
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
     work_semaphore.Refresh();
+    DrainTimestamps();
     BeginSession();
+}
 
-    // Apply pending operations
-    PopPendingOperations();
+void Scheduler::BindPipeline(vk::PipelineBindPoint point, vk::Pipeline handle) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushBindPipeline(point, handle);
+    } else {
+        CommandBuffer().bindPipeline(point, handle);
+    }
+}
+
+void Scheduler::SetVertexInput(
+    std::span<const vk::VertexInputBindingDescription2EXT> bindings,
+    std::span<const vk::VertexInputAttributeDescription2EXT> attributes) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushSetVertexInput(bindings, attributes);
+    } else {
+        CommandBuffer().setVertexInputEXT(
+            static_cast<u32>(bindings.size()), bindings.data(),
+            static_cast<u32>(attributes.size()), attributes.data());
+    }
+}
+
+void Scheduler::BindVertexBuffers(bool is_dyn, std::span<const vk::Buffer> buffers,
+                                  std::span<const vk::DeviceSize> offsets,
+                                  std::span<const vk::DeviceSize> sizes,
+                                  std::span<const vk::DeviceSize> strides) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushBindVertexBuffers(is_dyn, buffers, offsets, sizes, strides);
+    } else {
+        const auto cmdbuf = CommandBuffer();
+        const u32 num_buffers = static_cast<u32>(buffers.size());
+        if (is_dyn) {
+            cmdbuf.bindVertexBuffers(0, num_buffers, buffers.data(), offsets.data());
+        } else {
+            cmdbuf.bindVertexBuffers2(0, num_buffers, buffers.data(), offsets.data(), sizes.data(),
+                                      strides.data());
+        }
+    }
+}
+
+void Scheduler::BindIndexBuffer(bool is_maint5, vk::Buffer buffer, vk::DeviceSize offset,
+                                vk::DeviceSize size, vk::IndexType index_type) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushBindIndexBuffer(is_maint5, buffer, offset, size, index_type);
+    } else {
+        const auto cmdbuf = CommandBuffer();
+        if (is_maint5) {
+            cmdbuf.bindIndexBuffer2KHR(buffer, offset, size, index_type);
+        } else {
+            cmdbuf.bindIndexBuffer(buffer, offset, index_type);
+        }
+    }
+}
+
+void Scheduler::CommitDynamicState(const Instance& inst) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushDynamicState(dynamic_state, dynamic_state.color_write_mask_skips_);
+    } else {
+        dynamic_state.Commit(inst, CommandBuffer());
+    }
+}
+
+void Scheduler::PushConstants(bool direct_push, vk::PipelineBindPoint bind_point,
+                              vk::PipelineLayout layout, vk::ShaderStageFlags stage_flags,
+                              const Shader::PushData& push_data) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushConstants(direct_push, bind_point, layout, stage_flags, push_data);
+    } else if (direct_push) {
+        const vk::PushConstantsInfo info{
+            .pNext = nullptr,
+            .layout = layout,
+            .stageFlags = stage_flags,
+            .offset = 0u,
+            .size = sizeof(push_data),
+            .pValues = &push_data,
+        };
+        CommandBuffer().pushConstants2(info);
+    } else {
+        CommandBuffer().pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+    }
+}
+
+void Scheduler::PushDescriptors(bool direct_push, vk::PipelineBindPoint bind_point,
+                                vk::PipelineLayout layout, vk::ShaderStageFlags stage_flags,
+                                std::span<const vk::WriteDescriptorSet> writes) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushDescriptors(direct_push, bind_point, layout, stage_flags, writes);
+    } else if (direct_push) {
+        const vk::PushDescriptorSetInfo info{
+            .pNext = nullptr,
+            .stageFlags = stage_flags,
+            .layout = layout,
+            .set = 0u,
+            .descriptorWriteCount = static_cast<u32>(writes.size()),
+            .pDescriptorWrites = writes.data(),
+        };
+        CommandBuffer().pushDescriptorSet2(info);
+    } else {
+        CommandBuffer().pushDescriptorSetKHR(
+            bind_point, layout, 0u,
+            vk::ArrayProxy<const vk::WriteDescriptorSet>(static_cast<u32>(writes.size()),
+                                                         writes.data()));
+    }
+}
+
+void Scheduler::BindHeapDescSet(DescriptorHeap* heap, vk::DescriptorSetLayout desc_layout,
+                                vk::PipelineLayout pipeline_layout,
+                                vk::PipelineBindPoint bind_point, u64 logical_tick,
+                                std::span<const vk::WriteDescriptorSet> writes) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushBindHeapDescSet(heap, desc_layout, pipeline_layout, bind_point,
+                                         logical_tick, writes);
+    } else {
+        const auto desc_set = heap->CommitAtTick(desc_layout, logical_tick);
+        // Callers passing non-const span expect dstSet populated or use writes scratch.
+        auto* mutable_writes = const_cast<vk::WriteDescriptorSet*>(writes.data());
+        for (size_t i = 0; i < writes.size(); ++i) {
+            mutable_writes[i].dstSet = desc_set;
+        }
+        instance.GetDevice().updateDescriptorSets(
+            vk::ArrayProxy<const vk::WriteDescriptorSet>(static_cast<u32>(writes.size()),
+                                                         writes.data()),
+            {});
+        CommandBuffer().bindDescriptorSets(bind_point, pipeline_layout, 0, desc_set, {});
+    }
+}
+
+void Scheduler::ForgetDescLayout(DescriptorHeap* heap, vk::DescriptorSetLayout desc_layout) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushForgetDescLayout(heap, desc_layout);
+    } else {
+        SyncBackendIfAny();
+        heap->Forget(desc_layout);
+    }
+}
+
+void Scheduler::PipelineBarrier2(const vk::MemoryBarrier2* mem,
+                                 std::span<const vk::BufferMemoryBarrier2> bufs,
+                                 std::span<const vk::ImageMemoryBarrier2> imgs,
+                                 vk::DependencyFlags dep_flags) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushPipelineBarrier2(mem, bufs, imgs, dep_flags);
+    } else {
+        vk::DependencyInfo dep_info{};
+        dep_info.dependencyFlags = dep_flags;
+        if (mem) {
+            dep_info.memoryBarrierCount = 1u;
+            dep_info.pMemoryBarriers = mem;
+        }
+        if (!bufs.empty()) {
+            dep_info.bufferMemoryBarrierCount = static_cast<u32>(bufs.size());
+            dep_info.pBufferMemoryBarriers = bufs.data();
+        }
+        if (!imgs.empty()) {
+            dep_info.imageMemoryBarrierCount = static_cast<u32>(imgs.size());
+            dep_info.pImageMemoryBarriers = imgs.data();
+        }
+        CommandBuffer().pipelineBarrier2(dep_info);
+    }
+}
+
+void Scheduler::Draw(u32 num_indices, u32 num_instances, u32 vertex_offset, u32 instance_offset) {
+    ++open_sub_draws_;
+    if (UseAsyncStream()) {
+        cmd_stream_->PushDraw(num_indices, num_instances, vertex_offset, instance_offset);
+    } else {
+        CommandBuffer().draw(num_indices, num_instances, vertex_offset, instance_offset);
+    }
+}
+
+void Scheduler::DrawIndexed(u32 num_indices, u32 num_instances, u32 first_index, s32 vertex_offset,
+                            u32 instance_offset) {
+    ++open_sub_draws_;
+    if (UseAsyncStream()) {
+        cmd_stream_->PushDrawIndexed(num_indices, num_instances, first_index, vertex_offset,
+                                     instance_offset);
+    } else {
+        CommandBuffer().drawIndexed(num_indices, num_instances, first_index, vertex_offset,
+                                    instance_offset);
+    }
+}
+
+void Scheduler::DrawIndirect(bool is_indexed, bool has_count, vk::Buffer buffer, u64 offset,
+                             vk::Buffer count_buffer, u64 count_offset, u32 max_count, u32 stride) {
+    ++open_sub_draws_;
+    if (UseAsyncStream()) {
+        cmd_stream_->PushDrawIndirect(is_indexed, has_count, buffer, offset, count_buffer,
+                                      count_offset, max_count, stride);
+    } else {
+        const auto cmdbuf = CommandBuffer();
+        if (is_indexed) {
+            if (has_count) {
+                cmdbuf.drawIndexedIndirectCount(buffer, offset, count_buffer, count_offset,
+                                                max_count, stride);
+            } else {
+                cmdbuf.drawIndexedIndirect(buffer, offset, max_count, stride);
+            }
+        } else {
+            if (has_count) {
+                cmdbuf.drawIndirectCount(buffer, offset, count_buffer, count_offset, max_count,
+                                         stride);
+            } else {
+                cmdbuf.drawIndirect(buffer, offset, max_count, stride);
+            }
+        }
+    }
+}
+
+void Scheduler::Dispatch(u32 dim_x, u32 dim_y, u32 dim_z) {
+    ++open_sub_disp_;
+    if (UseAsyncStream()) {
+        cmd_stream_->PushDispatch(dim_x, dim_y, dim_z);
+    } else {
+        CommandBuffer().dispatch(dim_x, dim_y, dim_z);
+    }
+}
+
+void Scheduler::DispatchIndirect(vk::Buffer buffer, u64 offset) {
+    ++open_sub_disp_;
+    if (UseAsyncStream()) {
+        cmd_stream_->PushDispatchIndirect(buffer, offset);
+    } else {
+        CommandBuffer().dispatchIndirect(buffer, offset);
+    }
+}
+
+void Scheduler::CopyBuffer(vk::Buffer src, vk::Buffer dst, std::span<const vk::BufferCopy> copies) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushCopyBuffer(src, dst, copies);
+    } else {
+        CommandBuffer().copyBuffer(src, dst, copies);
+    }
+}
+
+void Scheduler::FillBuffer(vk::Buffer dst, u64 offset, u64 size, u32 value) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushFillBuffer(dst, offset, size, value);
+    } else {
+        CommandBuffer().fillBuffer(dst, offset, size, value);
+    }
+}
+
+void Scheduler::UpdateBuffer(vk::Buffer dst, u64 offset, u32 size, const void* data) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushUpdateBuffer(dst, offset, size, data);
+    } else {
+        CommandBuffer().updateBuffer(dst, offset, size, data);
+    }
+}
+
+void Scheduler::CopyBufferToImage(vk::Buffer src, vk::Image dst, vk::ImageLayout layout,
+                                  std::span<const vk::BufferImageCopy> regions) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushCopyBufferToImage(src, dst, layout, regions);
+    } else {
+        CommandBuffer().copyBufferToImage(src, dst, layout, static_cast<u32>(regions.size()),
+                                          regions.data());
+    }
+}
+
+void Scheduler::CopyImageToBuffer(vk::Image src, vk::ImageLayout layout, vk::Buffer dst,
+                                  std::span<const vk::BufferImageCopy> regions) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushCopyImageToBuffer(src, layout, dst, regions);
+    } else {
+        CommandBuffer().copyImageToBuffer(src, layout, dst, static_cast<u32>(regions.size()),
+                                          regions.data());
+    }
+}
+
+void Scheduler::CopyImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
+                          vk::ImageLayout dst_layout, std::span<const vk::ImageCopy> regions) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushCopyImage(src, src_layout, dst, dst_layout, regions);
+    } else {
+        CommandBuffer().copyImage(src, src_layout, dst, dst_layout,
+                                  static_cast<u32>(regions.size()), regions.data());
+    }
+}
+
+void Scheduler::ResolveImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
+                             vk::ImageLayout dst_layout, std::span<const vk::ImageResolve> regions) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushResolveImage(src, src_layout, dst, dst_layout, regions);
+    } else {
+        CommandBuffer().resolveImage(src, src_layout, dst, dst_layout,
+                                     static_cast<u32>(regions.size()), regions.data());
+    }
+}
+
+void Scheduler::ClearColorImage(vk::Image image, vk::ImageLayout layout,
+                                const vk::ClearColorValue& color,
+                                std::span<const vk::ImageSubresourceRange> ranges) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushClearColorImage(image, layout, color, ranges);
+    } else {
+        CommandBuffer().clearColorImage(image, layout, &color, static_cast<u32>(ranges.size()),
+                                        ranges.data());
+    }
+}
+
+void Scheduler::SetViewportScissor(const vk::Viewport& viewport, const vk::Rect2D& scissor) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushSetViewportScissor(viewport, scissor);
+    } else {
+        const auto cmdbuf = CommandBuffer();
+        cmdbuf.setViewportWithCount(viewport);
+        cmdbuf.setScissorWithCount(scissor);
+    }
 }
 
 void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
@@ -664,6 +1159,9 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
             priority_pending_ops.pop();
         }
 
+        if (cmd_stream_) {
+            cmd_stream_->WaitSubmitted(op.gpu_tick);
+        }
         work_semaphore.Wait(op.gpu_tick);
         if (stoken.stop_requested()) {
             break;

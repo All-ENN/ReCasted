@@ -128,8 +128,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     : window{window_}, liverpool{liverpool_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
-      draw_scheduler{instance}, present_scheduler{instance}, flip_scheduler{instance},
-      swapchain{instance, window}, runtime{instance, draw_scheduler},
+      draw_scheduler{instance, EmulatorSettings.IsVkBackendEnabled()}, present_scheduler{instance},
+      flip_scheduler{instance}, swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
     const u32 num_images = swapchain.GetImageCount();
@@ -156,10 +156,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 }
 
 Presenter::~Presenter() {
-    ImGui::Core::Shutdown(instance.GetDevice());
     draw_scheduler.Finish();
     present_scheduler.Finish();
     flip_scheduler.Finish();
+    ImGui::Core::Shutdown(instance.GetDevice());
     Check(draw_scheduler.CommandBuffer().reset());
     Check(present_scheduler.CommandBuffer().reset());
     Check(flip_scheduler.CommandBuffer().reset());
@@ -312,8 +312,28 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
     return {};
 }
 
+template <typename Fn>
+Frame* Presenter::DispatchCachePrepare(Fn&& fn) {
+    if (rasterizer && rasterizer->IsCpAsync()) {
+        Frame* out = nullptr;
+        if (liverpool && liverpool->OnGpuThread()) {
+            rasterizer->RunOnCacheThreadSync([&] { out = fn(); },
+                                             Vulkan::Rasterizer::SyncWaitSite::Presenter);
+        } else {
+            rasterizer->SendCacheCommandSync([&] { out = fn(); });
+        }
+        return out;
+    }
+    return fn();
+}
+
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
+    return DispatchCachePrepare([&] { return PrepareFrameImpl(attribute, cpu_address); });
+}
+
+Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGroup& attribute,
+                                   VAddr cpu_address) {
     const u64 prep_t0 = Common::FencedRDTSC();
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
@@ -392,6 +412,13 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 }
 
 Frame* Presenter::PrepareBlankFrame(bool present_thread) {
+    if (!present_thread) {
+        return DispatchCachePrepare([&] { return PrepareBlankFrameImpl(false); });
+    }
+    return PrepareBlankFrameImpl(true);
+}
+
+Frame* Presenter::PrepareBlankFrameImpl(bool present_thread) {
     // Request a free presentation frame.
     Frame* frame = GetRenderFrame();
 

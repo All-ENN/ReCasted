@@ -132,6 +132,7 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     if (copies.empty()) {
         return;
     }
+    scheduler.ResumeAsync();
     scheduler.EndRendering();
 
     const bool src_is_host = src->mem_type == VideoCore::MemoryType::HostUncached ||
@@ -160,8 +161,7 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
 
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, total_bytes, 0};
-        const auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.copyBuffer(src->Handle(), dst->Handle(), copies);
+        scheduler.CopyBuffer(src->Handle(), dst->Handle(), copies);
     }
     VideoCore::g_perf_stats.rt_copy_buf.fetch_add(1, std::memory_order_relaxed);
 
@@ -180,6 +180,7 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
 }
 
 void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value) {
+    scheduler.ResumeAsync();
     scheduler.EndRendering();
 
     if (IsBufferAccessed(dst, offset, size, true, vk::PipelineStageFlagBits2::eClear,
@@ -189,8 +190,7 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
 
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, size, 1};
-        const auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.fillBuffer(dst->Handle(), offset, size, value);
+        scheduler.FillBuffer(dst->Handle(), offset, size, value);
     }
     VideoCore::g_perf_stats.rt_fill_buf.fetch_add(1, std::memory_order_relaxed);
 
@@ -199,6 +199,7 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
 }
 
 void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
+    scheduler.ResumeAsync();
     scheduler.EndRendering();
 
     if (IsBufferAccessed(dst, offset, sizeof(value), true, vk::PipelineStageFlagBits2::eCopy,
@@ -208,8 +209,7 @@ void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
 
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, sizeof(value), 1};
-        const auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.updateBuffer(dst->Handle(), offset, sizeof(value), &value);
+        scheduler.UpdateBuffer(dst->Handle(), offset, sizeof(value), &value);
     }
 
     AccessBuffer(dst, offset, sizeof(value), vk::PipelineStageFlagBits2::eCopy,
@@ -249,6 +249,9 @@ void Runtime::FinishImageGpuUpdate(VideoCore::Image* dst, VideoCore::ImageFlagBi
     }
     if (!was_valid && dst->HasGpuValidData() && texel_alias_buckets_ &&
         dst->info.guest_address != 0 && dst->info.guest_size != 0) {
+        if (texel_global_epoch_) {
+            texel_global_epoch_->fetch_add(1, std::memory_order_acq_rel);
+        }
         const VAddr addr = dst->info.guest_address;
         const u64 sz = dst->info.guest_size;
         const u64 b0 = addr >> kTexelAliasShift;
@@ -267,11 +270,15 @@ void Runtime::FinishImageGpuUpdate(VideoCore::Image* dst, VideoCore::ImageFlagBi
                     1, std::memory_order_release);
             }
         }
+        if (texel_global_epoch_) {
+            texel_global_epoch_->fetch_add(1, std::memory_order_release);
+        }
     }
 }
 
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                           std::span<const vk::BufferImageCopy> upload_copies) {
+    scheduler.ResumeAsync();
     SetBackingSamples(dst, dst->info.num_samples, false);
     scheduler.EndRendering();
 
@@ -292,9 +299,8 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
 
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, total_bytes, 2};
-        const auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.copyBufferToImage(src->Handle(), dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
-                                 upload_copies);
+        scheduler.CopyBufferToImage(src->Handle(), dst->GetImage(),
+                                    vk::ImageLayout::eTransferDstOptimal, upload_copies);
     }
     VideoCore::g_perf_stats.rt_upload_img.fetch_add(1, std::memory_order_relaxed);
 
@@ -309,6 +315,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
 
 void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
                             std::span<const vk::BufferImageCopy> download_copies) {
+    scheduler.ResumeAsync();
     SetBackingSamples(src, src->info.num_samples);
     scheduler.EndRendering();
 
@@ -329,9 +336,8 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
 
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, total_bytes, 3};
-        auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.copyImageToBuffer(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->Handle(),
-                                 download_copies);
+        scheduler.CopyImageToBuffer(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                                    dst->Handle(), download_copies);
     }
     VideoCore::g_perf_stats.rt_download_img.fetch_add(1, std::memory_order_relaxed);
 
@@ -421,6 +427,7 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
         regions.push_back(region);
     }
 
+    scheduler.ResumeAsync();
     scheduler.EndRendering();
 
     bool needs_flush =
@@ -434,9 +441,8 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
 
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, src->info.guest_size, 4};
-        auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
-                         vk::ImageLayout::eTransferDstOptimal, regions);
+        scheduler.CopyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
+                            vk::ImageLayout::eTransferDstOptimal, regions);
     }
 
     FinishImageGpuUpdate(dst, src->flags & VideoCore::ImageFlagBits::GpuModified);
@@ -466,6 +472,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
     };
     const auto copy_size = BufferImageCopySize(buffer_copy, src->info.pixel_format);
 
+    scheduler.ResumeAsync();
     scheduler.EndRendering();
 
     bool needs_flush =
@@ -482,9 +489,8 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
 
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, copy_size, 4};
-        auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.copyImageToBuffer(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
-                                 buffer->Handle(), buffer_copy);
+        scheduler.CopyImageToBuffer(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                                    buffer->Handle(), std::span<const vk::BufferImageCopy>{&buffer_copy, 1});
 
         const vk::MemoryBarrier2 post_copy_barrier = {
             .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
@@ -492,16 +498,13 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
             .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
             .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
         };
-        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-            .dependencyFlags = vk::DependencyFlagBits::eByRegion,
-            .memoryBarrierCount = 1u,
-            .pMemoryBarriers = &post_copy_barrier,
-        });
+        scheduler.PipelineBarrier2(&post_copy_barrier, {}, {}, vk::DependencyFlagBits::eByRegion);
 
         buffer_copy.imageSubresource.aspectMask =
             dst->aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
-        cmdbuf.copyBufferToImage(buffer->Handle(), dst->GetImage(),
-                                 vk::ImageLayout::eTransferDstOptimal, buffer_copy);
+        scheduler.CopyBufferToImage(buffer->Handle(), dst->GetImage(),
+                                    vk::ImageLayout::eTransferDstOptimal,
+                                    std::span<const vk::BufferImageCopy>{&buffer_copy, 1});
     }
 
     FinishImageGpuUpdate(dst, src->flags & VideoCore::ImageFlagBits::GpuModified);
@@ -540,6 +543,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     SetBackingSamples(dst, dst->info.num_samples);
     SetBackingSamples(src, src->info.num_samples);
 
+    scheduler.ResumeAsync();
     scheduler.EndRendering();
 
     bool needs_flush =
@@ -553,9 +557,9 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
 
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, src->info.guest_size, 4};
-        const auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
-                         vk::ImageLayout::eTransferDstOptimal, image_copy);
+        scheduler.CopyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
+                            vk::ImageLayout::eTransferDstOptimal,
+                            std::span<const vk::ImageCopy>{&image_copy, 1});
     }
 
     FinishImageGpuUpdate(dst, src->flags & VideoCore::ImageFlagBits::GpuModified);
@@ -599,6 +603,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
 
 void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
                                const VideoCore::SubresourceRange& sub_range) {
+    scheduler.ResumeAsync();
     scheduler.EndRendering();
 
     bool needs_flush =
@@ -632,9 +637,9 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
 
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, dst->info.guest_size, 4};
-        const auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
-                         vk::ImageLayout::eTransferDstOptimal, region);
+        scheduler.CopyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
+                            vk::ImageLayout::eTransferDstOptimal,
+                            std::span<const vk::ImageCopy>{&region, 1});
     }
 
     FinishImageGpuUpdate(dst, VideoCore::ImageFlagBits::GpuModified, true);
@@ -643,6 +648,7 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
 void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
                            const VideoCore::SubresourceRange& src_range,
                            const VideoCore::SubresourceRange& dst_range) {
+    scheduler.ResumeAsync();
     SetBackingSamples(dst, 1, false);
     scheduler.EndRendering();
 
@@ -660,7 +666,6 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
 
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, src->info.guest_size, 4};
-        const auto cmdbuf = scheduler.CommandBuffer();
         const auto [src_layers, dst_layers] = SanitizeCopyLayers(src->info, dst->info, 1);
         if (!needs_resolve) {
             const vk::ImageCopy region = {
@@ -680,8 +685,9 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
                 .dstOffset = {0, 0, 0},
                 .extent = {src->info.size.width, src->info.size.height, 1},
             };
-            cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
-                             vk::ImageLayout::eTransferDstOptimal, region);
+            scheduler.CopyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                                dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
+                                std::span<const vk::ImageCopy>{&region, 1});
         } else {
             const vk::ImageResolve region = {
                 .srcSubresource{
@@ -700,8 +706,9 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
                 .dstOffset = {0, 0, 0},
                 .extent = {src->info.size.width, src->info.size.height, 1},
             };
-            cmdbuf.resolveImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
-                                dst->GetImage(), vk::ImageLayout::eTransferDstOptimal, region);
+            scheduler.ResolveImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                                   dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
+                                   std::span<const vk::ImageResolve>{&region, 1});
         }
     }
 
@@ -710,6 +717,7 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
 
 void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
                          const vk::ClearValue& clear_value) {
+    scheduler.ResumeAsync();
     scheduler.EndRendering();
 
     const bool needs_flush =
@@ -728,9 +736,9 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
     };
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Transfer, dst->info.guest_size, 1};
-        const auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.clearColorImage(dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
-                               clear_value.color, vk_range);
+        scheduler.ClearColorImage(dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
+                                  clear_value.color,
+                                  std::span<const vk::ImageSubresourceRange>{&vk_range, 1});
     }
 
     FinishImageGpuUpdate(dst, VideoCore::ImageFlagBits::GpuModified, true);
@@ -827,7 +835,7 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
 
 bool Runtime::IsBufferAccessedSlow(const VideoCore::Buffer* handle, u64 offset, u64 size,
                                    bool check_read_access, vk::PipelineStageFlags2 dst_stage,
-                                   vk::AccessFlags2 dst_access) {
+                                   vk::AccessFlags2 dst_access, u32 atomic_tag) {
     BufferBarriers* r = FindResource(handle);
     if (!r) {
         return false;
@@ -843,6 +851,9 @@ bool Runtime::IsBufferAccessedSlow(const VideoCore::Buffer* handle, u64 offset, 
         }
         if ((span.vis_stage & dst_stage) == dst_stage &&
             (span.vis_access & dst_access) == dst_access) {
+            continue;
+        }
+        if (atomic_tag != 0 && span.atomic_tag == atomic_tag && span.src_stage == dst_stage) {
             continue;
         }
         // Cover the entire unconsumed write span so neighboring accesses from the same upload or
@@ -902,7 +913,8 @@ bool Runtime::BarrierPendingBufferWrites(vk::PipelineStageFlags2 dst_stage,
 }
 
 void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
-                           vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access) {
+                           vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+                           u32 atomic_tag) {
     if (size == 0) {
         return;
     }
@@ -919,9 +931,12 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         vk::AccessFlagBits2::eDepthStencilAttachmentWrite | vk::AccessFlagBits2::eTransferWrite |
         vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eTransformFeedbackWriteEXT;
 
-    if (handle == untracked_buffer) {
+    if (handle == untracked_buffer || handle == front_untracked_buffer) {
         ASSERT_MSG(!(src_access & WRITE_MASK), "Write reported for the untracked buffer");
         ++untracked_skips;
+        return;
+    }
+    if (handle->is_stream_buffer && !(src_access & WRITE_MASK)) {
         return;
     }
 
@@ -934,10 +949,10 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
 
     if (const auto w_acc = src_access & WRITE_MASK; w_acc) {
         handle->rt_write_gen = rt_bar_gen_;
-        ApplyWriteOverlay(*resource, range.start, range.end, true, src_stage, w_acc);
+        ApplyWriteOverlay(*resource, range.start, range.end, true, src_stage, w_acc, atomic_tag);
     }
 
-    if (src_access & READ_MASK) {
+    if (atomic_tag == 0 && (src_access & READ_MASK)) {
         if (covered_range_skip) {
             ++barrier_adds;
             for (const auto& m : resource->read_memo) {
@@ -1076,8 +1091,11 @@ void Runtime::FlushBarriers() {
     scheduler.EndRendering();
     {
         ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Barrier};
-        const auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.pipelineBarrier2(dep_info);
+        ASSERT(dep_info.memoryBarrierCount <= 1);
+        scheduler.PipelineBarrier2(
+            dep_info.memoryBarrierCount ? dep_info.pMemoryBarriers : nullptr,
+            {dep_info.pBufferMemoryBarriers, dep_info.bufferMemoryBarrierCount},
+            {dep_info.pImageMemoryBarriers, dep_info.imageMemoryBarrierCount});
     }
 
     VideoCore::g_perf_stats.rt_flush_barriers.fetch_add(1, std::memory_order_relaxed);
@@ -1148,10 +1166,7 @@ void Runtime::FlushOnSubmit() {
         scheduler.EndRendering();
         {
             ScopedGpuProfZone prof{scheduler, Scheduler::GpuProfKind::Barrier};
-            scheduler.CommandBuffer().pipelineBarrier2(vk::DependencyInfo{
-                .memoryBarrierCount = 1u,
-                .pMemoryBarriers = &submit_mem,
-            });
+            scheduler.PipelineBarrier2(&submit_mem, {}, {});
         }
         VideoCore::g_perf_stats.rt_flush_barriers.fetch_add(1, std::memory_order_relaxed);
         if (ended_render) {
@@ -1209,13 +1224,15 @@ void Runtime::AddPendingBarrier(const PendingBufferBarrier& barrier) {
 }
 
 void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_new_write,
-                                vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
+                                vk::PipelineStageFlags2 stage, vk::AccessFlags2 access,
+                                u32 atomic_tag) {
     static constexpr size_t kMaxWriteSpans = 64;
     const size_t old_count = bb.writes.size();
     boost::container::small_vector<WriteSpan, kMaxWriteSpans + 4> next;
 
     vk::PipelineStageFlags2 merged_src_stage = stage;
     vk::AccessFlags2 merged_src_access = access;
+    u32 merged_atomic_tag = atomic_tag;
 
     for (const auto& s : bb.writes) {
         if (s.end <= start || s.start >= end) {
@@ -1230,12 +1247,16 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
                 .src_access = s.src_access,
                 .vis_stage = s.vis_stage,
                 .vis_access = s.vis_access,
+                .atomic_tag = s.atomic_tag,
             });
         }
         if (is_new_write) {
             if ((s.vis_stage & stage) != stage || (s.vis_access & access) != access) {
                 merged_src_stage |= s.src_stage;
                 merged_src_access |= s.src_access;
+                if (s.atomic_tag != atomic_tag || s.src_stage != stage) {
+                    merged_atomic_tag = 0;
+                }
             }
         } else {
             next.push_back(WriteSpan{
@@ -1245,6 +1266,7 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
                 .src_access = s.src_access,
                 .vis_stage = s.vis_stage | stage,
                 .vis_access = s.vis_access | access,
+                .atomic_tag = 0,
             });
         }
         if (s.end > end) {
@@ -1255,6 +1277,7 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
                 .src_access = s.src_access,
                 .vis_stage = s.vis_stage,
                 .vis_access = s.vis_access,
+                .atomic_tag = s.atomic_tag,
             });
         }
     }
@@ -1263,7 +1286,7 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
         bool merged_adjacent = false;
         for (auto& tail : next) {
             if (!tail.vis_stage && !tail.vis_access && tail.src_stage == merged_src_stage &&
-                tail.src_access == merged_src_access &&
+                tail.src_access == merged_src_access && tail.atomic_tag == merged_atomic_tag &&
                 (tail.end == start || tail.start == end)) {
                 tail.start = std::min(tail.start, start);
                 tail.end = std::max(tail.end, end);
@@ -1279,6 +1302,7 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
                 .src_access = merged_src_access,
                 .vis_stage = {},
                 .vis_access = {},
+                .atomic_tag = merged_atomic_tag,
             });
         }
     }
@@ -1292,6 +1316,10 @@ void Runtime::ApplyWriteOverlay(BufferBarriers& bb, u64 start, u64 end, bool is_
             combined.src_access |= next[i].src_access;
             combined.vis_stage &= next[i].vis_stage;
             combined.vis_access &= next[i].vis_access;
+            if (next[i].atomic_tag != combined.atomic_tag ||
+                next[i].src_stage != combined.src_stage) {
+                combined.atomic_tag = 0;
+            }
         }
         bb.writes.assign(1, combined);
     } else {

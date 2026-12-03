@@ -234,6 +234,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     const auto staging = runtime.GetStagingPool().Request(resident_size, MemoryType::DeviceLocal,
                                                           256, false, true);
 
+    scheduler.ResumeAsync();
     scheduler.EndRendering();
     if (runtime.IsBufferAccessed(in_buffer, in_offset, resident_size, false,
                                  vk::PipelineStageFlagBits2::eComputeShader,
@@ -241,10 +242,9 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
         runtime.FlushBarriers();
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
     // A layout without push constants: the compute dedup slots must not outlive this bind.
     VideoCore::Skipcache::Framework::Instance().BumpForeignPipelineGen(1);
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, GetTilingPipeline(info, false));
+    scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, GetTilingPipeline(info, false));
 
     const vk::DescriptorBufferInfo tiled_buffer_info{
         .buffer = in_buffer->Handle(),
@@ -285,14 +285,15 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
         },
     }};
     VideoCore::Skipcache::Framework::Instance().BumpForeignPushGen(1);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pl_layout, 0, set_writes);
+    scheduler.PushDescriptors(false, vk::PipelineBindPoint::eCompute, *pl_layout,
+                              vk::ShaderStageFlagBits::eCompute, set_writes);
 
     const auto dim_x = (resident_size / (info.num_bits / 8)) / 64;
     const u32 prof_zone = scheduler.IsGpuProfActive()
                               ? scheduler.ProfOpenZone(Vulkan::Scheduler::GpuProfKind::Compute,
                                                        0xDE711EULL, dim_x)
                               : Vulkan::Scheduler::kInvalidProfZone;
-    cmdbuf.dispatch(dim_x, 1, 1);
+    scheduler.Dispatch(dim_x, 1, 1);
     scheduler.ProfCloseZone(prof_zone);
     g_perf_stats.detile_cnt.fetch_add(1, std::memory_order_relaxed);
 
@@ -342,8 +343,8 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
 
     // A layout without push constants: the compute dedup slots must not outlive this bind.
     VideoCore::Skipcache::Framework::Instance().BumpForeignPipelineGen(1);
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, GetTilingPipeline(info, true));
+    scheduler.ResumeAsync();
+    scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, GetTilingPipeline(info, true));
 
     const vk::DescriptorBufferInfo tiled_buffer_info{
         .buffer = out_buffer->Handle(),
@@ -384,14 +385,15 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
         },
     }};
     VideoCore::Skipcache::Framework::Instance().BumpForeignPushGen(1);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pl_layout, 0, set_writes);
+    scheduler.PushDescriptors(false, vk::PipelineBindPoint::eCompute, *pl_layout,
+                              vk::ShaderStageFlagBits::eCompute, set_writes);
 
     const auto dim_x = (resident_size / (info.num_bits / 8)) / 64;
     const u32 prof_zone = scheduler.IsGpuProfActive()
                               ? scheduler.ProfOpenZone(Vulkan::Scheduler::GpuProfKind::Compute,
                                                        0x711EULL, dim_x)
                               : Vulkan::Scheduler::kInvalidProfZone;
-    cmdbuf.dispatch(dim_x, 1, 1);
+    scheduler.Dispatch(dim_x, 1, 1);
     scheduler.ProfCloseZone(prof_zone);
     g_perf_stats.tile_cnt.fetch_add(1, std::memory_order_relaxed);
 

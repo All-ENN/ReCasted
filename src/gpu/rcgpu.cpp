@@ -87,11 +87,35 @@ struct RegionLookupCache {
     u32 last_hit = 0;
 };
 RegionLookupCache g_gpu_region_cache;
+RegionLookupCache g_cache_region_cache;
 thread_local RegionLookupCache tls_region_cache;
 const uint64_t* const g_generation_ptr = runtime_memory_generation();
 
+enum class RegionCacheTarget : u8 { Gpu, Cache, Tls };
+
 [[gnu::noinline]] RegionLookupCache& GetTlsRegionCacheSlow() noexcept {
     return tls_region_cache;
+}
+
+inline RegionCacheTarget CurrentRegionCacheTarget() noexcept {
+    // Check GPU thread first so M1 (same thread for GPU & cache) uses g_gpu_region_cache.
+    if (Core::MemoryManager::OnGpuThreadFast()) [[likely]] {
+        return RegionCacheTarget::Gpu;
+    }
+    if (Core::MemoryManager::OnCacheThreadFast()) [[likely]] {
+        return RegionCacheTarget::Cache;
+    }
+    return RegionCacheTarget::Tls;
+}
+
+inline RegionLookupCache& GetRegionCache(RegionCacheTarget target) noexcept {
+    if (target == RegionCacheTarget::Gpu) [[likely]] {
+        return g_gpu_region_cache;
+    }
+    if (target == RegionCacheTarget::Cache) [[likely]] {
+        return g_cache_region_cache;
+    }
+    return GetTlsRegionCacheSlow();
 }
 
 inline int FindRegionHit(RegionLookupCache& cache, VAddr address, u64 generation) noexcept {
@@ -154,8 +178,8 @@ inline u64 ResolveSpanClamp(const RegionLookupCache& cache, int idx, VAddr virtu
 }
 
 [[gnu::noinline]] u64 ClampRangeSlow(VAddr virtual_addr, u64 size, const void** out_backing,
-                                      bool on_gpu) {
-    auto& cache = on_gpu ? g_gpu_region_cache : GetTlsRegionCacheSlow();
+                                      RegionCacheTarget target) {
+    auto& cache = GetRegionCache(target);
     const u64 generation = __atomic_load_n(g_generation_ptr, __ATOMIC_ACQUIRE);
     if (!(generation & 1)) {
         int idx = FindRegionHit(cache, virtual_addr, generation);
@@ -176,8 +200,9 @@ inline u64 ResolveSpanClamp(const RegionLookupCache& cache, int idx, VAddr virtu
     return runtime_memory_clamp(virtual_addr, size);
 }
 
-[[gnu::noinline]] void CopySparseMemorySlow(VAddr source, u8* dest, u64 size, bool on_gpu) {
-    auto& cache = on_gpu ? g_gpu_region_cache : GetTlsRegionCacheSlow();
+[[gnu::noinline]] void CopySparseMemorySlow(VAddr source, u8* dest, u64 size,
+                                            RegionCacheTarget target) {
+    auto& cache = GetRegionCache(target);
     while (size > 0) {
         const u64 generation = __atomic_load_n(g_generation_ptr, __ATOMIC_ACQUIRE);
         if (generation & 1) {
@@ -214,8 +239,7 @@ inline u64 ResolveSpanClamp(const RegionLookupCache& cache, int idx, VAddr virtu
 bool CachedMapped(VAddr address, u64 size) {
     const u64 generation = __atomic_load_n(g_generation_ptr, __ATOMIC_ACQUIRE);
     if (generation & 1) return false;
-    auto& cache = Core::MemoryManager::OnGpuThreadFast() ? g_gpu_region_cache
-                                                         : GetTlsRegionCacheSlow();
+    auto& cache = GetRegionCache(CurrentRegionCacheTarget());
     int idx = FindRegionHit(cache, address, generation);
     if (idx < 0) {
         idx = PopulateRegionMiss(cache, address, generation);
@@ -286,22 +310,24 @@ inline u64 ClampRangeFastImpl(VAddr virtual_addr, u64 size, const void*& out_bac
     }
     if (!size) return 0;
     const void** const out_ptr = kResolve ? &out_backing : nullptr;
-    if (!MemoryManager::OnGpuThreadFast()) [[unlikely]] {
-        return ClampRangeSlow(virtual_addr, size, out_ptr, false);
+    const auto target = CurrentRegionCacheTarget();
+    if (target == RegionCacheTarget::Tls) [[unlikely]] {
+        return ClampRangeSlow(virtual_addr, size, out_ptr, target);
     }
     const u64 generation = __atomic_load_n(g_generation_ptr, __ATOMIC_ACQUIRE);
     if (generation & 1) [[unlikely]] {
-        return ClampRangeSlow(virtual_addr, size, out_ptr, true);
+        return ClampRangeSlow(virtual_addr, size, out_ptr, target);
     }
-    const int idx = FindRegionHit(g_gpu_region_cache, virtual_addr, generation);
+    auto& cache = target == RegionCacheTarget::Gpu ? g_gpu_region_cache : g_cache_region_cache;
+    const int idx = FindRegionHit(cache, virtual_addr, generation);
     if (idx >= 0) [[likely]] {
         if constexpr (kResolve) {
-            return ResolveSpanClamp(g_gpu_region_cache, idx, virtual_addr, size, out_backing);
+            return ResolveSpanClamp(cache, idx, virtual_addr, size, out_backing);
         }
-        const uintptr_t ce = g_gpu_region_cache.spans[idx].contig_end;
+        const uintptr_t ce = cache.spans[idx].contig_end;
         return ce == 0 ? 0 : std::min<u64>(size, ce - virtual_addr);
     }
-    return ClampRangeSlow(virtual_addr, size, out_ptr, true);
+    return ClampRangeSlow(virtual_addr, size, out_ptr, target);
 }
 
 u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
@@ -320,21 +346,28 @@ void MemoryManager::CopySparseMemory(VAddr source, u8* dest, u64 size) {
     // Reading guest virtual addresses directly risks faults against GPU page tracking (PROT_NONE)
     // or race conditions with concurrent munmap during scene transitions.
     if (source >= 0x10'0000'0000ULL) {
-        if (!MemoryManager::OnGpuThreadFast()) [[unlikely]] {
-            CopySparseMemorySlow(source, dest, size, false);
+        std::optional<GuestCopyScope> copy_scope;
+        if (!MemoryManager::InGuestCopyScope()) {
+            copy_scope.emplace(this);
+        }
+        const auto target = CurrentRegionCacheTarget();
+        if (target == RegionCacheTarget::Tls) [[unlikely]] {
+            CopySparseMemorySlow(source, dest, size, target);
             return;
         }
         const u64 generation = __atomic_load_n(g_generation_ptr, __ATOMIC_ACQUIRE);
         if (!(generation & 1)) [[likely]] {
-            const int idx = FindRegionHit(g_gpu_region_cache, source, generation);
+            auto& cache =
+                target == RegionCacheTarget::Gpu ? g_gpu_region_cache : g_cache_region_cache;
+            const int idx = FindRegionHit(cache, source, generation);
             if (idx >= 0) [[likely]] {
-                const auto& s = g_gpu_region_cache.spans[idx];
+                const auto& s = cache.spans[idx];
                 if (size <= s.end - source) [[likely]] {
                     if (s.contig_end == 0) {
                         std::memset(dest, 0, size);
                         return;
                     }
-                    const uintptr_t delta = g_gpu_region_cache.backing_delta[idx];
+                    const uintptr_t delta = cache.backing_delta[idx];
                     if (delta != RegionLookupCache::kNoBacking) [[likely]] {
                         std::memcpy(
                             dest,
@@ -345,7 +378,7 @@ void MemoryManager::CopySparseMemory(VAddr source, u8* dest, u64 size) {
                 }
             }
         }
-        CopySparseMemorySlow(source, dest, size, true);
+        CopySparseMemorySlow(source, dest, size, target);
         return;
     }
     if (CachedMapped(source, size)) {

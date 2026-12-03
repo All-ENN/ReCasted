@@ -224,6 +224,11 @@ public:
         pre_compile_user_ = user;
     }
 
+    void SetPreReplaceHook(void (*hook)(void*), void* user) {
+        pre_replace_hook_ = hook;
+        pre_replace_user_ = user;
+    }
+
     /// Per-300-frame telemetry drains, called once per window from the rasterizer.
     void DumpKeyReuseStats();
     void DumpProgramIdentityStats();
@@ -256,6 +261,9 @@ private:
                     std::string_view ext);
     std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::HwStage stage, size_t perm_idx,
                                                    std::string_view ext);
+    static void ScanCommutingBufferAtomics(Shader::Info& info, std::span<const u32> spv,
+                                           u32 start_unified, bool merge);
+    static void MergeCommutingBufferTags(Shader::Info& dst, const Shader::Info& src);
     vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                    const std::span<const u32>& code, size_t perm_idx,
                                    Shader::Backend::Bindings& binding);
@@ -453,6 +461,8 @@ private:
     u64 lookup_pipe_gen_{}; // pipe_gen of the current pipeline lookup
     void (*pre_compile_hook_)(void*){};
     void* pre_compile_user_{};
+    void (*pre_replace_hook_)(void*){};
+    void* pre_replace_user_{};
     u8 spec_fp_canonical{};
     bool spec_fp_validate{}; // ValidateOnly mode: every hit is rebuilt and compared
     bool spec_fp_slot_inplace{};

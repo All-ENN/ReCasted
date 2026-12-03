@@ -1,6 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#define SPV_ENABLE_UTILITY_CODE
+#include <spirv/unified1/spirv.hpp>
+
+#include <array>
+#include <bit>
+#include <limits>
+#include <span>
+#include <vector>
+
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -18,6 +27,327 @@ static constexpr u32 PipelineKeyVersion = 3u;
 } // namespace Serialization
 
 namespace Vulkan {
+
+namespace {
+
+constexpr s32 CommutingAtomicOpBit(spv::Op op) noexcept {
+    switch (op) {
+    case spv::Op::OpAtomicSMin:
+        return 0;
+    case spv::Op::OpAtomicUMin:
+        return 1;
+    case spv::Op::OpAtomicFMinEXT:
+        return 2;
+    case spv::Op::OpAtomicSMax:
+        return 3;
+    case spv::Op::OpAtomicUMax:
+        return 4;
+    case spv::Op::OpAtomicFMaxEXT:
+        return 5;
+    case spv::Op::OpAtomicIAdd:
+        return 6;
+    case spv::Op::OpAtomicAnd:
+        return 7;
+    case spv::Op::OpAtomicOr:
+        return 8;
+    case spv::Op::OpAtomicXor:
+        return 9;
+    default:
+        return -1;
+    }
+}
+
+constexpr bool IsPointerForwardOp(spv::Op op) noexcept {
+    switch (op) {
+    case spv::Op::OpAccessChain:
+    case spv::Op::OpInBoundsAccessChain:
+    case spv::Op::OpPtrAccessChain:
+    case spv::Op::OpInBoundsPtrAccessChain:
+    case spv::Op::OpCopyObject:
+        return true;
+    default:
+        return false;
+    }
+}
+
+template <typename Fn>
+void ForEachFunctionOperandId(spv::Op op, std::span<const u32> spv, size_t off, u32 wc,
+                              u32 op_start, Fn&& fn) {
+    auto emit_range = [&](u32 begin, u32 end) {
+        const u32 hi = std::min(end, wc);
+        for (u32 k = begin; k < hi; ++k) {
+            fn(k, spv[off + k]);
+        }
+    };
+    switch (op) {
+    case spv::Op::OpFunction:
+    case spv::Op::OpFunctionParameter:
+    case spv::Op::OpFunctionEnd:
+    case spv::Op::OpLabel:
+    case spv::Op::OpLine:
+    case spv::Op::OpNoLine:
+        return;
+    case spv::Op::OpExtInst:
+        emit_range(3, 4);
+        emit_range(5, wc);
+        return;
+    case spv::Op::OpVectorShuffle:
+    case spv::Op::OpCompositeInsert:
+        emit_range(3, 5);
+        return;
+    case spv::Op::OpCompositeExtract:
+        emit_range(3, 4);
+        return;
+    case spv::Op::OpSelectionMerge:
+        emit_range(1, 2);
+        return;
+    case spv::Op::OpLoopMerge:
+        emit_range(1, 3);
+        return;
+    case spv::Op::OpBranchConditional:
+        emit_range(1, 4);
+        return;
+    case spv::Op::OpLifetimeStart:
+    case spv::Op::OpLifetimeStop:
+        emit_range(1, 2);
+        return;
+    case spv::Op::OpLoad:
+        emit_range(3, 4);
+        return;
+    case spv::Op::OpStore:
+    case spv::Op::OpCopyMemory:
+        emit_range(1, 3);
+        return;
+    case spv::Op::OpCopyMemorySized:
+        emit_range(1, 4);
+        return;
+    default:
+        emit_range(op_start, wc);
+        return;
+    }
+}
+
+} // namespace
+
+void PipelineCache::MergeCommutingBufferTags(Shader::Info& dst, const Shader::Info& src) {
+    for (size_t i = 0; i < Shader::NUM_BUFFERS; ++i) {
+        if (dst.commuting_buf_tags[i] != src.commuting_buf_tags[i]) {
+            dst.commuting_buf_tags[i] = 0;
+        }
+    }
+}
+
+void PipelineCache::ScanCommutingBufferAtomics(Shader::Info& info, std::span<const u32> spv,
+                                               u32 start_unified, bool merge) {
+    std::array<u32, Shader::NUM_BUFFERS> tags{};
+    auto commit = [&] {
+        if (!merge) {
+            info.commuting_buf_tags = tags;
+        } else {
+            for (size_t i = 0; i < Shader::NUM_BUFFERS; ++i) {
+                if (info.commuting_buf_tags[i] != tags[i]) {
+                    info.commuting_buf_tags[i] = 0;
+                }
+            }
+        }
+    };
+
+    const u32 n_bufs = static_cast<u32>(info.buffers.size());
+    if (n_bufs == 0 || spv.size() < 5 || spv[0] != spv::MagicNumber) {
+        commit();
+        return;
+    }
+
+    bool any_eligible = false;
+    for (const auto& desc : info.buffers) {
+        if (desc.is_written && !desc.IsSpecial() && !desc.is_formatted) {
+            any_eligible = true;
+            break;
+        }
+    }
+    if (!any_eligible) {
+        commit();
+        return;
+    }
+
+    const u32 bound = spv[3];
+    if (bound == 0 || bound > (1u << 22)) {
+        commit();
+        return;
+    }
+
+    static constexpr u32 kNoBinding = std::numeric_limits<u32>::max();
+    std::vector<u32> id_binding(bound, kNoBinding);
+    std::vector<u32> id_desc_set(bound, 0u);
+    std::vector<u8> is_ssbo_ptr_type(bound, 0u);
+    std::vector<u8> id_used_in_func(bound, 0u);
+
+    // Pass 1: gather bindings, StorageBuffer pointer types, and SSA value uses in functions.
+    bool in_func = false;
+    for (size_t off = 5; off < spv.size();) {
+        const u32 word = spv[off];
+        const u32 wc = word >> 16;
+        const auto op = static_cast<spv::Op>(word & 0xFFFFu);
+        if (wc == 0 || off + wc > spv.size()) {
+            commit();
+            return;
+        }
+
+        if (op == spv::Op::OpFunction) {
+            in_func = true;
+            off += wc;
+            continue;
+        }
+        if (op == spv::Op::OpFunctionEnd) {
+            in_func = false;
+            off += wc;
+            continue;
+        }
+
+        if (!in_func) {
+            if (op == spv::Op::OpGroupDecorate) {
+                commit();
+                return;
+            }
+            if (op == spv::Op::OpDecorate && wc >= 4) {
+                const u32 target = spv[off + 1];
+                if (target < bound) {
+                    const auto deco = static_cast<spv::Decoration>(spv[off + 2]);
+                    if (deco == spv::DecorationBinding) {
+                        id_binding[target] = spv[off + 3];
+                    } else if (deco == spv::DecorationDescriptorSet) {
+                        id_desc_set[target] = spv[off + 3];
+                    }
+                }
+            } else if (op == spv::Op::OpTypePointer && wc >= 4) {
+                const u32 res_id = spv[off + 1];
+                if (res_id < bound &&
+                    static_cast<spv::StorageClass>(spv[off + 2]) ==
+                        spv::StorageClassStorageBuffer) {
+                    is_ssbo_ptr_type[res_id] = 1u;
+                }
+            }
+        } else {
+            bool has_res = false;
+            bool has_type = false;
+            spv::HasResultAndType(op, &has_res, &has_type);
+            const u32 op_start = 1u + (has_type ? 1u : 0u) + (has_res ? 1u : 0u);
+            ForEachFunctionOperandId(op, spv, off, wc, op_start, [&](u32, u32 id) {
+                if (id < bound) {
+                    id_used_in_func[id] = 1u;
+                }
+            });
+        }
+        off += wc;
+    }
+
+    std::vector<s32> ptr_buf_idx(bound, -1);
+    std::array<u8, Shader::NUM_BUFFERS> disqualified{};
+    std::array<u32, Shader::NUM_BUFFERS> op_mask{};
+
+    // Pass 2: track StorageBuffer variable aliases and validate every instruction touching them.
+    in_func = false;
+    for (size_t off = 5; off < spv.size();) {
+        const u32 word = spv[off];
+        const u32 wc = word >> 16;
+        const auto op = static_cast<spv::Op>(word & 0xFFFFu);
+
+        if (op == spv::Op::OpFunction) {
+            in_func = true;
+            off += wc;
+            continue;
+        }
+        if (op == spv::Op::OpFunctionEnd) {
+            in_func = false;
+            off += wc;
+            continue;
+        }
+
+        if (!in_func) {
+            if (op == spv::Op::OpVariable && wc >= 4) {
+                const u32 res_id = spv[off + 2];
+                const auto sc = static_cast<spv::StorageClass>(spv[off + 3]);
+                if (res_id < bound && sc == spv::StorageClassStorageBuffer &&
+                    id_desc_set[res_id] == 0u && id_binding[res_id] != kNoBinding &&
+                    id_binding[res_id] >= start_unified) {
+                    const u32 rel = id_binding[res_id] - start_unified;
+                    if (rel < n_bufs) {
+                        ptr_buf_idx[res_id] = static_cast<s32>(rel);
+                    }
+                }
+            }
+            off += wc;
+            continue;
+        }
+
+        bool has_res = false;
+        bool has_type = false;
+        spv::HasResultAndType(op, &has_res, &has_type);
+        const u32 op_start = 1u + (has_type ? 1u : 0u) + (has_res ? 1u : 0u);
+
+        if (has_type && spv[off + 1] < bound && is_ssbo_ptr_type[spv[off + 1]]) {
+            if (IsPointerForwardOp(op) && wc >= 4 && has_res && spv[off + 2] < bound) {
+                const u32 base = spv[off + 3];
+                if (base < bound && ptr_buf_idx[base] >= 0) {
+                    ptr_buf_idx[spv[off + 2]] = ptr_buf_idx[base];
+                }
+                for (u32 k = 4; k < wc; ++k) {
+                    const u32 idx_id = spv[off + k];
+                    if (idx_id < bound && ptr_buf_idx[idx_id] >= 0) {
+                        disqualified[ptr_buf_idx[idx_id]] = 1u;
+                    }
+                }
+                off += wc;
+                continue;
+            }
+            // Any control-flow / call instruction producing an SSBO pointer disqualifies all
+            // slots conservatively instead of guessing aliasing across edges.
+            commit();
+            return;
+        }
+
+        const s32 atomic_bit = CommutingAtomicOpBit(op);
+        const bool atomic_ok_shape =
+            atomic_bit >= 0 && wc >= 7 && has_res && has_type && spv[off + 2] < bound &&
+            !id_used_in_func[spv[off + 2]];
+
+        ForEachFunctionOperandId(op, spv, off, wc, op_start, [&](u32 k, u32 id) {
+            if (id >= bound || ptr_buf_idx[id] < 0) {
+                return;
+            }
+            const u32 slot = static_cast<u32>(ptr_buf_idx[id]);
+            if (op == spv::Op::OpArrayLength && k == 3u) {
+                return;
+            }
+            if (atomic_ok_shape && k == 3u) {
+                op_mask[slot] |= (1u << static_cast<u32>(atomic_bit));
+                return;
+            }
+            disqualified[slot] = 1u;
+        });
+
+        off += wc;
+    }
+
+    for (u32 i = 0; i < n_bufs; ++i) {
+        if (disqualified[i] || op_mask[i] == 0u) {
+            continue;
+        }
+        const auto& desc = info.buffers[i];
+        if (!desc.is_written || desc.IsSpecial() || desc.is_formatted) {
+            continue;
+        }
+        if ((op_mask[i] & (op_mask[i] - 1u)) == 0u) {
+            tags[i] = static_cast<u32>(std::countr_zero(op_mask[i])) + 1u;
+        } else {
+            // Multiple distinct commuting ops (e.g. min+max in one occlusion shader) are only
+            // guaranteed to commute with invocations of that same shader program.
+            const u32 h32 = static_cast<u32>(info.pgm_hash ^ (info.pgm_hash >> 32));
+            tags[i] = 0x80000000u | (h32 & 0x7FFFFFFFu);
+        }
+    }
+    commit();
+}
 
 void RegisterPipelineData(const ComputePipelineKey& key,
                           ComputePipeline::SerializationSupport& sdata) {
@@ -300,6 +630,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
         module = CompileSPV(spv, instance.GetDevice());
+        ScanCommutingBufferAtomics(program->info, spv, spec.start.unified, false);
         it_pgm.value() = std::move(program);
     } else {
         // The permutation joins the cached program; its spec must point at that program's info,
@@ -321,6 +652,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
             module = it->module;
         } else {
             module = CompileSPV(spv, instance.GetDevice());
+            ScanCommutingBufferAtomics(it_pgm.value()->info, spv, spec.start.unified, true);
         }
     }
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);

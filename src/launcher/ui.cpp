@@ -165,7 +165,6 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     }
     manual_command_buf_[sizeof(manual_command_buf_) - 1] = '\0';
 
-    status_message_ = "Ready";
     RefreshTrophies();
     RefreshPatches();
 
@@ -859,8 +858,7 @@ void LauncherUI::Render() {
     ImGui::Begin("LauncherRootWindow", nullptr, window_flags);
 
     float header_height = 56.0f * scale_;
-    float footer_height = 56.0f * scale_;
-    float body_height = vp->WorkSize.y - header_height - footer_height;
+    float body_height = vp->WorkSize.y - header_height;
     float sidebar_width = 220.0f * scale_;
     float content_width = vp->WorkSize.x - sidebar_width;
 
@@ -868,16 +866,12 @@ void LauncherUI::Render() {
     ImGui::SetCursorPos(ImVec2(0.0f, 0.0f));
     RenderHeader(vp->WorkSize.x, header_height);
 
-    // 2. Middle Body: Sidebar (220px) + Content Area (Remaining width)
+    // 2. Main Body: Sidebar (220px) + Content Area (Remaining width)
     ImGui::SetCursorPos(ImVec2(0.0f, header_height));
     RenderSidebar(sidebar_width, body_height);
 
     ImGui::SetCursorPos(ImVec2(sidebar_width, header_height));
     RenderContentArea(content_width, body_height);
-
-    // 3. Bottom Footer (Full width, 56px)
-    ImGui::SetCursorPos(ImVec2(0.0f, vp->WorkSize.y - footer_height));
-    RenderFooter(vp->WorkSize.x, footer_height);
 
     ImGui::PopStyleVar();
     ImGui::End();
@@ -971,127 +965,6 @@ void LauncherUI::RenderSidebar(float width, float height) {
     DrawNavTab("Trophies", LauncherTab::Trophies);
     DrawNavTab("Manual Edit", LauncherTab::ManualEdit);
     DrawNavTab("Game Setup", LauncherTab::GameSetup);
-
-    ImGui::EndChild();
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(2);
-}
-
-// =============================================================================
-// Footer (matching .launcher-footer from style.css: summary details + save button)
-// =============================================================================
-void LauncherUI::RenderFooter(float width, float height) {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgSidebar());
-    ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * scale_, 0.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
-
-    ImGui::BeginChild("LauncherFooter", ImVec2(width, height), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-
-    // Draw top border line
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImVec2 win_pos = ImGui::GetWindowPos();
-    dl->AddLine(ImVec2(win_pos.x, win_pos.y), ImVec2(win_pos.x + width, win_pos.y), IM_COL32(56, 56, 56, 255));
-
-    // Summary Details (left side)
-    float content_y = (height - 20.0f * scale_) * 0.5f;
-    ImGui::SetCursorPos(ImVec2(24.0f * scale_, content_y));
-
-    if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
-
-    // Mode resolution description
-    std::string mode_str = config_.graphics.resolution_mode;
-    if (config_.graphics.resolution_mode == "1440p_neo") mode_str = "PS4 Pro (Neo) - 1440p Native";
-    else if (config_.graphics.resolution_mode == "1080p") mode_str = "1080p Direct";
-    else if (config_.graphics.resolution_mode == "900p") mode_str = "900p (-framebuffer 900)";
-    else if (config_.graphics.resolution_mode == "720p") mode_str = "720p (-framebuffer 720)";
-    else if (config_.graphics.resolution_mode == "480p") mode_str = "480p (-framebuffer 480)";
-    else if (config_.graphics.resolution_mode == "240p") mode_str = "240p (-framebuffer 240)";
-
-    std::string fps_str = config_.graphics.force_60fps ? "60 FPS (pkg_settings)" : "30 FPS (PS4 Base)";
-    std::string patch_str = config_.graphics.use_binary_patches ? "Active (patches/)" : "None (--no-patches)";
-
-    std::string lang_str = "English (US)";
-    for (int i = 0; i < kLanguageCount; ++i) {
-        if (config_.language == kLanguages[i].id) {
-            lang_str = kLanguages[i].short_name;
-            break;
-        }
-    }
-
-    std::string vol_str = std::to_string(config_.audio.volume) + "%";
-
-    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
-    ImGui::TextUnformatted("Mode: ");
-    ImGui::SameLine(0, 0);
-    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
-    ImGui::TextUnformatted(mode_str.c_str());
-    ImGui::PopStyleColor();
-
-    ImGui::SameLine(0, 0);
-    ImGui::TextUnformatted(" | FPS: ");
-    ImGui::SameLine(0, 0);
-    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
-    ImGui::TextUnformatted(fps_str.c_str());
-    ImGui::PopStyleColor();
-
-    ImGui::SameLine(0, 0);
-    ImGui::TextUnformatted(" | Patches: ");
-    ImGui::SameLine(0, 0);
-    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
-    ImGui::TextUnformatted(patch_str.c_str());
-    ImGui::PopStyleColor();
-
-    ImGui::SameLine(0, 0);
-    ImGui::TextUnformatted(" | Lang: ");
-    ImGui::SameLine(0, 0);
-    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
-    ImGui::TextUnformatted(lang_str.c_str());
-    ImGui::PopStyleColor();
-
-    ImGui::SameLine(0, 0);
-    ImGui::TextUnformatted(" | Vol: ");
-    ImGui::SameLine(0, 0);
-    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
-    ImGui::TextUnformatted(vol_str.c_str());
-    ImGui::PopStyleColor();
-    ImGui::PopStyleColor();
-
-    // Manual override warning badge
-    if (config_.manual_override.enabled) {
-        ImGui::SameLine(0, 14.0f * scale_);
-        ImVec2 badge_p = ImGui::GetCursorScreenPos();
-        badge_p.y = win_pos.y + (height - 24.0f * scale_) * 0.5f;
-        const char* warn_txt = "[!] CUSTOM COMMAND LINE ACTIVE";
-        ImVec2 warn_sz = ImGui::CalcTextSize(warn_txt);
-        ImVec2 box_sz(warn_sz.x + 16.0f * scale_, 24.0f * scale_);
-
-        dl->AddRectFilled(badge_p, ImVec2(badge_p.x + box_sz.x, badge_p.y + box_sz.y), IM_COL32(56, 40, 0, 255));
-        dl->AddRect(badge_p, ImVec2(badge_p.x + box_sz.x, badge_p.y + box_sz.y), IM_COL32(227, 179, 65, 255));
-        dl->AddText(ImVec2(badge_p.x + 8.0f * scale_, badge_p.y + 4.0f * scale_), IM_COL32(227, 179, 65, 255), warn_txt);
-
-        ImGui::Dummy(box_sz);
-    }
-
-    if (LauncherFonts::Small) ImGui::PopFont();
-
-    // Save Button on Right (width 90px, height 36px, cyan #00d2ff, bold black text)
-    float save_btn_w = 90.0f * scale_;
-    float save_btn_h = 36.0f * scale_;
-    ImGui::SetCursorPos(ImVec2(width - save_btn_w - 24.0f * scale_, (height - save_btn_h) * 0.5f));
-
-    ImGui::PushStyleColor(ImGuiCol_Button, UITheme::ColorCyan());
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, UITheme::ColorCyanHover());
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.0f, 0.72f, 0.90f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(0, 0, 0, 255));
-
-    if (ImGui::Button("Save", ImVec2(save_btn_w, save_btn_h))) {
-        SaveConfig();
-        status_message_ = "Configuration saved successfully.";
-        process_manager_.AppendLog("[" + GetCurrentTimeString() + "] [Launcher] Configuration saved to recasted_config.json.");
-    }
-
-    ImGui::PopStyleColor(4);
 
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
@@ -1200,6 +1073,12 @@ bool LauncherUI::LaunchGame() {
         }
         if (config_.experimental.sync_readbacks) {
             process_manager_.AppendLog("[" + t + "] [Environment] RC_READBACK_LINEAR_ASYNC=0 (Synchronous linear readbacks enabled)");
+        }
+        if (config_.graphics.vk_backend) {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_VK_BACKEND=1 (Async Vulkan command worker enabled)");
+        }
+        if (config_.graphics.cp_async) {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_CP_ASYNC=1 (Async CP-Cache worker enabled)");
         }
     }
 
@@ -1611,7 +1490,53 @@ void LauncherUI::RenderSettingsTab() {
 
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
 
-    // 2. GRAPHICS & PERFORMANCE Panel
+    // 2. MULTITHREADED RENDERER Panel
+    BeginSectionPanel("MultithreadedPanel", "MULTITHREADED RENDERER", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("MultithreadedGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableNextRow(0, 0.0f);
+
+        // Column 1: Async Vulkan Backend
+        ImGui::TableSetColumnIndex(0);
+        RenderSettingRowCheckbox("Async Vulkan Backend",
+                                 "Sets RC_VK_BACKEND=1. Offloads Vulkan command recording & submits to a dedicated worker thread",
+                                 "##VkBackend", &config_.graphics.vk_backend, nullptr, &changed);
+
+        // Column 2: Async CP-Cache Pipeline
+        ImGui::TableSetColumnIndex(1);
+        RenderSettingRowCheckbox("Async CP-Cache Pipeline",
+                                 "Sets RC_CP_ASYNC=1. Offloads buffer, texture & pipeline cache work from the main GPU command thread",
+                                 "##CpAsync", &config_.graphics.cp_async, nullptr, &changed);
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+
+    ImGui::Dummy(ImVec2(0, 4.0f * scale_));
+
+    if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
+    ImGui::TextUnformatted("NOTE: Pipeline Modes & Hardware Recommendations");
+    ImGui::PopStyleColor();
+
+    ImGui::Dummy(ImVec2(0, 2.0f * scale_));
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
+    ImGui::TextWrapped("%s",
+        "- Both Off (Default): Runs synchronously on a single GPU thread - lowest latency, minimal L3 cache traffic, and the safest baseline stability (generally recommended starting point for 4-core/8-thread CPUs, Steam Deck, and power-limited laptops with <= 8 MB L3 cache).\n"
+        "- Async Vulkan Backend only (RC_VK_BACKEND=1): Moves Vulkan driver/command-buffer work to a dedicated VkBackend thread. A good first option to test if CPU draw submission is your bottleneck, even on 4-6+ core CPUs.\n"
+        "- Both Enabled (Vulkan Backend + CP-Cache Pipeline): Splits work into 3 parallel stages (CP-Front -> CacheWorker -> VkBackend). Primarily intended for CPUs with 6+ fast performance cores (8+ threads), 16+ MB L3 cache, and unlocked / high-refresh setups (120-240 Hz) where the GPU still has headroom.\n"
+        "- Tip: Behavior depends heavily on CPU topology, memory bandwidth, and drivers - feel free to test either option on your setup and revert to defaults if frame pacing or stability regresses."
+    );
+    ImGui::PopStyleColor();
+    if (LauncherFonts::Small) ImGui::PopFont();
+
+    EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 3. GRAPHICS & PERFORMANCE Panel
     BeginSectionPanel("SettingsPanel", "GRAPHICS & PERFORMANCE", nullptr);
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("SettingsGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
@@ -1756,7 +1681,7 @@ void LauncherUI::RenderSettingsTab() {
 
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
 
-    // 3. AUDIO & LOCALIZATION Panel
+    // 4. AUDIO & LOCALIZATION Panel
     BeginSectionPanel("AudioLocalizationPanel", "AUDIO & LOCALIZATION", nullptr);
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("AudioLocalizationGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
@@ -1798,7 +1723,7 @@ void LauncherUI::RenderSettingsTab() {
 
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
 
-    // 4. EXPERIMENTAL Panel
+    // 5. EXPERIMENTAL Panel
     BeginSectionPanel("ExperimentalPanel", "EXPERIMENTAL", nullptr);
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("ExperimentalGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
@@ -1851,6 +1776,8 @@ bool LauncherUI::IsSettingActive(const std::string& key) const {
     if (key == "occlude_all") return config_.experimental.occlude_all;
     if (key == "red_zone") return config_.experimental.red_zone;
     if (key == "sync_readbacks") return config_.experimental.sync_readbacks;
+    if (key == "vk_backend") return config_.graphics.vk_backend;
+    if (key == "cp_async") return config_.graphics.cp_async;
     return false;
 }
 
@@ -1875,6 +1802,8 @@ std::string LauncherUI::GetSettingDisplayName(const std::string& key) const {
     if (key == "occlude_all") return "Occlude All Lights";
     if (key == "red_zone") return "Red Zone AOT Protection";
     if (key == "sync_readbacks") return "Synchronous Readbacks";
+    if (key == "vk_backend") return "Async Vulkan Backend";
+    if (key == "cp_async") return "Async CP-Cache Pipeline";
     return key;
 }
 
@@ -2552,7 +2481,7 @@ void LauncherUI::RenderControlsTab() {
             config_.controls.key_bindings = ControlsConfig::GetDefaultKeyBindings();
             rebinding_action_.clear();
             changed = true;
-            status_message_ = "Keybindings reset to defaults.";
+            process_manager_.AppendLog("[" + GetCurrentTimeString() + "] [Launcher] Keybindings reset to defaults.");
         }
         ImGui::PopStyleVar(2);
         if (LauncherFonts::Small) ImGui::PopFont();
@@ -3607,6 +3536,18 @@ void LauncherUI::RenderManualEditTab() {
             : "Uncapped";
         std::string fps_lim_rule = "RC_FPS_LIMIT=" + std::to_string(config_.graphics.fps_limit > 0 ? config_.graphics.fps_limit : 0);
         Row("FPS Limit", fps_lim_val.c_str(), "Environment Variable", false, fps_lim_rule.c_str());
+
+        // 17. Async Vulkan Backend
+        Row("Async Vulkan Backend",
+            config_.graphics.vk_backend ? "Enabled (VkBackend Worker)" : "Disabled (Default Sync)",
+            "Environment Variable", false,
+            config_.graphics.vk_backend ? "RC_VK_BACKEND=1" : "(Default disabled: 0)");
+
+        // 18. Async CP-Cache Pipeline
+        Row("Async CP-Cache Pipeline",
+            config_.graphics.cp_async ? "Enabled (CacheWorker Thread)" : "Disabled (Default Sync)",
+            "Environment Variable", false,
+            config_.graphics.cp_async ? "RC_CP_ASYNC=1" : "(Default disabled: 0)");
 
         // 17. Master Audio Volume
         std::string vol_val = std::to_string(config_.audio.volume) + "%";
