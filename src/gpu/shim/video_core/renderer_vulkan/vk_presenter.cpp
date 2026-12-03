@@ -156,10 +156,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 }
 
 Presenter::~Presenter() {
-    ImGui::Core::Shutdown(instance.GetDevice());
     draw_scheduler.Finish();
     present_scheduler.Finish();
     flip_scheduler.Finish();
+    ImGui::Core::Shutdown(instance.GetDevice());
     Check(draw_scheduler.CommandBuffer().reset());
     Check(present_scheduler.CommandBuffer().reset());
     Check(flip_scheduler.CommandBuffer().reset());

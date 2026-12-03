@@ -2380,6 +2380,9 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
                 d.destroyShaderModule(m.module);
                 m.module = CompileSPV(spv_code, d);
                 new_module = m.module;
+                const bool has_siblings = program->modules.size() > 1;
+                ScanCommutingBufferAtomics(program->info, spv_code, m.spec.start.unified,
+                                           has_siblings);
                 // Index-keyed memos (spec_fp_lru, perm_index_by_sig) survive the in-place
                 // swap; the pipe_gen bump below covers the pipeline memo.
             }

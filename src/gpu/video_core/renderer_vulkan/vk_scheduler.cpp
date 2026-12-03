@@ -189,23 +189,6 @@ void Scheduler::BackendEndRendering() {
     }
 }
 
-vk::CommandBuffer Scheduler::UploadCommandBuffer() {
-    if (cmd_stream_ && !direct_mode_) {
-        SyncBackend();
-        direct_mode_ = true;
-    }
-    auto& upload_cmdbuf = sessions.back().upload;
-    if (upload_cmdbuf) {
-        return upload_cmdbuf;
-    }
-    const vk::CommandBufferBeginInfo begin_info = {
-        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
-    };
-    upload_cmdbuf = command_pool.Commit();
-    Check(upload_cmdbuf.begin(begin_info));
-    return upload_cmdbuf;
-}
-
 void Scheduler::EnableTimestamps() {
     SyncBackendIfAny();
     if (ts_enabled_ || instance.GetTimestampValidBits() == 0 ||
@@ -325,7 +308,8 @@ Scheduler::OpenSubmitInfo Scheduler::PeekOpenSubmitInfo() const noexcept {
 }
 
 void Scheduler::ProfStartFrame() {
-    if (!prof_pool_ || gpu_prof_active_ || gpu_prof_pending_ || sessions.empty()) {
+    if (!prof_pool_ || gpu_prof_active_ || gpu_prof_pending_ ||
+        (!UseAsyncStream() && sessions.empty())) {
         return;
     }
     gpu_prof_active_ = true;
@@ -353,7 +337,7 @@ void Scheduler::ProfEndFrame(u64 end_tick) {
 }
 
 u32 Scheduler::ProfOpenZone(GpuProfKind kind, u64 hash, u32 extra) {
-    if (!gpu_prof_active_ || !prof_pool_ || sessions.empty()) {
+    if (!gpu_prof_active_ || !prof_pool_ || (!UseAsyncStream() && sessions.empty())) {
         return kInvalidProfZone;
     }
     const u32 tag = prof_tag_seq_++;
@@ -734,7 +718,7 @@ void Scheduler::BeginSession() {
     if (profiler_ctx) {
         static const auto scope_loc =
             GPU_SCOPE_LOCATION("Guest Frame", MarkersPalette::GpuMarkerColor);
-        new (profiler_scope) tracy::VkCtxScope{profiler_ctx, &scope_loc, current_cmdbuf, true};
+        new (profiler_scope) tracy::VkCtxScope{profiler_ctx, &scope_loc, session.primary, true};
     }
 #endif
 }
@@ -784,7 +768,9 @@ void Scheduler::BackendSubmit(SubmitInfo& info, u64 signal_value, FlushReason re
     auto* profiler_ctx = instance.GetProfilerContext();
     if (profiler_ctx) {
         profiler_scope->~VkCtxScope();
-        TracyVkCollect(profiler_ctx, current_cmdbuf);
+        if (!sessions.empty()) {
+            TracyVkCollect(profiler_ctx, sessions.back().primary);
+        }
     }
 #endif
 

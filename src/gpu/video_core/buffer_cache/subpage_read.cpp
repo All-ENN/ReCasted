@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include <windows.h>
 
 #include "common/decoder.h"
@@ -78,17 +79,19 @@ struct DecodedLoad {
 };
 
 struct alignas(64) RipCacheSlot {
+    static constexpr size_t kLoadWords = (sizeof(DecodedLoad) + sizeof(u64) - 1) / sizeof(u64);
     std::atomic<u64> seq{0};
-    DecodedLoad load{};
+    std::array<std::atomic<u64>, kLoadWords> load_words{};
 };
+static_assert(std::is_trivially_copyable_v<DecodedLoad>);
 
 constexpr size_t kRipCacheSize = 64;
 std::array<RipCacheSlot, kRipCacheSize> g_rip_cache{};
 
 struct UnsupportedOpSlot {
     std::atomic<u64> rip{0};
-    std::atomic<u32> count{0};
-    std::atomic<u8> reason{0};
+    // Low 32 bits hold fault count; bits [32..39] hold the non-zero failure reason tag.
+    std::atomic<u64> state{0};
 };
 
 constexpr size_t kUnsupportedOpSlots = 4;
@@ -250,77 +253,31 @@ void RecordUnsupportedOp(u64 rip, u8 reason) noexcept {
     for (auto& slot : g_unsupported_ops) {
         const u64 cur = slot.rip.load(std::memory_order_acquire);
         if (cur == rip) {
-            slot.count.fetch_add(1, std::memory_order_relaxed);
+            slot.state.fetch_add(1ULL, std::memory_order_relaxed);
             return;
         }
         if (cur == 0) {
             u64 expected = 0;
             if (slot.rip.compare_exchange_strong(expected, rip, std::memory_order_acq_rel)) {
-                slot.reason.store(reason, std::memory_order_relaxed);
-                slot.count.store(1, std::memory_order_release);
+                slot.state.fetch_add((u64{reason} << 32) | 1ULL, std::memory_order_release);
                 return;
             }
             if (expected == rip) {
-                slot.count.fetch_add(1, std::memory_order_relaxed);
+                slot.state.fetch_add(1ULL, std::memory_order_relaxed);
                 return;
             }
         }
     }
 }
 
-void LogUnsupportedOnce(u64 rip, const ZydisDecodedInstruction* instr,
-                        const ZydisDecodedOperand* ops, ZyanStatus status) noexcept {
-    static std::array<std::atomic<u64>, 8> seen_rips{};
-    static std::atomic<u32> count{0};
-    for (auto& slot : seen_rips) {
-        const u64 cur = slot.load(std::memory_order_relaxed);
-        if (cur == rip) {
-            return;
-        }
-        if (cur == 0) {
-            u64 expected = 0;
-            if (slot.compare_exchange_strong(expected, rip, std::memory_order_relaxed)) {
-                const u32 n = count.fetch_add(1, std::memory_order_relaxed);
-                if (n < 8) {
-                    if (ZYAN_SUCCESS(status) && instr && ops) {
-                        std::string text =
-                            Common::Decoder::Instance()->disassembleInst(*const_cast<ZydisDecodedInstruction*>(instr),
-                                                                         const_cast<ZydisDecodedOperand*>(ops), rip);
-                        std::fprintf(stderr, "[Perf] SUBPAGE unsupported (%s) at %s\n",
-                                     text.c_str(), FormatGuestRip(rip).c_str());
-                    } else {
-                        std::fprintf(stderr, "[Perf] SUBPAGE decode failed status=%#x at %s\n",
-                                     static_cast<unsigned>(status), FormatGuestRip(rip).c_str());
-                    }
-                    std::fflush(stderr);
-                }
-                return;
-            }
-            if (expected == rip) {
-                return;
-            }
-        }
-    }
-}
-
-bool DecodePureLoadInstruction(u64 rip, DecodedLoad& out, bool perf_log) noexcept {
+bool DecodePureLoadInstruction(u64 rip, DecodedLoad& out) noexcept {
     ZydisDecodedInstruction instr{};
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
     const ZyanStatus st = Common::Decoder::Instance()->decodeInstruction(
         instr, ops, reinterpret_cast<void*>(rip), 15);
     if (!ZYAN_SUCCESS(st)) {
-        if (perf_log) {
-            LogUnsupportedOnce(rip, nullptr, nullptr, st);
-        }
         return false;
     }
-
-    const auto fail_log = [&]() {
-        if (perf_log) {
-            LogUnsupportedOnce(rip, &instr, ops, st);
-        }
-        return false;
-    };
 
     constexpr ZydisInstructionAttributes kDisallowedAttribs =
         ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE |
@@ -329,11 +286,11 @@ bool DecodePureLoadInstruction(u64 rip, DecodedLoad& out, bool perf_log) noexcep
     if ((instr.attributes & kDisallowedAttribs) != 0 || instr.address_width != 64 ||
         (instr.operand_count_visible != 2 && instr.operand_count_visible != 3) ||
         instr.length == 0 || instr.length > 15) {
-        return fail_log();
+        return false;
     }
     if (instr.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
         instr.encoding != ZYDIS_INSTRUCTION_ENCODING_VEX) {
-        return fail_log();
+        return false;
     }
     u8 src1_idx = 0;
     u16 src1_bits = 0;
@@ -345,7 +302,7 @@ bool DecodePureLoadInstruction(u64 rip, DecodedLoad& out, bool perf_log) noexcep
     if (is_cmp_or_test) {
         if (instr.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
             instr.operand_count_visible != 2) {
-            return fail_log();
+            return false;
         }
         if (ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[1].type != ZYDIS_OPERAND_TYPE_MEMORY) {
             mem_is_op0 = true;
@@ -357,21 +314,21 @@ bool DecodePureLoadInstruction(u64 rip, DecodedLoad& out, bool perf_log) noexcep
             mem_op = &ops[1];
             other_op = &ops[0];
         } else {
-            return fail_log();
+            return false;
         }
         if (other_op->actions != ZYDIS_OPERAND_ACTION_READ ||
             (other_op->type != ZYDIS_OPERAND_TYPE_REGISTER &&
              !(mem_is_op0 && other_op->type == ZYDIS_OPERAND_TYPE_IMMEDIATE))) {
-            return fail_log();
+            return false;
         }
     } else {
         if (ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER) {
-            return fail_log();
+            return false;
         }
         if (instr.operand_count_visible == 2) {
             if (ops[0].actions != ZYDIS_OPERAND_ACTION_WRITE &&
                 ops[0].actions != ZYDIS_OPERAND_ACTION_READWRITE) {
-                return fail_log();
+                return false;
             }
             mem_op = &ops[1];
         } else {
@@ -380,7 +337,7 @@ bool DecodePureLoadInstruction(u64 rip, DecodedLoad& out, bool perf_log) noexcep
                 ops[1].type != ZYDIS_OPERAND_TYPE_REGISTER ||
                 ops[1].actions != ZYDIS_OPERAND_ACTION_READ ||
                 !DecodeSimdDest(ops[1].reg.value, src1_idx, src1_bits) || src1_bits != 128) {
-                return fail_log();
+                return false;
             }
             mem_op = &ops[2];
         }
@@ -391,22 +348,22 @@ bool DecodePureLoadInstruction(u64 rip, DecodedLoad& out, bool perf_log) noexcep
         mem_op->mem.type != ZYDIS_MEMOP_TYPE_MEM ||
         (mem_op->mem.segment != ZYDIS_REGISTER_DS && mem_op->mem.segment != ZYDIS_REGISTER_SS &&
          mem_op->mem.segment != ZYDIS_REGISTER_NONE)) {
-        return fail_log();
+        return false;
     }
     if ((mem_op->size % 8) != 0) {
-        return fail_log();
+        return false;
     }
     const u32 mem_bytes = mem_op->size / 8;
     if (mem_bytes != 1 && mem_bytes != 2 && mem_bytes != 4 && mem_bytes != 8 && mem_bytes != 16 &&
         mem_bytes != 32) {
-        return fail_log();
+        return false;
     }
 
     u8 base_idx = kRegNone;
     u8 index_idx = kRegNone;
     if (!DecodeGpr64OrRip(mem_op->mem.base, base_idx) ||
         !DecodeGpr64OrRip(mem_op->mem.index, index_idx) || index_idx == kRegRip) {
-        return fail_log();
+        return false;
     }
     const u8 scale = mem_op->mem.scale != 0 ? mem_op->mem.scale : 1;
 
@@ -611,7 +568,7 @@ bool DecodePureLoadInstruction(u64 rip, DecodedLoad& out, bool perf_log) noexcep
     }
 
     if (kind == LoadKind::Invalid) {
-        return fail_log();
+        return false;
     }
 
     out = {};
@@ -640,12 +597,17 @@ bool LookupRipCache(u64 rip, DecodedLoad& out) noexcept {
         if (s1 & 1ULL) {
             return false;
         }
-        DecodedLoad copy = slot.load;
-        std::atomic_thread_fence(std::memory_order_acq_rel);
+        std::array<u64, RipCacheSlot::kLoadWords> words{};
+        for (size_t i = 0; i < RipCacheSlot::kLoadWords; ++i) {
+            words[i] = slot.load_words[i].load(std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
         const u64 s2 = slot.seq.load(std::memory_order_acquire);
         if (s1 != s2) {
             continue;
         }
+        DecodedLoad copy{};
+        std::memcpy(&copy, words.data(), sizeof(copy));
         if (copy.kind == LoadKind::Invalid || copy.rip != rip || copy.len == 0 || copy.len > 15) {
             return false;
         }
@@ -666,7 +628,11 @@ void StoreRipCache(const DecodedLoad& entry) noexcept {
     if (!slot.seq.compare_exchange_strong(expected, expected + 1, std::memory_order_acq_rel)) {
         return;
     }
-    slot.load = entry;
+    std::array<u64, RipCacheSlot::kLoadWords> words{};
+    std::memcpy(words.data(), &entry, sizeof(entry));
+    for (size_t i = 0; i < RipCacheSlot::kLoadWords; ++i) {
+        slot.load_words[i].store(words[i], std::memory_order_relaxed);
+    }
     slot.seq.store(expected + 2, std::memory_order_release);
 }
 
@@ -876,7 +842,7 @@ bool TryEmulateDisjointRead(void* context, VAddr fault_addr, BufferCache& buffer
     if (LookupRipCache(c->Rip, load)) {
         g_perf_stats.rb_subpage_cache_hit.fetch_add(1, std::memory_order_relaxed);
     } else {
-        if (!DecodePureLoadInstruction(c->Rip, load, perf_log)) {
+        if (!DecodePureLoadInstruction(c->Rip, load)) {
             g_perf_stats.rb_subpage_fb_op.fetch_add(1, std::memory_order_relaxed);
             if (perf_log) {
                 RecordUnsupportedOp(c->Rip, 'o');
@@ -1104,13 +1070,18 @@ bool TryEmulateDisjointRead(void* context, VAddr fault_addr, BufferCache& buffer
 std::string DrainSubpageOpPerfSummary() {
     std::string out;
     for (auto& slot : g_unsupported_ops) {
+        const u64 st = slot.state.load(std::memory_order_acquire);
+        if ((st >> 32) == 0 || static_cast<u32>(st) == 0) {
+            continue;
+        }
         const u64 rip = slot.rip.load(std::memory_order_acquire);
         if (rip == 0) {
             continue;
         }
-        const u32 cnt = slot.count.exchange(0, std::memory_order_relaxed);
-        const u8 reason = slot.reason.exchange(0, std::memory_order_relaxed);
+        const u64 drained = slot.state.exchange(0, std::memory_order_acq_rel);
         slot.rip.store(0, std::memory_order_release);
+        const u32 cnt = static_cast<u32>(drained);
+        const u8 reason = static_cast<u8>((drained >> 32) & 0xFFULL);
         if (cnt == 0) {
             continue;
         }

@@ -185,6 +185,17 @@ struct SetViewportScissorPayload {
     vk::Rect2D scissor;
 };
 
+struct alignas(8) SetDynStateHeader {
+    u32 mask;
+    u8 bool_bits;
+    u8 vp_cnt;
+    u8 sc_cnt;
+    u8 pad;
+};
+static_assert(sizeof(SetDynStateHeader) == 8);
+static_assert(sizeof(vk::Viewport) % 8 == 0 && alignof(vk::Viewport) <= 8);
+static_assert(sizeof(vk::Rect2D) % 8 == 0 && alignof(vk::Rect2D) <= 8);
+
 struct ProfEndFramePayload {
     u64 end_tick;
 };
@@ -293,25 +304,31 @@ void PackDescriptorPayloads(u8* dst, std::span<const vk::WriteDescriptorSet> wri
         case vk::DescriptorType::eUniformBuffer:
         case vk::DescriptorType::eStorageBuffer:
             poff = boff;
-            std::memcpy(buf_out + boff, w.pBufferInfo,
-                        w.descriptorCount * sizeof(vk::DescriptorBufferInfo));
-            boff += w.descriptorCount;
+            if (w.descriptorCount > 0) {
+                std::memcpy(buf_out + boff, w.pBufferInfo,
+                            w.descriptorCount * sizeof(vk::DescriptorBufferInfo));
+                boff += w.descriptorCount;
+            }
             break;
         case vk::DescriptorType::eSampledImage:
         case vk::DescriptorType::eStorageImage:
         case vk::DescriptorType::eCombinedImageSampler:
         case vk::DescriptorType::eSampler:
             poff = ioff;
-            std::memcpy(img_out + ioff, w.pImageInfo,
-                        w.descriptorCount * sizeof(vk::DescriptorImageInfo));
-            ioff += w.descriptorCount;
+            if (w.descriptorCount > 0) {
+                std::memcpy(img_out + ioff, w.pImageInfo,
+                            w.descriptorCount * sizeof(vk::DescriptorImageInfo));
+                ioff += w.descriptorCount;
+            }
             break;
         case vk::DescriptorType::eUniformTexelBuffer:
         case vk::DescriptorType::eStorageTexelBuffer:
             poff = toff;
-            std::memcpy(tex_out + toff, w.pTexelBufferView,
-                        w.descriptorCount * sizeof(vk::BufferView));
-            toff += w.descriptorCount;
+            if (w.descriptorCount > 0) {
+                std::memcpy(tex_out + toff, w.pTexelBufferView,
+                            w.descriptorCount * sizeof(vk::BufferView));
+                toff += w.descriptorCount;
+            }
             break;
         default:
             break;
@@ -593,24 +610,24 @@ void VkCmdStream::PushBindIndexBuffer(bool is_maint5, vk::Buffer buffer, vk::Dev
 
 void VkCmdStream::PushDynamicState(DynamicState& ds, u64& color_write_mask_skips) {
     auto& d = ds.dirty_state;
-    std::array<u8, 1024> scratch{};
-    u8* out = scratch.data() + sizeof(u32) + sizeof(u8);
+    alignas(8) std::array<u8, 1024> scratch{};
+    u8* out = scratch.data() + sizeof(SetDynStateHeader);
     u32 mask = 0;
     u8 bool_bits = 0;
+    u8 vp_cnt = 0;
+    u8 sc_cnt = 0;
 
     if (d.viewports) {
         d.viewports = false;
         mask |= VkDynStateMask::Viewports;
-        const u8 cnt = static_cast<u8>(ds.viewports.size());
-        WritePOD(out, cnt);
-        WriteArray(out, ds.viewports.data(), cnt);
+        vp_cnt = static_cast<u8>(ds.viewports.size());
+        WriteArray(out, ds.viewports.data(), vp_cnt);
     }
     if (d.scissors) {
         d.scissors = false;
         mask |= VkDynStateMask::Scissors;
-        const u8 cnt = static_cast<u8>(ds.scissors.size());
-        WritePOD(out, cnt);
-        WriteArray(out, ds.scissors.data(), cnt);
+        sc_cnt = static_cast<u8>(ds.scissors.size());
+        WriteArray(out, ds.scissors.data(), sc_cnt);
     }
     if (d.depth_test_enabled) {
         d.depth_test_enabled = false;
@@ -799,8 +816,7 @@ void VkCmdStream::PushDynamicState(DynamicState& ds, u64& color_write_mask_skips
     }
 
     u8* hdr = scratch.data();
-    WritePOD(hdr, mask);
-    WritePOD(hdr, bool_bits);
+    WritePOD(hdr, SetDynStateHeader{mask, bool_bits, vp_cnt, sc_cnt, 0});
     const u32 bytes = static_cast<u32>(out - scratch.data());
     u8* dst = BeginPacket(VkCmdOp::SetDynamicState, bytes);
     std::memcpy(dst, scratch.data(), bytes);
@@ -1117,19 +1133,18 @@ void VkCmdStream::ExecutePacket(const VkCmdHeader* header, const u8* payload) {
         break;
     }
     case VkCmdOp::SetDynamicState: {
-        const u32 mask = ReadPOD<u32>(payload);
-        const u8 bool_bits = ReadPOD<u8>(payload);
+        const auto hdr = ReadPOD<SetDynStateHeader>(payload);
+        const u32 mask = hdr.mask;
+        const u8 bool_bits = hdr.bool_bits;
         if (mask & VkDynStateMask::Viewports) {
-            const u8 cnt = ReadPOD<u8>(payload);
             const auto* vps = reinterpret_cast<const vk::Viewport*>(payload);
-            payload += cnt * sizeof(vk::Viewport);
-            cmdbuf.setViewportWithCount(cnt, vps);
+            payload += hdr.vp_cnt * sizeof(vk::Viewport);
+            cmdbuf.setViewportWithCount(hdr.vp_cnt, vps);
         }
         if (mask & VkDynStateMask::Scissors) {
-            const u8 cnt = ReadPOD<u8>(payload);
             const auto* scs = reinterpret_cast<const vk::Rect2D*>(payload);
-            payload += cnt * sizeof(vk::Rect2D);
-            cmdbuf.setScissorWithCount(cnt, scs);
+            payload += hdr.sc_cnt * sizeof(vk::Rect2D);
+            cmdbuf.setScissorWithCount(hdr.sc_cnt, scs);
         }
         if (mask & VkDynStateMask::DepthTestEnable) {
             cmdbuf.setDepthTestEnable((bool_bits & (1u << 0)) != 0);
@@ -1428,8 +1443,8 @@ void VkCmdStream::ExecutePacket(const VkCmdHeader* header, const u8* payload) {
 
 void VkCmdStream::WorkerLoop(std::stop_token stoken) {
     Common::SetCurrentThreadName("rcgpu:VkBackend");
-    if (const u64 allowed = Common::GetWorkerThreadAffinityMask(); allowed != 0) {
-        Common::SetCurrentThreadAffinityMask(allowed);
+    if (const u64 strip = Common::GetExclusionStripMask(); strip != 0) {
+        Common::SetCurrentThreadAffinityMask(~strip);
     }
     const auto spin_duration = std::chrono::microseconds(spin_us_);
     u64 at = 0;

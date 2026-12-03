@@ -409,9 +409,6 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
 void VideoOutDriver::PresentThreadEventDriven(std::stop_token token) {
     Common::SetCurrentThreadName("shadPS4:PresentThread");
-    if (const u64 allowed = Common::GetWorkerThreadAffinityMask(); allowed != 0) {
-        Common::SetCurrentThreadAffinityMask(allowed);
-    }
 
     const u32 frame_limit = EmulatorSettings.GetFrameLimit();
     const auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
@@ -477,9 +474,6 @@ void VideoOutDriver::PresentThreadTimed(std::stop_token token, u32 vblank_hz) {
     const std::chrono::nanoseconds vblank_period(1000000000 / vblank_hz);
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
-    if (const u64 allowed = Common::GetWorkerThreadAffinityMask(); allowed != 0) {
-        Common::SetCurrentThreadAffinityMask(allowed);
-    }
     Common::SetCurrentThreadRealtime(vblank_period);
 
     Common::AccurateTimer timer{vblank_period};

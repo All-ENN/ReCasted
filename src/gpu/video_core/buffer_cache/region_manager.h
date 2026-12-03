@@ -54,7 +54,7 @@ using LockType = std::mutex;
 class RegionLock {
 public:
     void lock() noexcept {
-        const u32 rounds = default_spin_rounds;
+        const u32 rounds = default_spin_rounds.load(std::memory_order_relaxed);
         if (rounds == 0) {
             inner_.lock();
             return;
@@ -119,7 +119,7 @@ public:
 #endif
     }
 
-    static inline u32 default_spin_rounds{32};
+    static inline std::atomic<u32> default_spin_rounds{32};
     static inline thread_local bool is_gpu_thread{false};
 
 private:

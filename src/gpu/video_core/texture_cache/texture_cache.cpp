@@ -122,7 +122,8 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     for (auto& bucket : texel_super_buckets_) {
         bucket.store(2, std::memory_order_relaxed);
     }
-    runtime.SetTexelAliasBuckets(texel_alias_buckets_.data(), texel_super_buckets_.data());
+    runtime.SetTexelAliasBuckets(texel_alias_buckets_.data(), texel_super_buckets_.data(),
+                                 &texel_global_epoch_);
 
     invalidate_cover_ = std::make_unique<std::atomic<u64>[]>(CoverWords);
     addr_filter_.resize(slot_images.MaxIndexCapacity());

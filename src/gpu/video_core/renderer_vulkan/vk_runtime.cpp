@@ -249,6 +249,9 @@ void Runtime::FinishImageGpuUpdate(VideoCore::Image* dst, VideoCore::ImageFlagBi
     }
     if (!was_valid && dst->HasGpuValidData() && texel_alias_buckets_ &&
         dst->info.guest_address != 0 && dst->info.guest_size != 0) {
+        if (texel_global_epoch_) {
+            texel_global_epoch_->fetch_add(1, std::memory_order_acq_rel);
+        }
         const VAddr addr = dst->info.guest_address;
         const u64 sz = dst->info.guest_size;
         const u64 b0 = addr >> kTexelAliasShift;
@@ -266,6 +269,9 @@ void Runtime::FinishImageGpuUpdate(VideoCore::Image* dst, VideoCore::ImageFlagBi
                 texel_super_buckets_[(s0 + i) & (kTexelSuperBuckets - 1)].fetch_add(
                     1, std::memory_order_release);
             }
+        }
+        if (texel_global_epoch_) {
+            texel_global_epoch_->fetch_add(1, std::memory_order_release);
         }
     }
 }

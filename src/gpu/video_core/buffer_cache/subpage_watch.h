@@ -168,20 +168,6 @@ public:
         }
     }
 
-    void SetWriteSeq(VAddr page_addr, u64 write_seq) {
-        if ((active_sets_mask_.load(std::memory_order_acquire) & (u64{1} << SetIndex(page_addr))) ==
-            0) {
-            return;
-        }
-        std::scoped_lock lk{mutex_};
-        for (auto& slot : sets_[SetIndex(page_addr)]) {
-            if (slot.page_addr.load(std::memory_order_relaxed) == page_addr) {
-                slot.write_seq.store(write_seq, std::memory_order_relaxed);
-                return;
-            }
-        }
-    }
-
     void NoteGpuWrite(VAddr addr, u64 size) {
         const VAddr end_addr = addr + size;
         ForEachMatchedSlot(addr, size, [addr, end_addr](Slot& slot, size_t) {
@@ -229,9 +215,11 @@ public:
                            [this](Slot& slot, size_t s) { ClearSlotLocked(slot, s); });
     }
 
-    void RetireRangeIfSeq(VAddr addr, u64 size, u64 expected_write_seq) {
-        ForEachMatchedSlot(addr, size, [this, expected_write_seq](Slot& slot, size_t s) {
-            if (slot.write_seq.load(std::memory_order_relaxed) <= expected_write_seq) {
+    template <typename ExpectedSeqFn>
+    void RetireRangeIfSeq(VAddr addr, u64 size, ExpectedSeqFn&& expected_seq) {
+        ForEachMatchedSlot(addr, size, [this, &expected_seq](Slot& slot, size_t s) {
+            const VAddr p = slot.page_addr.load(std::memory_order_relaxed);
+            if (slot.write_seq.load(std::memory_order_relaxed) <= expected_seq(p)) {
                 ClearSlotLocked(slot, s);
             } else {
                 BeginWrite(slot);

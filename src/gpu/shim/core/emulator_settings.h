@@ -69,13 +69,6 @@ public:
         }();
         return value;
     }
-    bool IsUncappedVblank() {
-        static const bool value = [] {
-            const long hz = Number("RC_VBLANK_HZ", "BB_VBLANK_HZ", 60);
-            return hz <= 0 || hz > 120;
-        }();
-        return value;
-    }
     u32 GetFrameLimit() {
         static const u32 value = u32(std::max(0L, Number("RC_FPS_LIMIT", "BB_FPS_LIMIT", 0)));
         return value;
@@ -117,21 +110,19 @@ public:
     bool IsGatherInputMemo() { return true; }
     u32 GetTrackerLockSpinRounds() { static const auto value = u32(Number("RC_TRACKER_SPIN", "BB_TRACKER_SPIN", 32)); return value; }
     bool IsGpuThreadCoreReserve() { static const auto value = Flag("RC_GPU_THREAD_CORE_RESERVE", "BB_GPU_THREAD_CORE_RESERVE", true); return value; }
-    bool IsPreferPCores() { static const auto value = Flag("RC_PREFER_P_CORES", "BB_PREFER_P_CORES", true); return value; }
-    bool IsVkBackendEnabled() { static const auto value = Flag("RC_VK_BACKEND", "BB_VK_BACKEND", true); return value; }
+    bool IsVkBackendEnabled() { static const auto value = Flag("RC_VK_BACKEND", "BB_VK_BACKEND", false); return value; }
     u32 GetVkBackendSpinUs() {
         static const auto value =
             static_cast<u32>(std::clamp(Number("RC_VK_BACKEND_SPIN_US", "BB_VK_BACKEND_SPIN_US", 0), 0L, 2000L));
         return value;
     }
-    bool IsCpAsyncEnabled() { static const auto value = Flag("RC_CP_ASYNC", "BB_CP_ASYNC", true); return value; }
+    bool IsCpAsyncEnabled() { static const auto value = Flag("RC_CP_ASYNC", "BB_CP_ASYNC", false); return value; }
     u32 GetCpAsyncSpinUs() {
         static const auto value =
             static_cast<u32>(std::clamp(Number("RC_CP_ASYNC_SPIN_US", "BB_CP_ASYNC_SPIN_US", 0), 0L, 2000L));
         return value;
     }
     bool IsCpAsyncSyncFence() { static const auto value = Flag("RC_CP_ASYNC_SYNC_FENCE", "BB_CP_ASYNC_SYNC_FENCE", true); return value; }
-    bool IsOneThreadPerCore() { return false; }
     bool IsVertexLayoutMemo() { return true; }
     bool IsCoveredRangeSkip() { return true; }
     bool IsResidencyBitmap() { return true; }
@@ -161,7 +152,6 @@ public:
     u32 GetFindimgMemoEntries() { return 4096; }
     bool IsBindNoopMemo() { return true; }
     u32 GetSpecKeyFast() { return 2; }
-    bool IsBackingWriteMemo() { return true; }
     bool IsImageUpdateDirect() { return true; }
     bool IsDescLayoutShare() { return true; }
     bool IsRuntimeInfoInputMemo() { return true; }
@@ -260,7 +250,6 @@ public:
     bool IsTrophyPopupDisabled() { return false; }
     int GetVolumeSlider() { return 100; }
     int GetAudioBackend() { return 0; } // 0 = SDL
-    std::string GetSDLMainOutputDevice() { return "Default Device"; }
 };
 
 #define EmulatorSettings (*EmulatorSettingsImpl::GetInstance())

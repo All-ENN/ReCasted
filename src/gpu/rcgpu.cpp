@@ -346,14 +346,14 @@ void MemoryManager::CopySparseMemory(VAddr source, u8* dest, u64 size) {
     // Reading guest virtual addresses directly risks faults against GPU page tracking (PROT_NONE)
     // or race conditions with concurrent munmap during scene transitions.
     if (source >= 0x10'0000'0000ULL) {
+        std::optional<GuestCopyScope> copy_scope;
+        if (!MemoryManager::InGuestCopyScope()) {
+            copy_scope.emplace(this);
+        }
         const auto target = CurrentRegionCacheTarget();
         if (target == RegionCacheTarget::Tls) [[unlikely]] {
             CopySparseMemorySlow(source, dest, size, target);
             return;
-        }
-        std::optional<GuestCopyScope> cache_copy_scope;
-        if (target == RegionCacheTarget::Cache && !MemoryManager::InGuestCopyScope()) {
-            cache_copy_scope.emplace(this);
         }
         const u64 generation = __atomic_load_n(g_generation_ptr, __ATOMIC_ACQUIRE);
         if (!(generation & 1)) [[likely]] {
@@ -496,8 +496,6 @@ int rcgpu_init(const RcGpuConfig* config) {
     VideoCore::LoadRenderDoc();
     VideoCore::SetOutputDir(config->user_dir ? config->user_dir : "user/captures", "capture");
     Core::Emulator::FillElfInfo(*config);
-    Common::SetPreferPCoresEnabled(EmulatorSettings.IsPreferPCores());
-    Common::ApplyPreferPCoresProcessAffinity();
     const std::string title = config->title ? config->title : "Ratchet & Clank";
     const s32 width = config->width ? config->width : 1280;
     const s32 height = config->height ? config->height : 720;

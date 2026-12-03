@@ -33,6 +33,8 @@ CpStageStream::~CpStageStream() {
     want_park_gen_.notify_all();
     wake_seq_.fetch_add(1, std::memory_order_seq_cst);
     wake_seq_.notify_all();
+    worker_idle_.store(true, std::memory_order_release);
+    worker_idle_.notify_all();
 }
 
 void CpStageStream::WakeFromAnyThread() {
@@ -176,8 +178,11 @@ void CpStageStream::WaitDrained() {
         }
         if (spins < 1024) {
             Common::CpuPause();
-        } else {
+        } else if (!worker_idle_.load(std::memory_order_acquire)) {
             worker_idle_.wait(false, std::memory_order_acquire);
+        } else {
+            WakeFromAnyThread();
+            std::this_thread::yield();
         }
     }
     drain_waiters_.fetch_sub(1, std::memory_order_release);
@@ -215,10 +220,11 @@ void CpStageStream::DrainCacheCommands() {
 
 void CpStageStream::WorkerLoop(std::stop_token stoken) {
     Common::SetCurrentThreadName("rcgpu:CacheWorker");
-    if (const u64 allowed = Common::GetWorkerThreadAffinityMask(); allowed != 0) {
-        Common::SetCurrentThreadAffinityMask(allowed);
+    if (const u64 strip_mask = Common::GetExclusionStripMask(); strip_mask != 0) {
+        Common::SetCurrentThreadAffinityMask(~strip_mask);
     }
-    VideoCore::RegionLock::default_spin_rounds = EmulatorSettings.GetTrackerLockSpinRounds();
+    VideoCore::RegionLock::default_spin_rounds.store(EmulatorSettings.GetTrackerLockSpinRounds(),
+                                                     std::memory_order_relaxed);
     VideoCore::RegionLock::is_gpu_thread = true;
     VideoCore::RegionLock::SetGpuThread();
     Core::MemoryManager::RegisterCacheThread();

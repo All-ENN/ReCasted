@@ -145,9 +145,13 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         EmulatorSettings.GetStreamCopyWorkers() != 0 && stream_buffer.is_coherent;
     stream_lane_min_bytes_ = EmulatorSettings.GetStreamCopyMinBytes();
     readback_offload = EmulatorSettings.IsReadbackOffload();
+#if defined(_WIN32) && defined(__x86_64__)
     readback_subpage_enabled_ =
         readback_offload && EmulatorSettings.IsReadbackSubpage() &&
         EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Relaxed;
+#else
+    readback_subpage_enabled_ = false;
+#endif
     track_write_sources_ = EmulatorSettings.IsPerfLog();
     if (track_write_sources_) {
         gpu_write_fine_srcs_.resize(kFineWriteBuckets);
@@ -402,6 +406,9 @@ struct BufferCache::Readback {
     VAddr arena_base{};
     const Buffer* arena{};
     u64 write_seq{};
+    VAddr watch_seq_base_word{};
+    u8 watch_word_count{0};
+    std::array<u64, NUM_REGION_WORDS + 1> watch_word_seqs{};
     u64 tick{};
     u64 wait_tick{};
     s32 async_slot{-1};
@@ -641,11 +648,11 @@ void BufferCache::RecordReadback(Readback& job) {
     if (total_size_bytes == 0) {
         CleanMutationGuard guard{clean_epochs_, job.window, win_size};
         memory_tracker->UnmarkRegionAsGpuModified(job.window, win_size, false);
-        if (readback_subpage_enabled_) {
-            subpage_watch_.RetireRange(job.window, win_size);
-        }
         {
             std::scoped_lock lk{readback_mutex};
+            if (readback_subpage_enabled_) {
+                subpage_watch_.RetireRange(job.window, win_size);
+            }
             std::erase(claiming_windows, job.window);
         }
         readback_cv.notify_all();
@@ -717,6 +724,7 @@ void BufferCache::RecordReadback(Readback& job) {
             job.arena_base = arena->cpu_addr;
             job.wait_tick = write_tick;
             job.write_seq = memory_tracker->GpuWriteSeq(job.window, win_size);
+            CaptureWatchWordSeqs(job, win_size);
             job.staging = Vulkan::StagingBufferRef{
                 .buffer = async_rb_staging_.get(),
                 .offset = slot_off,
@@ -758,6 +766,7 @@ void BufferCache::RecordReadback(Readback& job) {
     }
     job.arena_base = arena->cpu_addr;
     job.write_seq = memory_tracker->GpuWriteSeq(job.window, win_size);
+    CaptureWatchWordSeqs(job, win_size);
     runtime.CopyBuffer(arena, job.staging.buffer, job.copies);
     g_perf_stats.RecordCopyBufferSite(3, total_size_bytes);
     job.tick = scheduler.CurrentTick();
@@ -842,18 +851,24 @@ bool BufferCache::FinishReadback(const Readback& job) {
         unmarked = memory_tracker->TryUnmarkRegionAsGpuModified(
             job.window, win_size, job.write_seq, job.is_write);
     }
-    if (readback_subpage_enabled_) {
-        if (unmarked) {
-            subpage_watch_.RetireRangeIfSeq(job.window, win_size, job.write_seq);
-        } else {
-            subpage_watch_.OnVetoedRange(job.window, win_size);
-        }
-    }
     if (!unmarked) {
         g_perf_stats.dlbuf_off_veto_cnt.fetch_add(1, std::memory_order_relaxed);
     }
     {
         std::scoped_lock lk{readback_mutex};
+        if (readback_subpage_enabled_) {
+            if (unmarked) {
+                subpage_watch_.RetireRangeIfSeq(job.window, win_size, [&job](VAddr p) -> u64 {
+                    if (job.watch_word_count == 0) {
+                        return job.write_seq;
+                    }
+                    const u64 w = (p >> 18) - job.watch_seq_base_word;
+                    return w < job.watch_word_count ? job.watch_word_seqs[w] : 0;
+                });
+            } else {
+                subpage_watch_.OnVetoedRange(job.window, win_size);
+            }
+        }
         if (!unmarked) {
             for (const auto& copy : job.copies) {
                 readback_returns.emplace_back(job.arena_base + copy.srcOffset, copy.size);
@@ -872,6 +887,26 @@ bool BufferCache::FinishReadback(const Readback& job) {
         SendCacheCommandAsync([this, staging = job.staging] { staging_pool.FreeDeferred(staging); });
     }
     return unmarked;
+}
+
+void BufferCache::CaptureWatchWordSeqs(Readback& job, u64 win_size) noexcept {
+    constexpr u64 kWordShift = 18;
+    static_assert((u64{1} << kWordShift) == BYTES_PER_WORD);
+    const VAddr w0 = job.window >> kWordShift;
+    const VAddr w1 = (job.window + win_size - 1) >> kWordShift;
+    if (!readback_subpage_enabled_ || w0 == w1) {
+        job.watch_word_count = 0;
+        return;
+    }
+    const u64 cnt = std::min<u64>(w1 - w0 + 1, job.watch_word_seqs.size());
+    job.watch_seq_base_word = w0;
+    job.watch_word_count = static_cast<u8>(cnt);
+    for (u64 i = 0; i < cnt; ++i) {
+        const VAddr sample_addr = std::max<VAddr>((w0 + i) << kWordShift, job.window);
+        const u64 sample_size =
+            std::min<u64>(SubpageWatchTable::kPageSize, (job.window + win_size) - sample_addr);
+        job.watch_word_seqs[i] = memory_tracker->GpuWriteSeq(sample_addr, sample_size);
+    }
 }
 
 bool BufferCache::TryHleCpuWrite(VAddr dst_addr, const void* src_ptr, u64 size) {
@@ -1292,12 +1327,13 @@ void BufferCache::ArmSubpageReadWatch(VAddr device_addr, u64 size) {
         if (existing == 0 && memory_tracker->IsRegionGpuModified(p, SubpageWatchTable::kPageSize)) {
             existing = ~u64{0};
         }
-        bool is_pending = false;
         if (readback_offload) {
             std::scoped_lock lk{readback_mutex};
-            is_pending = IsReadbackPending(p, SubpageWatchTable::kPageSize);
+            const bool is_pending = IsReadbackPending(p, SubpageWatchTable::kPageSize);
+            subpage_watch_.MarkWatch(p, mask | existing, is_pending);
+        } else {
+            subpage_watch_.MarkWatch(p, mask | existing, false);
         }
-        subpage_watch_.MarkWatch(p, mask | existing, is_pending);
     }
 }
 

@@ -63,9 +63,11 @@ public:
     static constexpr size_t kTexelAliasBuckets = 1024;
     static constexpr size_t kTexelSuperShift = 25;
     static constexpr size_t kTexelSuperBuckets = 256;
-    void SetTexelAliasBuckets(std::atomic<u32>* buckets, std::atomic<u32>* super_buckets) noexcept {
+    void SetTexelAliasBuckets(std::atomic<u32>* buckets, std::atomic<u32>* super_buckets,
+                              std::atomic<u32>* global_epoch) noexcept {
         texel_alias_buckets_ = buckets;
         texel_super_buckets_ = super_buckets;
+        texel_global_epoch_ = global_epoch;
     }
 
     /// stream_barrier_skip telemetry: accesses of the untracked buffer left unrecorded.
@@ -214,6 +216,7 @@ private:
     u64 untracked_skips{};
     std::atomic<u32>* texel_alias_buckets_{nullptr};
     std::atomic<u32>* texel_super_buckets_{nullptr};
+    std::atomic<u32>* texel_global_epoch_{nullptr};
 };
 
 } // namespace Vulkan

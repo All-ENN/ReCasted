@@ -7561,7 +7561,7 @@ void Rasterizer::ExecCacheDispatch(const CpDispatchPayload& p, const u8* trailin
             VideoCore::g_perf_stats.RecordCopyBufferSite(2, batch_bytes);
             batch_start = batch_end;
         }
-        buffer_cache.SetWriteSourceDebug(5, 0xc52f5136);
+        buffer_cache.SetWriteSourceDebug(5, 0xfefebf9fULL);
         for (u32 i = 0; i < p.hle_ctrl_count; ++i) {
             buffer_cache.MarkRegionAsGpuModified(dst_sharp.base_address + ctl[i].dst_idx * buf_stride,
                                                  (ctl[i].end + 1) * buf_stride);
@@ -8013,26 +8013,35 @@ void Rasterizer::ExecuteCpStagePacket(const CpStageHeader& hdr, const u8* payloa
     }
 }
 
+static void StageScopeMarkerPacket(CpStageStream& stream, u8 kind, bool from_guest, u32 color,
+                                   const std::string_view& str) {
+    const u32 len = static_cast<u32>(str.size());
+    const u32 payload_bytes =
+        sizeof(CpScopeMarkerPayload) + ((kind == 1 && len == 0) ? 0u : (len + 1u));
+    u8* dst = stream.BeginPacket(CpStageOp::ScopeMarker, payload_bytes);
+    const CpScopeMarkerPayload payload{kind, static_cast<u8>(from_guest), 0, color, len};
+    std::memcpy(dst, &payload, sizeof(payload));
+    if (len > 0) {
+        std::memcpy(dst + sizeof(payload), str.data(), len);
+    }
+    if (payload_bytes > sizeof(payload)) {
+        dst[sizeof(payload) + len] = '\0';
+    }
+    stream.CommitPacket(false);
+}
+
 void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) {
     if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
-        const u32 len = static_cast<u32>(str.size());
-        u8* dst = cp_stage_stream_->BeginPacket(CpStageOp::ScopeMarker,
-                                                sizeof(CpScopeMarkerPayload) + len);
-        const CpScopeMarkerPayload payload{0, static_cast<u8>(from_guest), 0, 0, len};
-        std::memcpy(dst, &payload, sizeof(payload));
-        if (len > 0) {
-            std::memcpy(dst + sizeof(payload), str.data(), len);
-        }
-        cp_stage_stream_->CommitPacket(false);
+        StageScopeMarkerPacket(*cp_stage_stream_, 0, from_guest, 0, str);
         return;
     }
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
-        .pLabelName = str.data(),
+        .pLabelName = str.empty() ? "" : str.data(),
     });
 }
 
@@ -8042,10 +8051,7 @@ void Rasterizer::ScopeMarkerEnd(bool from_guest) {
         return;
     }
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
-        u8* dst = cp_stage_stream_->BeginPacket(CpStageOp::ScopeMarker, sizeof(CpScopeMarkerPayload));
-        const CpScopeMarkerPayload payload{1, static_cast<u8>(from_guest), 0, 0, 0};
-        std::memcpy(dst, &payload, sizeof(payload));
-        cp_stage_stream_->CommitPacket(false);
+        StageScopeMarkerPacket(*cp_stage_stream_, 1, from_guest, 0, {});
         return;
     }
     const auto cmdbuf = scheduler.CommandBuffer();
@@ -8058,20 +8064,12 @@ void Rasterizer::ScopedMarkerInsert(const std::string_view& str, bool from_guest
         return;
     }
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
-        const u32 len = static_cast<u32>(str.size());
-        u8* dst = cp_stage_stream_->BeginPacket(CpStageOp::ScopeMarker,
-                                                sizeof(CpScopeMarkerPayload) + len);
-        const CpScopeMarkerPayload payload{2, static_cast<u8>(from_guest), 0, 0, len};
-        std::memcpy(dst, &payload, sizeof(payload));
-        if (len > 0) {
-            std::memcpy(dst + sizeof(payload), str.data(), len);
-        }
-        cp_stage_stream_->CommitPacket(false);
+        StageScopeMarkerPacket(*cp_stage_stream_, 2, from_guest, 0, str);
         return;
     }
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.insertDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
-        .pLabelName = str.data(),
+        .pLabelName = str.empty() ? "" : str.data(),
     });
 }
 
@@ -8082,20 +8080,12 @@ void Rasterizer::ScopedMarkerInsertColor(const std::string_view& str, const u32 
         return;
     }
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
-        const u32 len = static_cast<u32>(str.size());
-        u8* dst = cp_stage_stream_->BeginPacket(CpStageOp::ScopeMarker,
-                                                sizeof(CpScopeMarkerPayload) + len);
-        const CpScopeMarkerPayload payload{3, static_cast<u8>(from_guest), 0, color, len};
-        std::memcpy(dst, &payload, sizeof(payload));
-        if (len > 0) {
-            std::memcpy(dst + sizeof(payload), str.data(), len);
-        }
-        cp_stage_stream_->CommitPacket(false);
+        StageScopeMarkerPacket(*cp_stage_stream_, 3, from_guest, color, str);
         return;
     }
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.insertDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
-        .pLabelName = str.data(),
+        .pLabelName = str.empty() ? "" : str.data(),
         .color = std::array<f32, 4>(
             {(f32)((color >> 16) & 0xff) / 255.0f, (f32)((color >> 8) & 0xff) / 255.0f,
              (f32)(color & 0xff) / 255.0f, (f32)((color >> 24) & 0xff) / 255.0f})});

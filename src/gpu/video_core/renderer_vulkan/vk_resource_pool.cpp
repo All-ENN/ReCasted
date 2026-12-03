@@ -230,6 +230,7 @@ vk::DescriptorSet DescriptorHeap::CommitAtTick(vk::DescriptorSetLayout set_layou
                    "Unexpected error resetting descriptor pool: {}", vk::to_string(reset_result));
     } else {
         CreateDescriptorPool();
+        pool_count_.store(pending_pools.size() + 1, std::memory_order_relaxed);
     }
 
     // Attempt to allocate again with fresh pool.

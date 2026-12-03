@@ -294,7 +294,6 @@ std::string GetCurrentThreadName() {
 namespace {
 
 std::atomic<bool> g_core_reservation_enabled{false};
-std::atomic<bool> g_prefer_pcores_enabled{true};
 
 #if defined(__linux__)
 // Parses a Linux cpu list ("0,8", "0-3", "0-3,8-11"). Returns 0 on a parse error.
@@ -511,77 +510,6 @@ std::vector<CoreInfo> EnumeratePhysicalCores(unsigned) {
 }
 #endif
 
-struct CpuTopologyInfo {
-    std::vector<CoreInfo> cores{};
-    u64 fast_mask{0};
-    u32 fast_core_count{0};
-    u8 top_efficiency{0};
-    bool is_hybrid{false};
-};
-
-CpuTopologyInfo BuildCpuTopology() {
-    CpuTopologyInfo info{};
-    const unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0 || hw > 64) {
-        return info;
-    }
-    info.cores = EnumeratePhysicalCores(hw);
-    if (info.cores.empty()) {
-        return info;
-    }
-    info.top_efficiency = info.cores.back().efficiency_class;
-    info.is_hybrid = info.cores.front().efficiency_class < info.top_efficiency;
-
-    unsigned fast = 0;
-    unsigned slow = 0;
-    u64 fast_mask = 0;
-    u64 slow_mask = 0;
-    for (const auto& ci : info.cores) {
-        if (ci.efficiency_class >= info.top_efficiency) {
-            ++fast;
-            fast_mask |= ci.mask;
-        } else {
-            ++slow;
-            slow_mask |= ci.mask;
-        }
-    }
-    info.fast_mask = fast_mask;
-    info.fast_core_count = static_cast<u32>(fast);
-    LOG_INFO(Common,
-             "CPU topology: {} performant cores (mask={:#x}, class {}), {} efficient "
-             "cores (mask={:#x})",
-             fast, fast_mask, info.top_efficiency, slow, slow_mask);
-    return info;
-}
-
-const CpuTopologyInfo& GetCpuTopology() {
-    static const CpuTopologyInfo topo = BuildCpuTopology();
-    return topo;
-}
-
-u64 GetFilteredWorkerMask(u32 min_hybrid_pcores) {
-    const unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0 || hw > 64) {
-        return 0;
-    }
-    const u64 strip = GetExclusionStripMask();
-    u64 pcores = 0;
-    if (g_prefer_pcores_enabled.load(std::memory_order_acquire)) {
-        const auto& topo = GetCpuTopology();
-        if (topo.is_hybrid && topo.fast_core_count >= min_hybrid_pcores) {
-            pcores = topo.fast_mask;
-        }
-    }
-    if (strip == 0 && pcores == 0) {
-        return 0;
-    }
-    u64 allowed = pcores != 0 ? pcores : HostCpuMask(hw);
-    if ((allowed & ~strip) != 0) {
-        allowed &= ~strip;
-    }
-    return allowed;
-}
-
 ReservedCoreDecision DecideReservedCores() {
     ReservedCoreDecision result{0, false, 0};
     if (!g_core_reservation_enabled.load(std::memory_order_acquire)) {
@@ -592,15 +520,39 @@ ReservedCoreDecision DecideReservedCores() {
         // 4c/4t and below: taking a physical core would leave the guest too few.
         return result;
     }
-    const auto& topo = GetCpuTopology();
-    if (topo.cores.empty() || topo.fast_core_count <= 4) {
+    constexpr u64 GUEST_MASK = (1ULL << 7) - 1; // the guest's CPUs 0..6
+    const std::vector<CoreInfo> cores = EnumeratePhysicalCores(hw);
+    if (cores.empty()) {
+        return result;
+    }
+    const u8 top_efficiency = cores.back().efficiency_class;
+    unsigned fast = 0;
+    unsigned slow = 0;
+    u64 fast_mask = 0;
+    u64 slow_mask = 0;
+    for (const auto& ci : cores) {
+        if (ci.efficiency_class >= top_efficiency) {
+            ++fast;
+            fast_mask |= ci.mask;
+        } else {
+            ++slow;
+            slow_mask |= ci.mask;
+        }
+    }
+    {
+        static std::once_flag log_once;
+        std::call_once(log_once, [&] {
+            LOG_INFO(Common,
+                     "CPU topology: {} performant cores (mask={:#x}, class {}), {} efficient "
+                     "cores (mask={:#x})",
+                     fast, fast_mask, top_efficiency, slow, slow_mask);
+        });
+    }
+    if (fast <= 4) {
         // 4c/8t (e.g. i7-4790K, Steam Deck) and 4P+XE laptops: keep all fast cores shared
         // across CP-Front, CP-Cache, VkBackend, and the game threads.
         return result;
     }
-    constexpr u64 GUEST_MASK = (1ULL << 7) - 1; // the guest's CPUs 0..6
-    const auto& cores = topo.cores;
-    const u8 top_efficiency = topo.top_efficiency;
 
     // First choice: CPU 7's physical core when it lies wholly outside the guest range (Linux
     // numbering {7, 15}) and is of the fastest class.
@@ -639,53 +591,6 @@ ReservedCoreDecision DecideReservedCores() {
 
 void SetCoreReservationEnabled(bool enabled) {
     g_core_reservation_enabled.store(enabled, std::memory_order_release);
-}
-
-void SetPreferPCoresEnabled(bool enabled) {
-    g_prefer_pcores_enabled.store(enabled, std::memory_order_release);
-}
-
-void ApplyPreferPCoresProcessAffinity() {
-#ifdef _WIN32
-    if (!g_prefer_pcores_enabled.load(std::memory_order_acquire)) {
-        return;
-    }
-    const auto& topo = GetCpuTopology();
-    if (!topo.is_hybrid || topo.fast_core_count < 6 || topo.fast_mask == 0) {
-        return;
-    }
-    DWORD_PTR process_mask = 0, system_mask = 0;
-    u64 target = topo.fast_mask;
-    if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask)) {
-        target &= static_cast<u64>(process_mask);
-    }
-    if (target == 0 || target == static_cast<u64>(process_mask)) {
-        return;
-    }
-    if (SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(target))) {
-        LOG_INFO(Common, "prefer_p_cores: process affinity {:#x} ({} P-cores, hybrid CPU)",
-                 target, topo.fast_core_count);
-    } else {
-        LOG_WARNING(Common, "prefer_p_cores: SetProcessAffinityMask({:#x}) failed: {}", target,
-                    GetLastErrorMsg());
-    }
-#endif
-}
-
-u64 GetPreferredRenderCoreMask() {
-    if (!g_prefer_pcores_enabled.load(std::memory_order_acquire)) {
-        return 0;
-    }
-    const auto& topo = GetCpuTopology();
-    return (topo.is_hybrid && topo.fast_core_count >= 3) ? topo.fast_mask : 0;
-}
-
-u64 GetWorkerThreadAffinityMask() {
-    return GetFilteredWorkerMask(3);
-}
-
-u64 GetGuestThreadAffinityMask() {
-    return GetFilteredWorkerMask(6);
 }
 
 u64 GetReservedCoreMask() {
@@ -837,8 +742,8 @@ void StartPeriodicAffinityRewalk() {
         std::thread([] {
             SetCurrentThreadName("shadPS4:AffinityW");
             // Linux births this thread on the caller's pin and the walk skips its own thread.
-            if (const u64 allowed = GetWorkerThreadAffinityMask()) {
-                SetCurrentThreadAffinityMask(allowed);
+            if (const u64 hot = GetReservedCoreMask()) {
+                SetCurrentThreadAffinityMask(~hot);
             }
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -846,30 +751,6 @@ void StartPeriodicAffinityRewalk() {
             }
         }).detach();
     });
-}
-
-void RestrictProcessToOneThreadPerCore() {
-#ifdef _WIN32
-    const auto cores = EnumeratePhysicalCores(0);
-    u64 mask = 0;
-    u64 all = 0;
-    for (const auto& core : cores) {
-        mask |= core.mask & (~core.mask + 1); // lowest logical CPU of the core
-        all |= core.mask;
-    }
-    if (cores.size() < 4 || mask == all) {
-        LOG_INFO(Common, "one_thread_per_core: {} physical cores, mask {:#x}: nothing to do",
-                 cores.size(), all);
-        return;
-    }
-    if (SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(mask))) {
-        LOG_INFO(Common, "one_thread_per_core: process affinity {:#x} of {:#x} ({} cores)", mask,
-                 all, cores.size());
-    } else {
-        LOG_ERROR(Common, "one_thread_per_core: SetProcessAffinityMask({:#x}) failed: {}", mask,
-                  GetLastErrorMsg());
-    }
-#endif
 }
 
 } // namespace Common

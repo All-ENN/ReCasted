@@ -244,7 +244,6 @@ Liverpool::Liverpool() {
     occlude_all_ = EmulatorSettings.IsOccludeAll();
     reg_run_ = EmulatorSettings.IsParserRegRun();
     Common::SetCoreReservationEnabled(EmulatorSettings.IsGpuThreadCoreReserve());
-    Common::SetPreferPCoresEnabled(EmulatorSettings.IsPreferPCores());
     process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
 }
 
@@ -305,10 +304,9 @@ void Liverpool::Process(std::stop_token stoken) {
         Common::SetCurrentThreadAffinityMask(reserved_mask);
         Common::ExcludeReservedCoresFromAllOtherThreads();
         Common::StartPeriodicAffinityRewalk();
-    } else if (const u64 pcores = Common::GetPreferredRenderCoreMask()) {
-        Common::SetCurrentThreadAffinityMask(pcores);
     }
-    VideoCore::RegionLock::default_spin_rounds = EmulatorSettings.GetTrackerLockSpinRounds();
+    VideoCore::RegionLock::default_spin_rounds.store(EmulatorSettings.GetTrackerLockSpinRounds(),
+                                                     std::memory_order_relaxed);
     Core::MemoryManager::RegisterGpuThread();
     if (!EmulatorSettings.IsCpAsyncEnabled()) {
         VideoCore::RegionLock::is_gpu_thread = true;

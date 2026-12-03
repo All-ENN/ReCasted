@@ -442,9 +442,6 @@ public:
     [[nodiscard]] bool UseAsyncStream() const noexcept {
         return cmd_stream_ != nullptr && !direct_mode_;
     }
-    [[nodiscard]] bool AsyncBackendEnabled() const noexcept {
-        return cmd_stream_ != nullptr;
-    }
     void ResumeAsync() noexcept {
         if (cmd_stream_) {
             direct_mode_ = false;
@@ -617,9 +614,6 @@ public:
 
     /// Starts a new session.
     void BeginSession();
-
-    /// Returns the current command buffer used for uploads.
-    vk::CommandBuffer UploadCommandBuffer();
 
     /// Sets a function to be called on every session finalization.
     void SetSessionCallback(SessionFunc&& on_session) {

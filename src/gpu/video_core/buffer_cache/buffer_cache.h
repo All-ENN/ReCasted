@@ -281,6 +281,9 @@ private:
     /// Records and submits the download of a readback window. Runs on the GPU thread.
     void RecordReadback(Readback& job);
 
+    /// Snapshots per-256KB-word GPU write sequences when a readback spans multiple tracker words.
+    void CaptureWatchWordSeqs(Readback& job, u64 win_size) noexcept;
+
     /// Writes a signaled readback to guest memory and unmarks its window if no GPU write was
     /// marked in it since the copy. Returns true if the window was unmarked.
     bool FinishReadback(const Readback& job);
