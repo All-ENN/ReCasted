@@ -313,6 +313,9 @@ private:
                                                      u64& out_perm_hash);
     [[nodiscard]] const GraphicsPipeline* CreateGraphicsPipelineSync(u64 pipe_gen,
                                                                    bool from_fallback = false);
+    void ResetAsyncPlan(AsyncPlan& plan) noexcept;
+    [[nodiscard]] const GraphicsPipeline* HandleAsyncStageMiss(u64 pipe_gen);
+    [[nodiscard]] const GraphicsPipeline* HandleAsyncPipelineMiss(u64 pipe_gen);
     [[nodiscard]] const GraphicsPipeline* HandleAsyncMiss(AsyncPlan& plan, u64 pipe_gen);
     [[nodiscard]] const GraphicsPipeline* FallbackSyncFromPlan(AsyncPlan& plan, u64 pipe_gen);
     void InitDeferredKnownStage(Shader::HwStage stage, Shader::SwStage l_stage,
@@ -666,6 +669,7 @@ private:
     bool async_shaders_{};
     bool async_pipeline_save_{};
     u64 async_generation_{0};
+    AsyncPlan async_plan_{};
     AsyncPlan* active_async_plan_{};
     bool async_probe_only_{false};
     bool async_probe_missed_{false};

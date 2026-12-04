@@ -96,7 +96,7 @@ public:
         return value;
     }
     bool IsAsyncPipelineSaveEnabled() { static const auto value = Flag("RC_ASYNC_PIPELINE_SAVE", "BB_ASYNC_PIPELINE_SAVE", true); return value; }
-    bool IsShaderProfEnabled() { static const auto value = Flag("RC_SHADER_PROF", "BB_SHADER_PROF", true); return value; }
+    bool IsShaderProfEnabled() { static const auto value = Flag("RC_SHADER_PROF", "BB_SHADER_PROF", false); return value; }
     u32 GetShaderProfThresholdMs() {
         static const auto value =
             static_cast<u32>(std::clamp(Number("RC_SHADER_PROF_MS", "BB_SHADER_PROF_MS", 2), 0L, 10000L));

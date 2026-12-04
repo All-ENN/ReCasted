@@ -8,6 +8,7 @@
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/thread.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "video_core/renderer_vulkan/vk_async_compiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -220,6 +221,11 @@ void AsyncCompiler::Shutdown() {
 }
 
 void AsyncCompiler::WorkerLoop(std::stop_token stoken, size_t worker_idx) {
+    Common::SetCurrentThreadName("shadPS4:AsyncShdr");
+    if (const u64 strip_mask = Common::GetExclusionStripMask(); strip_mask != 0) {
+        Common::SetCurrentThreadAffinityMask(~strip_mask);
+    }
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
     Worker& worker = *workers_[worker_idx];
     for (;;) {
         std::unique_ptr<AsyncGraphicsJob> job;
@@ -261,6 +267,11 @@ void AsyncCompiler::WorkerLoop(std::stop_token stoken, size_t worker_idx) {
 }
 
 void AsyncCompiler::SaveLoop(std::stop_token stoken) {
+    Common::SetCurrentThreadName("shadPS4:VkCacheIO");
+    if (const u64 strip_mask = Common::GetExclusionStripMask(); strip_mask != 0) {
+        Common::SetCurrentThreadAffinityMask(~strip_mask);
+    }
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
     for (;;) {
         std::filesystem::path path;
         std::vector<u8> data;

@@ -69,7 +69,7 @@ u32 ResolveAsyncWorkerCount(u32 requested) noexcept {
         return std::clamp(requested, 1u, 8u);
     }
     const u32 hw = std::thread::hardware_concurrency();
-    return hw == 0 ? 2u : std::clamp(hw / 2u, 2u, 4u);
+    return hw == 0 ? 2u : std::clamp(hw / 4u, 2u, 4u);
 }
 
 std::unique_ptr<Shader::Info> CloneStageInfoSnapshot(
@@ -2150,6 +2150,79 @@ const GraphicsPipeline* PipelineCache::HandleAsyncMiss(AsyncPlan& plan, u64 pipe
     return nullptr;
 }
 
+void PipelineCache::ResetAsyncPlan(AsyncPlan& plan) noexcept {
+    plan.active = false;
+    plan.has_any_pending = false;
+    plan.has_new_program_stage = false;
+    for (auto& st : plan.stages) {
+        if (st.active || st.session) {
+            st = AsyncStageCapture{};
+        }
+    }
+}
+
+SHAD_NO_INLINE const GraphicsPipeline* PipelineCache::HandleAsyncStageMiss(u64 pipe_gen) {
+    ResetAsyncPlan(async_plan_);
+    async_plan_.active = true;
+    active_async_plan_ = &async_plan_;
+    const bool refreshed = RefreshGraphicsKey();
+    active_async_plan_ = nullptr;
+    if (!refreshed) {
+        ResetAsyncPlan(async_plan_);
+        if (shader_prof.cur.compiled_stages != 0) [[unlikely]] {
+            FinishPipelineProf(false, 0, 0, 0, 0, 0, shader_prof.cur.compiled_mask, false);
+        }
+        return nullptr;
+    }
+    if (!async_plan_.has_any_pending) {
+        if (const auto it_hit = graphics_pipelines.find(graphics_key);
+            it_hit != graphics_pipelines.end()) {
+            ResetAsyncPlan(async_plan_);
+            std::memcpy(&last_graphics_key, &graphics_key, sizeof(graphics_key));
+            last_graphics_pipeline = it_hit->second.get();
+            last_graphics_pipe_gen = pipe_gen;
+            last_key_stamp = liverpool->GetGfxStateStamp();
+            key_is_last = true;
+            return last_graphics_pipeline;
+        }
+    }
+    const GraphicsPipeline* const result = HandleAsyncMiss(async_plan_, pipe_gen);
+    ResetAsyncPlan(async_plan_);
+    return result;
+}
+
+SHAD_NO_INLINE const GraphicsPipeline* PipelineCache::HandleAsyncPipelineMiss(u64 pipe_gen) {
+    if (!IsDrawAsyncEligibleAfterStages()) {
+        return CreateGraphicsPipelineSync(pipe_gen, false);
+    }
+    ResetAsyncPlan(async_plan_);
+    async_plan_.active = true;
+    for (u32 s = 0; s < MaxShaderStages; ++s) {
+        const Shader::Info* info = infos[s];
+        const vk::ShaderModule mod = modules[s];
+        if (!info || !mod) {
+            continue;
+        }
+        auto& st = async_plan_.stages[s];
+        st.active = true;
+        st.needs_compile = false;
+        st.is_new_program = false;
+        st.has_candidates = false;
+        st.hw_stage = info->hw_stage;
+        st.sw_stage = static_cast<Shader::SwStage>(s);
+        st.pgm_hash = info->pgm_hash;
+        st.out_slot = s;
+        st.perm_hash = graphics_key.stage_hashes[s];
+        const auto it_pgm = program_cache.find(info->pgm_hash);
+        st.program = (it_pgm != program_cache.end()) ? it_pgm->second.get() : nullptr;
+        st.module = mod;
+        st.pgm_base = info->pgm_base;
+    }
+    const GraphicsPipeline* const result = HandleAsyncMiss(async_plan_, pipe_gen);
+    ResetAsyncPlan(async_plan_);
+    return result;
+}
+
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
     ++graphics_lookups;
     PublishCompletedJobs();
@@ -2174,21 +2247,26 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         async_probe_missed_ = false;
         const bool reused = ReuseGraphicsKey(pipe_gen);
         async_probe_only_ = false;
+        const bool reuse_probe_missed = std::exchange(async_probe_missed_, false);
         if (reused) {
             if (shader_prof.cur.compiled_stages != 0) [[unlikely]] {
                 FinishPipelineProf(false, 0, 0, 0, 0, 0, shader_prof.cur.compiled_mask, false);
             }
             return last_graphics_pipeline;
         }
+        if (reuse_probe_missed) [[unlikely]] {
+            return HandleAsyncStageMiss(pipe_gen);
+        }
     }
 
-    AsyncPlan plan{};
-    if (async_eligible) {
-        plan.active = true;
-        active_async_plan_ = &plan;
-    }
+    async_probe_only_ = async_eligible;
+    async_probe_missed_ = false;
     const bool refreshed = RefreshGraphicsKey();
-    active_async_plan_ = nullptr;
+    async_probe_only_ = false;
+    const bool stage_missed = std::exchange(async_probe_missed_, false);
+    if (stage_missed) [[unlikely]] {
+        return HandleAsyncStageMiss(pipe_gen);
+    }
     if (!refreshed) {
         if (shader_prof.cur.compiled_stages != 0) [[unlikely]] {
             FinishPipelineProf(false, 0, 0, 0, 0, 0, shader_prof.cur.compiled_mask, false);
@@ -2199,7 +2277,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     // Registers the key does not read (viewport, scissor) restamp every draw,
     // so the restamp here keys the reuse on the stamp this key was last built
     // at, not on the one that first stored it.
-    if (!plan.has_any_pending && last_graphics_pipeline && pipe_gen == last_graphics_pipe_gen &&
+    if (last_graphics_pipeline && pipe_gen == last_graphics_pipe_gen &&
         graphics_key == last_graphics_key) {
         last_key_stamp = liverpool->GetGfxStateStamp();
         key_is_last = true;
@@ -2211,9 +2289,6 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     }
 
     if (async_eligible) {
-        if (plan.has_any_pending) {
-            return HandleAsyncMiss(plan, pipe_gen);
-        }
         if (const auto it_hit = graphics_pipelines.find(graphics_key);
             it_hit != graphics_pipelines.end()) {
             std::memcpy(&last_graphics_key, &graphics_key, sizeof(graphics_key));
@@ -2223,7 +2298,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             key_is_last = true;
             return last_graphics_pipeline;
         }
-        return HandleAsyncMiss(plan, pipe_gen);
+        return HandleAsyncPipelineMiss(pipe_gen);
     }
 
     return CreateGraphicsPipelineSync(pipe_gen, false);
@@ -2783,6 +2858,9 @@ bool PipelineCache::RefreshGraphicsStages(bool track_hash_diff) {
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::Vs:
         bind_stage(HwStage::Vertex, SwStage::Vertex);
+        if (async_probe_missed_) {
+            return false;
+        }
         break;
     default:
         LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
@@ -2906,7 +2984,7 @@ SHAD_FORCE_INLINE u64 PipelineCache::Publish(u32 out_slot, SwStage l_stage,
     if (l_stage != SwStage::Compute && ref) {
         fetch_shader_ref = ref;
     }
-    if (active_async_plan_ && active_async_plan_->active && out_info) {
+    if (active_async_plan_ && active_async_plan_->active && out_info) [[unlikely]] {
         auto& st = active_async_plan_->stages[out_slot];
         st.active = true;
         st.needs_compile = false;
