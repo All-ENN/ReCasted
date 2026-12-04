@@ -1,5 +1,6 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#include <cmath>
 #include <iostream>
 #include <filesystem>
 #include "../../libs/imgui/imgui.h"
@@ -7,6 +8,20 @@
 #include "../../libs/imgui/backends/imgui_impl_sdlrenderer3.h"
 #include "ui.h"
 #include "ui_theme.h"
+
+static float ComputeWindowUIScale(SDL_Window* window) {
+    float display_scale = SDL_GetWindowDisplayScale(window);
+    if (display_scale <= 0.0f) display_scale = 1.0f;
+
+    float pixel_density = SDL_GetWindowPixelDensity(window);
+    if (pixel_density <= 0.0f) pixel_density = 1.0f;
+
+    // On logical-coordinate backends (e.g. Wayland), SDL_SetRenderScale and the compositor
+    // already scale by pixel_density. Divide it out so window/UI scale is not applied twice,
+    // while preserving full display_scale on pixel-coordinate backends (Windows/X11).
+    float ui_scale = display_scale / pixel_density;
+    return (ui_scale > 0.0f) ? ui_scale : 1.0f;
+}
 
 int main(int argc, char* argv[]) {
     // Determine base application directory
@@ -74,12 +89,11 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    float display_scale = (forced_scale > 0.0f) ? forced_scale : SDL_GetWindowDisplayScale(window);
-    if (display_scale <= 0.0f) display_scale = 1.0f;
+    float ui_scale = (forced_scale > 0.0f) ? forced_scale : ComputeWindowUIScale(window);
 
     if (!explicit_size) {
-        int scaled_w = (int)(1280.0f * display_scale);
-        int scaled_h = (int)(800.0f * display_scale);
+        int scaled_w = (int)(1280.0f * ui_scale);
+        int scaled_h = (int)(800.0f * ui_scale);
 
         SDL_DisplayID display_id = SDL_GetDisplayForWindow(window);
         SDL_Rect usable_bounds;
@@ -90,11 +104,11 @@ int main(int argc, char* argv[]) {
         SDL_SetWindowSize(window, scaled_w, scaled_h);
         SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     } else if (forced_scale <= 0.0f && window_width >= 2560) {
-        display_scale = (float)window_width / 1440.0f;
-        if (display_scale > 2.5f) display_scale = 2.0f;
+        ui_scale = (float)window_width / 1440.0f;
+        if (ui_scale > 2.5f) ui_scale = 2.0f;
     }
 
-    SDL_SetWindowMinimumSize(window, (int)(1024 * display_scale), (int)(600 * display_scale));
+    SDL_SetWindowMinimumSize(window, (int)(1024 * ui_scale), (int)(600 * ui_scale));
 
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
@@ -114,8 +128,8 @@ int main(int argc, char* argv[]) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
     // Load custom Roboto font and apply sharp dark theme
-    rc::UITheme::LoadFonts(io, display_scale);
-    rc::UITheme::ApplyStyle(display_scale);
+    rc::UITheme::LoadFonts(io, ui_scale);
+    rc::UITheme::ApplyStyle(ui_scale);
 
     // Setup Platform/Renderer backends
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
@@ -124,7 +138,7 @@ int main(int argc, char* argv[]) {
     // Instantiate UI manager
     rc::LauncherUI launcher(app_dir);
     launcher.SetWindow(window);
-    launcher.SetScale(display_scale);
+    launcher.SetScale(ui_scale);
     launcher.SetInitialScroll(initial_scroll);
     launcher.SetTab(initial_tab);
     if (play_now) {
@@ -140,16 +154,20 @@ int main(int argc, char* argv[]) {
         if (event.type == SDL_EVENT_QUIT) {
             running = false;
         }
-        if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED && event.window.windowID == SDL_GetWindowID(window) && forced_scale <= 0.0f) {
-            float new_scale = SDL_GetWindowDisplayScale(window);
-            if (new_scale > 0.0f && std::abs(new_scale - display_scale) > 0.01f) {
-                display_scale = new_scale;
-                rc::UITheme::LoadFonts(io, display_scale);
-                rc::UITheme::ApplyStyle(display_scale);
+        if ((event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED ||
+             event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) &&
+            event.window.windowID == SDL_GetWindowID(window) &&
+            forced_scale <= 0.0f &&
+            !(explicit_size && window_width >= 2560)) {
+            float new_scale = ComputeWindowUIScale(window);
+            if (std::abs(new_scale - ui_scale) > 0.01f) {
+                ui_scale = new_scale;
+                rc::UITheme::LoadFonts(io, ui_scale);
+                rc::UITheme::ApplyStyle(ui_scale);
                 ImGui_ImplSDLRenderer3_DestroyDeviceObjects();
                 ImGui_ImplSDLRenderer3_CreateDeviceObjects();
-                launcher.SetScale(display_scale);
-                SDL_SetWindowMinimumSize(window, (int)(1024 * display_scale), (int)(600 * display_scale));
+                launcher.SetScale(ui_scale);
+                SDL_SetWindowMinimumSize(window, (int)(1024 * ui_scale), (int)(600 * ui_scale));
             }
         }
         if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) {
@@ -211,6 +229,9 @@ int main(int argc, char* argv[]) {
 
         // End Frame & Draw
         ImGui::Render();
+        if (io.DisplayFramebufferScale.x > 0.0f && io.DisplayFramebufferScale.y > 0.0f) {
+            SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
+        }
         SDL_SetRenderDrawColorFloat(renderer, 0.094f, 0.094f, 0.094f, 1.0f);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
