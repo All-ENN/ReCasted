@@ -1,0 +1,14 @@
+[meta]
+title = "Fix Bink Cutscene Tearing"
+author = "ALR Labs"
+description = "Fixes tearing and doubled frames during pre-rendered Bink cutscenes caused by inverted double-buffer index selection."
+version = "1.0.0"
+builds = ["CUSA01073", "CUSA01047"]
+
+[[patch]]
+name = "bink_fullscreen_framebuffer_index"
+# Select the completed Bink framebuffer instead of the next write buffer (SETE AL -> SETNE AL at 0x17814e3)
+pattern = "4C 8B B0 E0 00 00 00 41 83 7E 14 00 48 89 4D C8 4C 89 F2 0F 94 C0 43 FF 84 2C 04 01 00 00 0F B6 C0"
+offset = 19
+expect = "0F 94 C0"
+write = "0F 95 C0"
