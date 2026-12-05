@@ -188,7 +188,10 @@ StreamBuffer::StreamBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& 
                            MemoryType mem_type, u64 size_bytes)
     : Buffer{instance, 0, size_bytes, mem_type}, scheduler{scheduler_},
       non_coherent_atom_size{instance.NonCoherentAtomSize()} {
-    is_stream_buffer = true;
+    // Only CPU-to-GPU upload rings (MemoryType::Stream) skip runtime barrier tracking;
+    // StagingBufferPool reuses StreamBuffer for DeviceLocal / HostCached GPU targets that
+    // require full RAW/WAR barriers (e.g. DetileImage -> UploadImage).
+    is_stream_buffer = (mem_type == MemoryType::Stream);
     ReserveWatches(current_watches, WATCHES_INITIAL_RESERVE);
     ReserveWatches(previous_watches, WATCHES_INITIAL_RESERVE);
     Vulkan::SetObjectName(instance.GetDevice(), Handle(), "StreamBuffer({}):{:#x}",
