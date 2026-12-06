@@ -7,6 +7,13 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
+namespace Serialization {
+/* Increment versions below whenever the corresponding on-disk binary layout changes. */
+inline constexpr u32 ShaderBinaryVersion = 17u;
+inline constexpr u32 ShaderMetaVersion = 13u;
+inline constexpr u32 PipelineKeyVersion = 4u;
+} // namespace Serialization
+
 namespace Vulkan {
 
 void RegisterPipelineData(const ComputePipelineKey& key,

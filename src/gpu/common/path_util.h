@@ -122,4 +122,9 @@ void SetUserPath(PathType user_path, const std::filesystem::path& new_path);
                                                                 const std::string& game_id,
                                                                 int max_depth);
 
+/**
+ * Returns the directory containing the running executable (falling back to current_path).
+ */
+[[nodiscard]] std::filesystem::path GetExecutableDir();
+
 } // namespace Common::FS

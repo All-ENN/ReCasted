@@ -5,6 +5,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -159,6 +160,7 @@ struct Info : InfoPersistent {
     // - pre_flattened_ud: main-thread SRT snapshot matching flattened_bufsize_dw for workers.
     bool skip_srt_refresh{};
     std::vector<u32> pre_flattened_ud{};
+    std::optional<TessellationDataConstantBuffer> offline_tess_constants{};
 
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
@@ -215,6 +217,10 @@ struct Info : InfoPersistent {
     }
 
     void ReadTessConstantBuffer(TessellationDataConstantBuffer& tess_constants) const {
+        if (offline_tess_constants) {
+            tess_constants = *offline_tess_constants;
+            return;
+        }
         ASSERT(tess_consts_dword_offset >= 0); // We've already tracked the V# UD
         auto buf = ReadUdReg<AmdGpu::Buffer>(static_cast<u32>(tess_consts_ptr_base),
                                              static_cast<u32>(tess_consts_dword_offset));

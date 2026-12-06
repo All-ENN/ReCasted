@@ -17,6 +17,7 @@
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
+#include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -25,6 +26,8 @@
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
+#include "video_core/precompile/precompile_manager.h"
+#include "video_core/precompile/precompile_splash.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_async_compiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -1261,11 +1264,94 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 std::chrono::steady_clock::now() - cache_load_t0)
                 .count());
     }
+}
 
-    shader_prof.in_init = true;
-    WarmUp();
-    SaveVkPipelineCache(true);
-    shader_prof.in_init = false;
+void PipelineCache::StartupAndWarmUp(const PrecompileUiHost& ui) {
+    using namespace VideoCore::Precompile;
+
+    bool stage2_handled = false;
+    if (EmulatorSettings.IsPipelineCacheEnabled()) {
+        std::string serial{Common::ElfInfo::Instance().GameSerial()};
+        if (serial.empty()) {
+            serial = "CUSA01073";
+        }
+        const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / serial;
+        const auto vk_cache_file = ResolveVkPipelineCachePath();
+
+        PrecompilePlan plan = EvaluatePrecompilePlan(instance, profile, cache_dir, vk_cache_file);
+        if (!plan.reason.empty()) {
+            LOG_INFO(Render_Vulkan, "Shader precompile: {} (stage1={}, stage2={})", plan.reason,
+                     plan.run_stage1 ? 1 : 0, plan.run_stage2 ? 1 : 0);
+        }
+
+        if (plan.run_stage1 || plan.run_stage2) {
+            std::string prep_err;
+            if (PrepareCacheDirectoriesForPlan(plan, prep_err)) {
+                if (plan.reset_vk_pipeline_cache) {
+                    auto [res, clean_cache] = instance.GetDevice().createPipelineCacheUnique({});
+                    if (res == vk::Result::eSuccess) {
+                        pipeline_cache = std::move(clean_cache);
+                    }
+                }
+
+                PrecompileProgress progress;
+                progress.start_time = std::chrono::steady_clock::now();
+                progress.phase.store(plan.run_stage1 ? PrecompilePhase::ScanningArchives
+                                                     : PrecompilePhase::Stage2Pipelines,
+                                     std::memory_order_release);
+
+                if (ui.begin_splash) {
+                    ui.begin_splash(progress);
+                }
+
+                std::atomic<bool> worker_done{false};
+                const u32 worker_count = ResolvePrecompileWorkerCount();
+
+                std::jthread orchestrator([&] {
+                    Common::SetCurrentThreadName("rc:precompile_main");
+                    std::string err;
+                    bool stage1_ok = !plan.run_stage1;
+                    if (plan.run_stage1) {
+                        stage1_ok = RunPrecompileStage1(plan, instance, profile, worker_count,
+                                                        progress, err);
+                        if (!stage1_ok && err != "Cancelled") {
+                            LOG_WARNING(Render_Vulkan, "Precompile Stage 1 failed: {}", err);
+                        }
+                    }
+
+                    if (stage1_ok && plan.run_stage2 &&
+                        !progress.cancel_requested.load(std::memory_order_acquire)) {
+                        stage2_handled = RunPrecompileStage2(plan, worker_count, progress);
+                    }
+
+                    progress.phase.store(PrecompilePhase::Finalizing, std::memory_order_release);
+                    worker_done.store(true, std::memory_order_release);
+                });
+
+                while (!worker_done.load(std::memory_order_acquire)) {
+                    if (ui.pump_frame && !ui.pump_frame()) {
+                        progress.cancel_requested.store(true, std::memory_order_release);
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                }
+
+                orchestrator.join();
+                if (ui.end_splash) {
+                    ui.end_splash();
+                }
+            } else {
+                LOG_WARNING(Render_Vulkan, "Precompile setup failed: {}", prep_err);
+            }
+        }
+    }
+
+    if (!stage2_handled) {
+        shader_prof.in_init = true;
+        WarmUp();
+        SaveVkPipelineCache(true);
+        shader_prof.in_init = false;
+    }
 
     u32 async_workers = 0;
     if (async_shaders_ || async_pipeline_save_) {

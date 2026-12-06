@@ -5,6 +5,7 @@
 
 #include <array>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -38,7 +39,18 @@ namespace Shader {
 struct Info;
 }
 
+namespace VideoCore::Precompile {
+struct PrecompilePlan;
+struct PrecompileProgress;
+} // namespace VideoCore::Precompile
+
 namespace Vulkan {
+
+struct PrecompileUiHost {
+    std::function<void(VideoCore::Precompile::PrecompileProgress&)> begin_splash;
+    std::function<bool()> pump_frame; // Returns false if window was closed
+    std::function<void()> end_splash;
+};
 
 class AsyncCompiler;
 struct AsyncGraphicsJob;
@@ -191,8 +203,12 @@ public:
                            AmdGpu::Liverpool* liverpool, u32 sparse_page_shift);
     ~PipelineCache();
 
+    void StartupAndWarmUp(const PrecompileUiHost& ui = {});
     void WarmUp();
     void Sync();
+
+    bool RunPrecompileStage2(const VideoCore::Precompile::PrecompilePlan& plan, u32 worker_count,
+                             VideoCore::Precompile::PrecompileProgress& progress);
 
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
@@ -354,6 +370,8 @@ private:
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
+    std::array<Shader::Backend::Bindings, MaxShaderStages> preload_stage_starts{};
+    std::array<bool, MaxShaderStages> preload_stage_has_bindings{};
     FetchShaderRef fetch_shader_ref{};
     GraphicsPipelineKey graphics_key{};
     ComputePipelineKey compute_key{};
@@ -569,6 +587,7 @@ private:
     void NoteSharpVerdicts(const Shader::Info& info);
     void ValidateSpecHit(const Program& program, u32 hit_idx, const Shader::Info& info,
                          const Shader::RuntimeInfo& runtime_info, Shader::Backend::Bindings start);
+    void ClearPreloadStageState() noexcept;
     SHAD_NO_INLINE void NoteFusedDiff(const u8* before, const u8* after, size_t key_len, u64 diff);
     // Cached value of the spec_fp_cache setting, read once at construction (before WarmUp so
     // deserialized permutations get signatures). Gates the spec-fingerprint tier and the

@@ -32,10 +32,22 @@ public:
     void TakeMouse(double& dx, double& dy, int& wheel_up, int& wheel_down);
     bool MouseCaptured() const { return mouse_captured.load(std::memory_order_relaxed); }
     static void EnableMouseLook(bool enabled) { mouse_look.store(enabled, std::memory_order_relaxed); }
+    void SetPrecompileActive(bool active) noexcept {
+        precompile_active.store(active, std::memory_order_release);
+        if (active) {
+            CaptureMouse(false);
+        } else {
+            precompile_skip.store(false, std::memory_order_relaxed);
+        }
+    }
+    void RequestPrecompileSkip() noexcept { precompile_skip.store(true, std::memory_order_release); }
+    bool ConsumePrecompileSkip() noexcept { return precompile_skip.exchange(false, std::memory_order_acq_rel); }
 
 private:
     std::atomic<s32> width, height;
     std::atomic<bool> is_open{true};
+    std::atomic<bool> precompile_active{false};
+    std::atomic<bool> precompile_skip{false};
     std::mutex text_mutex;
     bool text_requested{}, text_active{};
     int text_state{};

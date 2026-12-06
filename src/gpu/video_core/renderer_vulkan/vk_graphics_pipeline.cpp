@@ -45,7 +45,10 @@ GraphicsPipeline::GraphicsPipeline(
     const auto debug_str = GetDebugString();
     BuildDescSetLayout(preloading, debug_str);
 
-    if (!preloading) {
+    if (!preloading || (!instance.IsVertexInputDynamicState() && !fetch_shader.Empty() &&
+                        sdata.vertex_attributes.empty() &&
+                        stages[u32(Shader::SwStage::Vertex)] &&
+                        stages[u32(Shader::SwStage::Vertex)]->fetch_snapshot)) {
         VertexInputs<AmdGpu::Buffer> guest_buffers;
         if (!instance.IsVertexInputDynamicState()) {
             const auto& vs_info = runtime_infos[u32(Shader::SwStage::Vertex)].sw.vs;
@@ -103,13 +106,15 @@ GraphicsPipeline::GraphicsPipeline(
         raster_chain.unlink<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>();
     }
 
-    if (!preloading) {
+    if (!preloading || infos[u32(Shader::SwStage::Fragment)] != nullptr ||
+        sdata.multisampling.rasterizationSamples == vk::SampleCountFlagBits{}) {
         const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
         sdata.multisampling = {
             .rasterizationSamples = LiverpoolToVK::NumSamples(
                 key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts()),
-            .sampleShadingEnable =
-                fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
+            .sampleShadingEnable = infos[u32(Shader::SwStage::Fragment)] != nullptr &&
+                                   (fs_info.addr_flags.persp_sample_ena ||
+                                    fs_info.addr_flags.linear_sample_ena),
         };
     }
 
@@ -155,6 +160,7 @@ GraphicsPipeline::GraphicsPipeline(
 
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
         shader_stages;
+    boost::container::static_vector<vk::UniqueShaderModule, 3> aux_modules;
     auto stage = u32(Shader::SwStage::Vertex);
     if (infos[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
@@ -180,15 +186,17 @@ GraphicsPipeline::GraphicsPipeline(
         });
     } else if (is_rect_list || is_quad_list) {
         const auto type = is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS;
-        if (!preloading) {
+        if (!preloading || sdata.tcs.empty()) {
             const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
             sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info);
         }
+        vk::UniqueShaderModule mod(CompileSPV(sdata.tcs, device), device);
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationControl,
-            .module = CompileSPV(sdata.tcs, instance.GetDevice()),
+            .module = *mod,
             .pName = "main",
         });
+        aux_modules.push_back(std::move(mod));
     }
     stage = u32(Shader::SwStage::TessellationEval);
     if (infos[stage]) {
@@ -198,16 +206,18 @@ GraphicsPipeline::GraphicsPipeline(
             .pName = "main",
         });
     } else if (is_rect_list || is_quad_list) {
-        if (!preloading) {
+        if (!preloading || sdata.tes.empty()) {
             const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
             sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
                 AuxShaderType::PassthroughTES, fs_info);
         }
+        vk::UniqueShaderModule mod(CompileSPV(sdata.tes, device), device);
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
-            .module = CompileSPV(sdata.tes, instance.GetDevice()),
+            .module = *mod,
             .pName = "main",
         });
+        aux_modules.push_back(std::move(mod));
     }
     stage = u32(Shader::SwStage::Fragment);
     if (infos[stage]) {
@@ -216,17 +226,20 @@ GraphicsPipeline::GraphicsPipeline(
             .module = modules[stage],
             .pName = "main",
         });
-    } else if (runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation) {
-        if (!preloading) {
+    } else if (runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation ||
+               (!sdata.fragment.empty() && preloading)) {
+        if (!preloading || sdata.fragment.empty()) {
             const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
 
             sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
         }
+        vk::UniqueShaderModule mod(CompileSPV(sdata.fragment, device), device);
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = CompileSPV(sdata.fragment, instance.GetDevice()),
+            .module = *mod,
             .pName = "main",
         });
+        aux_modules.push_back(std::move(mod));
     }
 
     const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {

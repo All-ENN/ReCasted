@@ -195,8 +195,18 @@ bool WindowSDL::PollEvents() {
             UpdateTextTitle();
             continue;
         }
+        if (precompile_active.load(std::memory_order_relaxed)) {
+            if ((event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE) ||
+                (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+                 event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST)) {
+                precompile_skip.store(true, std::memory_order_release);
+                continue;
+            }
+        }
         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT) {
-            if (mouse_look.load(std::memory_order_relaxed) && !mouse_captured.load(std::memory_order_relaxed)) {
+            if (!precompile_active.load(std::memory_order_relaxed) &&
+                mouse_look.load(std::memory_order_relaxed) &&
+                !mouse_captured.load(std::memory_order_relaxed)) {
                 CaptureMouse(true);
             }
         } else if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F1) {
