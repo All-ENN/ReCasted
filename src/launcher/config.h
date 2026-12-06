@@ -37,6 +37,9 @@ struct GraphicsConfig {
     int fps_limit = 0;                         // RC_FPS_LIMIT (0 = uncapped)
     bool vk_backend = false;                   // RC_VK_BACKEND=1 (async VkBackend command worker thread)
     bool cp_async = false;                     // RC_CP_ASYNC=1 (async CP-Cache worker thread)
+    bool precompile_shaders = true;            // RC_PRECOMPILE=1/0 (startup shader & pipeline precompile)
+    bool async_shaders = true;                 // RC_ASYNC_SHADERS=1/0 (background runtime shader compile)
+    bool rebuild_shader_cache_once = false;    // Transient one-shot flag -> RC_PRECOMPILE_FORCE=1 (never saved)
     int direct_memory_gb = 5;                  // RC_DMEM_MB / 1024 (5GB base PS4, 6GB Neo, 8GB Unlocked)
     bool unlock_alloc_limits = false;          // pkg_settings.set memory caps (SystemMemorySize 8192 MB, EnforceLimits=false, XMemGpu 3072 MB)
 };

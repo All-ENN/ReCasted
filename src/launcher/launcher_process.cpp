@@ -98,6 +98,10 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     envs["RC_FPS_LIMIT"] = std::to_string(config.graphics.fps_limit > 0 ? config.graphics.fps_limit : 0);
     envs["RC_VK_BACKEND"] = config.graphics.vk_backend ? "1" : "0";
     envs["RC_CP_ASYNC"] = config.graphics.cp_async ? "1" : "0";
+    envs["RC_PRECOMPILE"] = config.graphics.precompile_shaders ? "1" : "0";
+    envs["RC_ASYNC_SHADERS"] = config.graphics.async_shaders ? "1" : "0";
+    envs["RC_PRECOMPILE_FORCE"] =
+        (config.graphics.precompile_shaders && config.graphics.rebuild_shader_cache_once) ? "1" : "0";
 
     envs["RC_OCCLUDE_ALL"] = config.experimental.occlude_all ? "1" : "0";
     envs["RC_RED_ZONE"] = config.experimental.red_zone ? "1" : "0";
@@ -152,6 +156,14 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     if (config.graphics.cp_async) {
         overrides.push_back({"RC_CP_ASYNC", "1"});
+    }
+    if (!config.graphics.precompile_shaders) {
+        overrides.push_back({"RC_PRECOMPILE", "0"});
+    } else if (config.graphics.rebuild_shader_cache_once) {
+        overrides.push_back({"RC_PRECOMPILE_FORCE", "1"});
+    }
+    if (!config.graphics.async_shaders) {
+        overrides.push_back({"RC_ASYNC_SHADERS", "0"});
     }
     if (config.experimental.occlude_all) {
         overrides.push_back({"RC_OCCLUDE_ALL", "1"});
@@ -499,6 +511,7 @@ bool ProcessManager::Launch(
         "RC_NEO_MODE", "RC_FULLSCREEN", "RC_WINDOW_WIDTH", "RC_WINDOW_HEIGHT",
         "RC_INTERNAL_WIDTH", "RC_INTERNAL_HEIGHT", "RC_VBLANK_HZ", "RC_FPS_LIMIT",
         "RC_VK_BACKEND", "RC_CP_ASYNC",
+        "RC_PRECOMPILE", "RC_ASYNC_SHADERS", "RC_PRECOMPILE_FORCE",
         "RC_OCCLUDE_ALL", "RC_RED_ZONE", "RC_MOUSE_LOOK", "RC_MOUSE_RAW", "RC_MOUSE_SENSITIVITY",
         "RC_MOUSE_INVERT_Y", "RC_LANGUAGE", "RC_AUDIO_LANG", "RC_AUDIO_VOLUME",
         "RC_DMEM_MB", "RC_CONFIG",

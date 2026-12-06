@@ -1080,6 +1080,14 @@ bool LauncherUI::LaunchGame() {
         if (config_.graphics.cp_async) {
             process_manager_.AppendLog("[" + t + "] [Environment] RC_CP_ASYNC=1 (Async CP-Cache worker enabled)");
         }
+        if (!config_.graphics.precompile_shaders) {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_PRECOMPILE=0 (Startup shader precompilation disabled)");
+        } else if (config_.graphics.rebuild_shader_cache_once) {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_PRECOMPILE_FORCE=1 (One-time shader cache rebuild queued)");
+        }
+        if (!config_.graphics.async_shaders) {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_ASYNC_SHADERS=0 (Synchronous runtime shader compilation)");
+        }
     }
 
     // Execute game binary
@@ -1087,6 +1095,10 @@ bool LauncherUI::LaunchGame() {
         process_manager_.AppendLog("[" + t + "] [Launcher Launch Error] " + err);
         return false;
     } else {
+        if (config_.graphics.rebuild_shader_cache_once) {
+            config_.graphics.rebuild_shader_cache_once = false;
+            UpdateManualCommandFromConfig();
+        }
         process_manager_.AppendLog("[" + t + "] Process spawned successfully.");
         process_manager_.AppendLog("[" + t + "] Game core running in background.");
         return true;
@@ -1528,6 +1540,106 @@ void LauncherUI::RenderSettingsTab() {
         "- Async Vulkan Backend only (RC_VK_BACKEND=1): Moves Vulkan driver/command-buffer work to a dedicated VkBackend thread. A good first option to test if CPU draw submission is your bottleneck, even on 4-6+ core CPUs.\n"
         "- Both Enabled (Vulkan Backend + CP-Cache Pipeline): Splits work into 3 parallel stages (CP-Front -> CacheWorker -> VkBackend). Primarily intended for CPUs with 6+ fast performance cores (8+ threads), 16+ MB L3 cache, and unlocked / high-refresh setups (120-240 Hz) where the GPU still has headroom.\n"
         "- Tip: Behavior depends heavily on CPU topology, memory bandwidth, and drivers - feel free to test either option on your setup and revert to defaults if frame pacing or stability regresses."
+    );
+    ImGui::PopStyleColor();
+    if (LauncherFonts::Small) ImGui::PopFont();
+
+    EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 2.5. SHADER COMPILATION & CACHE Panel
+    BeginSectionPanel("ShaderCachePanel", "SHADER COMPILATION & CACHE", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("ShaderCacheGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableNextRow(0, 0.0f);
+
+        // Column 1: Startup Shader Precompilation
+        ImGui::TableSetColumnIndex(0);
+        bool precompile_changed = false;
+        RenderSettingRowCheckbox("Startup Shader Precompilation",
+                                 "Sets RC_PRECOMPILE=1/0. Precompiles shaders & Vulkan pipelines on startup from recasted.rcm",
+                                 "##PrecompileShaders", &config_.graphics.precompile_shaders, nullptr, &precompile_changed);
+        if (precompile_changed) {
+            if (!config_.graphics.precompile_shaders) {
+                config_.graphics.rebuild_shader_cache_once = false;
+            }
+            changed = true;
+        }
+
+        // Column 2: Async Shader Compilation
+        ImGui::TableSetColumnIndex(1);
+        RenderSettingRowCheckbox("Async Shader Compilation",
+                                 "Sets RC_ASYNC_SHADERS=1/0. Compiles remaining unseen shaders in background threads to avoid stutters",
+                                 "##AsyncShaders", &config_.graphics.async_shaders, nullptr, &changed);
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+
+    ImGui::Dummy(ImVec2(0, 4.0f * scale_));
+
+    {
+        const bool precompile_on = config_.graphics.precompile_shaders;
+        const bool rebuild_queued = precompile_on && config_.graphics.rebuild_shader_cache_once;
+        if (!precompile_on) {
+            ImGui::BeginDisabled();
+        }
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * scale_, 6.0f * scale_));
+        if (rebuild_queued) {
+            ImGui::PushStyleColor(ImGuiCol_Button, UITheme::ColorOrange());
+            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(0, 0, 0, 255));
+            if (ImGui::Button("Cancel Pending Cache Rebuild##RebuildShaderCache")) {
+                config_.graphics.rebuild_shader_cache_once = false;
+                UpdateManualCommandFromConfig();
+            }
+            ImGui::PopStyleColor(2);
+        } else {
+            if (ImGui::Button("Rebuild Shader Cache on Next Launch##RebuildShaderCache")) {
+                config_.graphics.rebuild_shader_cache_once = true;
+                UpdateManualCommandFromConfig();
+            }
+        }
+        ImGui::PopStyleVar();
+        if (!precompile_on) {
+            ImGui::EndDisabled();
+        }
+
+        ImGui::SameLine(0, 10.0f * scale_);
+        if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+        ImGui::AlignTextToFramePadding();
+        if (!precompile_on) {
+            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
+            ImGui::TextUnformatted("Enable Startup Shader Precompilation to queue a rebuild");
+            ImGui::PopStyleColor();
+        } else if (rebuild_queued) {
+            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorOrange());
+            ImGui::TextUnformatted("Queued: next Play will force-rebuild the shader & pipeline cache (RC_PRECOMPILE_FORCE=1)");
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
+            ImGui::TextUnformatted("Queues a clean one-time rebuild on next Play without deleting files beforehand");
+            ImGui::PopStyleColor();
+        }
+        if (LauncherFonts::Small) ImGui::PopFont();
+    }
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
+    ImGui::TextUnformatted("NOTE: Shader Precompilation & Runtime Behavior");
+    ImGui::PopStyleColor();
+
+    ImGui::Dummy(ImVec2(0, 2.0f * scale_));
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
+    ImGui::TextWrapped("%s",
+        "- Startup Precompilation (Default On): Compiles known shaders and Vulkan pipelines from recasted.rcm ahead of gameplay. Press Esc (or Circle / B) at any time to skip and resume on the next launch. After GPU driver updates, only the fast Vulkan pipeline stage runs again.\n"
+        "- Async Shader Compilation (Default On): Rare effects or late-game permutations missing from recasted.rcm compile on background threads instead of stalling the game. Because those draws wait in the background, newly encountered meshes, VFX, or shadows may briefly pop in or stay invisible for a few frames; turn this Off for traditional synchronous drawing (no pop-in, brief micro-stutters on unseen shaders).\n"
+        "- Older GPUs & Drivers: Drivers without dynamic vertex input (such as legacy Intel Gen9 Windows drivers or AMD Adrenalin older than 23.3.2 on Polaris/Vega) still pre-translate SPIR-V shaders on startup, but must finish final graphics pipelines on first draw in-game.\n"
+        "- Rebuild on Next Launch: Queues a one-time clean rebuild (RC_PRECOMPILE_FORCE=1) for your next Play session without deleting your cache beforehand, and resets automatically once launched."
     );
     ImGui::PopStyleColor();
     if (LauncherFonts::Small) ImGui::PopFont();
@@ -3549,7 +3661,21 @@ void LauncherUI::RenderManualEditTab() {
             "Environment Variable", false,
             config_.graphics.cp_async ? "RC_CP_ASYNC=1" : "(Default disabled: 0)");
 
-        // 17. Master Audio Volume
+        // 19. Startup Shader Precompilation
+        Row("Startup Precompilation",
+            config_.graphics.precompile_shaders ? "Enabled (Default)" : "Disabled",
+            "Environment Variable", false,
+            config_.graphics.precompile_shaders
+                ? (config_.graphics.rebuild_shader_cache_once ? "RC_PRECOMPILE=1, RC_PRECOMPILE_FORCE=1 (Next Play)" : "(Default enabled: 1)")
+                : "RC_PRECOMPILE=0");
+
+        // 20. Async Shader Compilation
+        Row("Async Shader Compilation",
+            config_.graphics.async_shaders ? "Enabled (Default Background)" : "Disabled (Sync Compile)",
+            "Environment Variable", false,
+            config_.graphics.async_shaders ? "(Default enabled: 1)" : "RC_ASYNC_SHADERS=0");
+
+        // 21. Master Audio Volume
         std::string vol_val = std::to_string(config_.audio.volume) + "%";
         std::string vol_rule = "RC_AUDIO_VOLUME=" + std::to_string(config_.audio.volume);
         Row("Master Audio Volume", vol_val.c_str(), "Environment Variable", false, vol_rule.c_str());

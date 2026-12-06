@@ -220,6 +220,8 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("fps_limit")) cfg.graphics.fps_limit = g["fps_limit"].get<int>();
             if (g.contains("vk_backend")) cfg.graphics.vk_backend = g["vk_backend"].get<bool>();
             if (g.contains("cp_async")) cfg.graphics.cp_async = g["cp_async"].get<bool>();
+            if (g.contains("precompile_shaders")) cfg.graphics.precompile_shaders = g["precompile_shaders"].get<bool>();
+            if (g.contains("async_shaders")) cfg.graphics.async_shaders = g["async_shaders"].get<bool>();
             if (g.contains("direct_memory_gb")) cfg.graphics.direct_memory_gb = g["direct_memory_gb"].get<int>();
             if (g.contains("unlock_alloc_limits")) cfg.graphics.unlock_alloc_limits = g["unlock_alloc_limits"].get<bool>();
             if (cfg.graphics.direct_memory_gb < 5) cfg.graphics.direct_memory_gb = 5;
@@ -317,6 +319,8 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"fps_limit", graphics.fps_limit},
             {"vk_backend", graphics.vk_backend},
             {"cp_async", graphics.cp_async},
+            {"precompile_shaders", graphics.precompile_shaders},
+            {"async_shaders", graphics.async_shaders},
             {"direct_memory_gb", graphics.direct_memory_gb},
             {"unlock_alloc_limits", graphics.unlock_alloc_limits}
         };
