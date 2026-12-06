@@ -782,17 +782,26 @@ bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompileP
         std::array<vk::ShaderModule, MaxShaderStages> modules{};
     };
 
-    std::vector<Stage2Job> jobs;
+    std::vector<std::filesystem::path> key_paths;
     std::error_code ec;
-    u32 skipped_static_vertex_input = 0;
     for (const auto& entry : std::filesystem::directory_iterator(plan.cache_dir, ec)) {
+        if (entry.path().extension() == ".key") {
+            key_paths.push_back(entry.path());
+        }
+    }
+    progress.step_done.store(0, std::memory_order_relaxed);
+    progress.step_total.store(static_cast<u32>(key_paths.size()), std::memory_order_relaxed);
+    progress.phase.store(PrecompilePhase::Stage2LoadModules, std::memory_order_release);
+
+    std::vector<Stage2Job> jobs;
+    jobs.reserve(key_paths.size());
+    u32 skipped_static_vertex_input = 0;
+    for (const auto& key_path : key_paths) {
         if (progress.cancel_requested.load(std::memory_order_acquire)) {
             break;
         }
-        if (entry.path().extension() != ".key") {
-            continue;
-        }
-        std::ifstream ifs(entry.path(), std::ios::binary | std::ios::ate);
+        progress.step_done.fetch_add(1u, std::memory_order_relaxed);
+        std::ifstream ifs(key_path, std::ios::binary | std::ios::ate);
         if (!ifs.is_open()) {
             continue;
         }

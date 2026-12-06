@@ -311,4 +311,14 @@ void Layer::RemoveLayer(Layer* layer) {
     change_layers.emplace_back(false, layer);
 }
 
+void Layer::RemoveLayerNow(Layer* layer) {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
+    {
+        std::scoped_lock lock{change_layers_mutex};
+        std::erase_if(change_layers,
+                      [layer](const auto& entry) { return entry.second == layer; });
+    }
+    std::erase(layers, layer);
+}
+
 } // namespace ImGui

@@ -260,12 +260,12 @@ bool ShaderManifest::ReadHeaderOnly(const std::filesystem::path& path, u64& out_
                                     std::string& out_error) const {
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) {
-        out_error = "Failed to open manifest: " + path.string();
+        out_error = "Failed to open manifest: " + Common::FS::PathToUTF8String(path);
         return false;
     }
     RcmHeader hdr{};
     if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) {
-        out_error = "Truncated manifest header: " + path.string();
+        out_error = "Truncated manifest header: " + Common::FS::PathToUTF8String(path);
         return false;
     }
     if (hdr.magic != kRcmMagic || hdr.format_version != kCurrentFormatVersion) {
@@ -365,23 +365,28 @@ bool ShaderManifest::SaveToFile(const std::filesystem::path& path, std::string& 
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path(), ec);
     }
-    const auto tmp_path = std::filesystem::path(path.string() + ".tmp");
+    auto tmp_path = path;
+    tmp_path += ".tmp";
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
-            out_error = "Failed to open output manifest for writing: " + path.string();
+            out_error =
+                "Failed to open output manifest for writing: " + Common::FS::PathToUTF8String(path);
             return false;
         }
         ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         ofs.write(reinterpret_cast<const char*>(comp.data()),
                   static_cast<std::streamsize>(comp.size()));
         if (!ofs.good()) {
+            ofs.close();
+            std::filesystem::remove(tmp_path, ec);
             out_error = "Failed while writing manifest bytes";
             return false;
         }
     }
     std::filesystem::rename(tmp_path, path, ec);
     if (ec) {
+        std::filesystem::remove(tmp_path, ec);
         out_error = "Failed to rename manifest file: " + ec.message();
         return false;
     }
@@ -397,7 +402,7 @@ bool ShaderManifest::LoadFromFile(const std::filesystem::path& path, std::string
 
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
-        out_error = "Failed to open manifest: " + path.string();
+        out_error = "Failed to open manifest: " + Common::FS::PathToUTF8String(path);
         return false;
     }
     const auto file_sz = static_cast<size_t>(ifs.tellg());

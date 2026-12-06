@@ -1270,6 +1270,7 @@ void PipelineCache::StartupAndWarmUp(const PrecompileUiHost& ui) {
     using namespace VideoCore::Precompile;
 
     bool stage2_handled = false;
+    bool precompile_cancelled = false;
     if (EmulatorSettings.IsPipelineCacheEnabled()) {
         std::string serial{Common::ElfInfo::Instance().GameSerial()};
         if (serial.empty()) {
@@ -1337,6 +1338,7 @@ void PipelineCache::StartupAndWarmUp(const PrecompileUiHost& ui) {
                 }
 
                 orchestrator.join();
+                precompile_cancelled = progress.cancel_requested.load(std::memory_order_acquire);
                 if (ui.end_splash) {
                     ui.end_splash();
                 }
@@ -1347,10 +1349,28 @@ void PipelineCache::StartupAndWarmUp(const PrecompileUiHost& ui) {
     }
 
     if (!stage2_handled) {
-        shader_prof.in_init = true;
-        WarmUp();
-        SaveVkPipelineCache(true);
-        shader_prof.in_init = false;
+        if (precompile_cancelled) {
+            // User skipped startup precompilation: open the shader DB for runtime saves without
+            // stalling the main thread with a synchronous WarmUp().
+            Storage::DataBase::Instance().Open();
+            std::vector<u8> profile_data{};
+            Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile",
+                                               profile_data);
+            if (profile_data.empty()) {
+                profile_data.resize(sizeof(profile));
+                std::memcpy(profile_data.data(), &profile, sizeof(profile));
+                Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
+                                                   std::move(profile_data));
+            }
+            Storage::DataBase::Instance().FinishPreload();
+            LOG_INFO(Render_Vulkan,
+                     "Shader precompile skipped by user; continuing directly into gameplay");
+        } else {
+            shader_prof.in_init = true;
+            WarmUp();
+            SaveVkPipelineCache(true);
+            shader_prof.in_init = false;
+        }
     }
 
     u32 async_workers = 0;

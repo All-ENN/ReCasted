@@ -65,6 +65,9 @@ void PrecompileSplashLayer::Draw() {
             case PrecompilePhase::Stage1Spirv:
                 step_desc = "Step 1/2 — Translating shaders (SPIR-V)";
                 break;
+            case PrecompilePhase::Stage2LoadModules:
+                step_desc = "Step 2/2 — Loading shader modules";
+                break;
             case PrecompilePhase::Stage2Pipelines:
                 step_desc = "Step 2/2 — Compiling Vulkan pipelines";
                 break;
@@ -79,6 +82,7 @@ void PrecompileSplashLayer::Draw() {
         char count_buf[64]{};
         if (total > 0 &&
             (phase == PrecompilePhase::ScanningArchives || phase == PrecompilePhase::Stage1Spirv ||
+             phase == PrecompilePhase::Stage2LoadModules ||
              phase == PrecompilePhase::Stage2Pipelines)) {
             const u32 clamped_done = std::min(done, total);
             std::snprintf(count_buf, sizeof(count_buf), "%u / %u", clamped_done, total);

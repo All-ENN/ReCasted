@@ -13,6 +13,7 @@
 #include <miniz.h>
 
 #include "common/logging/log.h"
+#include "common/path_util.h"
 #include "video_core/amdgpu/regs_shader.h"
 
 namespace VideoCore::Precompile {
@@ -46,18 +47,18 @@ bool ReadWholeFile(const std::filesystem::path& path, std::vector<u8>& out,
     std::error_code ec;
     const auto sz = std::filesystem::file_size(path, ec);
     if (ec || sz == 0 || sz > kMaxSaneFileSize) {
-        out_error = "Invalid or unreadable file: " + path.string();
+        out_error = "Invalid or unreadable file: " + Common::FS::PathToUTF8String(path);
         return false;
     }
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) {
-        out_error = "Failed to open file: " + path.string();
+        out_error = "Failed to open file: " + Common::FS::PathToUTF8String(path);
         return false;
     }
     out.resize(static_cast<size_t>(sz));
     if (!ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(sz))) {
         out.clear();
-        out_error = "Failed while reading file: " + path.string();
+        out_error = "Failed while reading file: " + Common::FS::PathToUTF8String(path);
         return false;
     }
     return true;
@@ -372,7 +373,7 @@ bool GameShaderIndex::ExtractExecutable(const std::filesystem::path& path, std::
         return false;
     }
     if (raw.size() < 64) {
-        out_error = "Executable file too small: " + path.string();
+        out_error = "Executable file too small: " + Common::FS::PathToUTF8String(path);
         return false;
     }
 
@@ -383,7 +384,8 @@ bool GameShaderIndex::ExtractExecutable(const std::filesystem::path& path, std::
         return true;
     }
     if (magic != kSelfMagic) {
-        out_error = "Unsupported executable format (expected PS4 SELF or ELF): " + path.string();
+        out_error = "Unsupported executable format (expected PS4 SELF or ELF): " +
+                    Common::FS::PathToUTF8String(path);
         return false;
     }
 
@@ -391,7 +393,7 @@ bool GameShaderIndex::ExtractExecutable(const std::filesystem::path& path, std::
     std::memcpy(&seg_count, raw.data() + 24, sizeof(u16));
     const size_t elf_base = 32u + static_cast<size_t>(seg_count) * sizeof(SelfEntryMin);
     if (elf_base + sizeof(Elf64EhdrMin) > raw.size()) {
-        out_error = "Corrupted SELF header in: " + path.string();
+        out_error = "Corrupted SELF header in: " + Common::FS::PathToUTF8String(path);
         return false;
     }
 
@@ -400,7 +402,7 @@ bool GameShaderIndex::ExtractExecutable(const std::filesystem::path& path, std::
     u32 elf_magic = 0;
     std::memcpy(&elf_magic, eh.e_ident, sizeof(u32));
     if (elf_magic != kElfMagic) {
-        out_error = "Embedded ELF magic mismatch in SELF: " + path.string();
+        out_error = "Embedded ELF magic mismatch in SELF: " + Common::FS::PathToUTF8String(path);
         return false;
     }
 
@@ -434,7 +436,7 @@ bool GameShaderIndex::ExtractFromArchives(const ExtractorOptions& opts, std::str
     const auto toc_path = archive_dir / "toc";
     std::error_code ec;
     if (!std::filesystem::exists(toc_path, ec)) {
-        out_error = "Missing asset_archive/toc under " + opts.game_dir.string();
+        out_error = "Missing asset_archive/toc under " + Common::FS::PathToUTF8String(opts.game_dir);
         return false;
     }
 

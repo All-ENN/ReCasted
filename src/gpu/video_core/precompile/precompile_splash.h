@@ -14,6 +14,7 @@ enum class PrecompilePhase : u8 {
     Idle = 0,
     ScanningArchives,
     Stage1Spirv,
+    Stage2LoadModules,
     Stage2Pipelines,
     Finalizing,
     Cancelling,

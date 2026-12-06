@@ -59,7 +59,8 @@ bool WriteFileAtomic(const std::filesystem::path& path, const void* data, size_t
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path(), ec);
     }
-    const auto tmp = std::filesystem::path(path.string() + ".tmp");
+    auto tmp = path;
+    tmp += ".tmp";
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
@@ -88,7 +89,7 @@ bool DirectoryHasCacheFiles(const std::filesystem::path& dir) {
         return false;
     }
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        const auto ext = entry.path().extension().string();
+        const auto ext = entry.path().extension();
         if (ext == ".meta" || ext == ".spv" || ext == ".key") {
             return true;
         }
@@ -644,25 +645,28 @@ PrecompilePlan EvaluatePrecompilePlan(const Vulkan::Instance& instance,
 bool PrepareCacheDirectoriesForPlan(const PrecompilePlan& plan, std::string& out_error) {
     std::error_code ec;
     const auto parent = plan.cache_dir.parent_path();
-    const auto serial = plan.cache_dir.filename().string();
+    const auto serial_name = plan.cache_dir.filename();
 
     if (plan.backup_pre_precompile && std::filesystem::exists(plan.cache_dir, ec)) {
-        const auto backup = parent / (serial + ".pre-precompile");
+        auto backup = parent / serial_name;
+        backup += ".pre-precompile";
         if (!std::filesystem::exists(backup, ec)) {
             std::filesystem::rename(plan.cache_dir, backup, ec);
             if (ec) {
                 LOG_WARNING(Render_Vulkan, "Could not rename {} to {}: {}",
-                            plan.cache_dir.string(), backup.string(), ec.message());
+                            Common::FS::PathToUTF8String(plan.cache_dir),
+                            Common::FS::PathToUTF8String(backup), ec.message());
                 std::filesystem::remove_all(plan.cache_dir, ec);
             } else {
                 LOG_INFO(Render_Vulkan, "Backed up pre-precompile user cache to {}",
-                         backup.string());
+                         Common::FS::PathToUTF8String(backup));
             }
         } else {
             std::filesystem::remove_all(plan.cache_dir, ec);
         }
     } else if (plan.backup_manifest_change && std::filesystem::exists(plan.cache_dir, ec)) {
-        const auto backup = parent / (serial + ".bak");
+        auto backup = parent / serial_name;
+        backup += ".bak";
         std::filesystem::remove_all(backup, ec);
         std::filesystem::rename(plan.cache_dir, backup, ec);
         if (ec) {

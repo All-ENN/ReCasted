@@ -174,11 +174,13 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
                 if (active_progress && window.ConsumePrecompileSkip()) {
                     active_progress->cancel_requested.store(true, std::memory_order_release);
                 }
-                if (Frame* frame = PrepareBlankFrame(true)) {
-                    Present(frame, false, false);
-                }
-                if (active_progress && window.ConsumePrecompileSkip()) {
-                    active_progress->cancel_requested.store(true, std::memory_order_release);
+                if (window.GetWidth() > 0 && window.GetHeight() > 0) {
+                    if (Frame* frame = PrepareBlankFrame(true)) {
+                        Present(frame, false, false);
+                    }
+                    if (active_progress && window.ConsumePrecompileSkip()) {
+                        active_progress->cancel_requested.store(true, std::memory_order_release);
+                    }
                 }
                 return window.IsOpen();
             },
@@ -189,14 +191,16 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
                         active_progress->finished.store(true, std::memory_order_release);
                     }
                     ImGui::Layer::RemoveLayer(splash_layer.get());
-                    // Flush one frame so ImGui::Core::NewFrame processes RemoveLayer before
-                    // splash_layer is destroyed.
-                    if (window.IsOpen()) {
+                    // Flush one visible frame when the window is unminimized so the cleared screen
+                    // presents before the first game frame; always remove synchronously afterward so
+                    // layers never holds a dangling pointer if Present skipped while minimized.
+                    if (window.IsOpen() && window.GetWidth() > 0 && window.GetHeight() > 0) {
                         if (Frame* frame = PrepareBlankFrame(true)) {
                             Present(frame, false, false);
                         }
                     }
                     present_scheduler.Finish();
+                    ImGui::Layer::RemoveLayerNow(splash_layer.get());
                     splash_layer.reset();
                 }
                 window.SetPrecompileActive(false);

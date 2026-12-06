@@ -10,6 +10,7 @@ public:
     virtual ~Layer() = default;
     static void AddLayer(Layer* layer);
     static void RemoveLayer(Layer* layer);
+    static void RemoveLayerNow(Layer* layer);
 
     virtual void Draw() = 0;
     virtual bool ShouldKeepDrawing() {
