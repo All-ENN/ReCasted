@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <mutex>
 #include <SDL3/SDL_events.h>
 #include <imgui.h>
 
@@ -31,6 +32,7 @@ static std::vector<ImGui::Layer*> layers;
 // frames.
 static std::deque<std::pair<bool, ImGui::Layer*>> change_layers{};
 static std::mutex change_layers_mutex{};
+static std::mutex imgui_ctx_mutex{};
 
 static ImGuiID dock_id;
 static std::atomic<std::uint32_t> force_gamepad_input_capture_count{0};
@@ -136,16 +138,19 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
 }
 
 void OnResize() {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
     if (!ImGui::GetCurrentContext()) return;
     Sdl::OnResize();
 }
 
 void OnSurfaceFormatChange(vk::Format surface_format) {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
     if (!ImGui::GetCurrentContext()) return;
     Vulkan::OnSurfaceFormatChange(surface_format);
 }
 
 void Shutdown(const vk::Device& device) {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
     if (!ImGui::GetCurrentContext()) return;
     auto result = device.waitIdle();
     if (result != vk::Result::eSuccess) {
@@ -168,6 +173,7 @@ void Shutdown(const vk::Device& device) {
 }
 
 bool ProcessEvent(SDL_Event* event) {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
     if (ImGui::GetCurrentContext() == nullptr) {
         return false;
     }
@@ -214,6 +220,7 @@ bool ProcessEvent(SDL_Event* event) {
 }
 
 ImGuiID NewFrame(bool is_reusing_frame) {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
     if (ImGui::GetCurrentContext() == nullptr) {
         return 0;
     }
@@ -244,6 +251,7 @@ ImGuiID NewFrame(bool is_reusing_frame) {
 
 void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
             const vk::Extent2D& extent) {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
     if (ImGui::GetCurrentContext() == nullptr) {
         return;
     }
@@ -286,6 +294,7 @@ void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
 }
 
 bool MustKeepDrawing() {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
     return std::ranges::any_of(layers, [](Layer* layer) { return layer->ShouldKeepDrawing(); }) ||
            change_layers.size() > 1;
 }
@@ -300,6 +309,16 @@ void Layer::AddLayer(Layer* layer) {
 void Layer::RemoveLayer(Layer* layer) {
     std::scoped_lock lock{change_layers_mutex};
     change_layers.emplace_back(false, layer);
+}
+
+void Layer::RemoveLayerNow(Layer* layer) {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
+    {
+        std::scoped_lock lock{change_layers_mutex};
+        std::erase_if(change_layers,
+                      [layer](const auto& entry) { return entry.second == layer; });
+    }
+    std::erase(layers, layer);
 }
 
 } // namespace ImGui

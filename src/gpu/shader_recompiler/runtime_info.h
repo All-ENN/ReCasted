@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <span>
 #include "common/types.h"
 #include "shader_recompiler/frontend/tessellation.h"
@@ -175,10 +176,14 @@ struct PsColorBuffer {
     AmdGpu::NumberConversion num_conversion : 3;
     AmdGpu::ShaderExportFormat export_format : 4;
     u32 blend_self_scale : 1;
+    // Explicit pad fills the 32-bit storage unit so `swizzle` starts at byte +4 on both SysV and Win64 ABIs.
+    u32 : 14;
     AmdGpu::CompMapping swizzle;
 
     bool operator==(const PsColorBuffer& other) const = default;
 };
+static_assert(sizeof(PsColorBuffer) == 8);
+static_assert(offsetof(PsColorBuffer, swizzle) == 4);
 
 struct HwFragmentRuntimeInfo {
     struct PsInput {

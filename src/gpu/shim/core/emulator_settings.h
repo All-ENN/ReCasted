@@ -89,6 +89,26 @@ public:
     bool IsPatchShaders() { return false; }
     bool IsPipelineCacheArchived() { return false; }
     bool IsPipelineCacheEnabled() { static const auto value = Flag("RC_PIPELINE_CACHE", "BB_PIPELINE_CACHE", true); return value; }
+    bool IsAsyncShadersEnabled() { static const auto value = Flag("RC_ASYNC_SHADERS", "BB_ASYNC_SHADERS", true); return value; }
+    u32 GetAsyncShaderThreads() {
+        static const auto value =
+            static_cast<u32>(std::clamp(Number("RC_ASYNC_SHADER_THREADS", "BB_ASYNC_SHADER_THREADS", 0), 0L, 8L));
+        return value;
+    }
+    bool IsAsyncPipelineSaveEnabled() { static const auto value = Flag("RC_ASYNC_PIPELINE_SAVE", "BB_ASYNC_PIPELINE_SAVE", true); return value; }
+    bool IsPrecompileEnabled() { static const auto value = Flag("RC_PRECOMPILE", nullptr, true); return value; }
+    bool IsPrecompileForce() { static const auto value = Flag("RC_PRECOMPILE_FORCE", nullptr, false); return value; }
+    u32 GetPrecompileThreads() {
+        static const auto value =
+            static_cast<u32>(std::clamp(Number("RC_PRECOMPILE_THREADS", nullptr, 0), 0L, 16L));
+        return value;
+    }
+    bool IsShaderProfEnabled() { static const auto value = Flag("RC_SHADER_PROF", "BB_SHADER_PROF", false); return value; }
+    u32 GetShaderProfThresholdMs() {
+        static const auto value =
+            static_cast<u32>(std::clamp(Number("RC_SHADER_PROF_MS", "BB_SHADER_PROF_MS", 2), 0L, 10000L));
+        return value;
+    }
     bool IsRcasEnabled() { static const auto value = Flag("RC_RCAS", "BB_RCAS", true); return value; }
     bool IsReadbackLinearImagesEnabled() { static const auto value = Flag("RC_READBACK_LINEAR", "BB_READBACK_LINEAR", true); return value; }
     bool IsReadbackLinearImagesAsync() { static const auto value = Flag("RC_READBACK_LINEAR_ASYNC", "BB_READBACK_LINEAR_ASYNC", true); return value; }

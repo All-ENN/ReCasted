@@ -1,18 +1,23 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <ranges>
+#include <thread>
 #include <xxhash.h>
 
 #include "common/elf_info.h"
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
+#include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -21,7 +26,10 @@
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
+#include "video_core/precompile/precompile_manager.h"
+#include "video_core/precompile/precompile_splash.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_async_compiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -37,6 +45,114 @@ using Shader::Output;
 using Shader::SwStage;
 
 namespace {
+
+double NsToMs(u64 ns) noexcept {
+    return static_cast<double>(ns) * 1e-6;
+}
+
+std::filesystem::path ResolveVkPipelineCachePath() {
+    const char* env = std::getenv("RC_VK_PIPELINE_CACHE_FILE");
+    if (!env) {
+        env = std::getenv("BB_VK_PIPELINE_CACHE_FILE");
+    }
+    if (env && env[0] != '\0') {
+        return std::filesystem::path{env};
+    }
+    const auto& game_info = Common::ElfInfo::Instance();
+    std::string serial{game_info.GameSerial()};
+    if (serial.empty()) {
+        serial = "CUSA01073";
+    }
+    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
+           (serial + "_vk_pipeline.bin");
+}
+
+u32 ResolveAsyncWorkerCount(u32 requested) noexcept {
+    if (requested != 0) {
+        return std::clamp(requested, 1u, 8u);
+    }
+    const u32 hw = std::thread::hardware_concurrency();
+    return hw == 0 ? 2u : std::clamp(hw / 4u, 2u, 4u);
+}
+
+std::unique_ptr<Shader::Info> CloneStageInfoSnapshot(
+    const Shader::Info& src, std::array<u32, Shader::NUM_USER_DATA_REGS>& ud_out,
+    bool capture_fetch) {
+    auto copy = std::make_unique<Shader::Info>(src);
+    const size_t n = std::min<size_t>(src.user_data.size(), ud_out.size());
+    if (n > 0) {
+        std::copy_n(src.user_data.data(), n, ud_out.data());
+    }
+    copy->user_data = std::span<const u32>{ud_out.data(), n};
+    if (copy->srt_info.walker_func) {
+        copy->flat_ud = copy->flattened_ud_buf.data();
+    } else {
+        copy->flat_ud = copy->user_data.data();
+    }
+    if (capture_fetch && src.sw_stage == Shader::SwStage::Vertex) {
+        Shader::Gcn::CaptureFetchSnapshot(*copy);
+    }
+    return copy;
+}
+
+std::unique_ptr<Shader::StageCompileSession> CaptureStageSessionAsync(
+    Shader::HwStage hw_stage, Shader::SwStage l_stage, const Shader::ShaderParams& params,
+    const Shader::RuntimeInfo& ri, const Shader::Profile& profile, bool prof_enabled,
+    u64& out_fe_ns) {
+    const auto t0 = prof_enabled ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
+    auto session = std::make_unique<Shader::StageCompileSession>(hw_stage, l_stage, params, ri);
+    Shader::TranslateProgramBegin(params.code, *session, profile);
+    if (l_stage == Shader::SwStage::Vertex) {
+        Shader::Gcn::CaptureFetchSnapshot(session->info);
+    }
+    if (prof_enabled) {
+        out_fe_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                 t0)
+                .count());
+    } else {
+        out_fe_ns = 0;
+    }
+    return session;
+}
+
+template <typename StageT>
+void SnapshotAsyncStageInputs(StageT& st, const Shader::ShaderParams& params,
+                              const Shader::RuntimeInfo& ri) {
+    st.pgm_base = params.Base();
+    st.code_span = params.code;
+    const size_t n = std::min<size_t>(params.user_data.size(), st.user_data_copy.size());
+    if (n > 0) {
+        std::copy_n(params.user_data.data(), n, st.user_data_copy.data());
+    }
+    st.runtime_info_copy = ri;
+}
+
+void FormatStageMask(u32 mask, char* buf, size_t cap) noexcept {
+    static constexpr std::array<std::pair<Shader::SwStage, const char*>, 6> kStageNames = {{
+        {Shader::SwStage::Vertex, "VS"},
+        {Shader::SwStage::TessellationControl, "HS"},
+        {Shader::SwStage::TessellationEval, "DS"},
+        {Shader::SwStage::Geometry, "GS"},
+        {Shader::SwStage::Fragment, "PS"},
+        {Shader::SwStage::Compute, "CS"},
+    }};
+    size_t pos = 0;
+    for (const auto& [st, name] : kStageNames) {
+        if ((mask & (1u << static_cast<u32>(st))) == 0) {
+            continue;
+        }
+        const int n = std::snprintf(buf + pos, cap - pos, "%s%s", pos == 0 ? "" : "+", name);
+        if (n <= 0 || static_cast<size_t>(n) >= cap - pos) {
+            break;
+        }
+        pos += static_cast<size_t>(n);
+    }
+    if (pos == 0 && cap > 0) {
+        std::snprintf(buf, cap, "-");
+    }
+}
 
 // Hash only the header plus the stage-active union member: RuntimeInfo::operator== switches on
 // stage and compares just that member, so header+active is a superset of what equality reads and
@@ -1102,23 +1218,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         }
     }
     share_layouts = EmulatorSettings.IsDescLayoutShare();
+    async_shaders_ = EmulatorSettings.IsAsyncShadersEnabled();
+    async_pipeline_save_ = EmulatorSettings.IsAsyncPipelineSaveEnabled();
 
-    static auto GetVkPipelineCachePath = []() -> std::filesystem::path {
-        const char* env = std::getenv("RC_VK_PIPELINE_CACHE_FILE");
-        if (!env) env = std::getenv("BB_VK_PIPELINE_CACHE_FILE");
-        if (env && env[0] != '\0') {
-            return std::filesystem::path{env};
-        }
-        const auto& game_info = Common::ElfInfo::Instance();
-        std::string serial{game_info.GameSerial()};
-        if (serial.empty()) {
-            serial = "CUSA01073";
-        }
-        const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
-        return cache_dir / (serial + "_vk_pipeline.bin");
-    };
+    shader_prof.enabled = EmulatorSettings.IsShaderProfEnabled();
+    shader_prof.threshold_ns = static_cast<u64>(EmulatorSettings.GetShaderProfThresholdMs()) * 1'000'000ull;
+    shader_prof.last_summary_tp = std::chrono::steady_clock::now();
 
-    const auto cache_file = GetVkPipelineCachePath();
+    const auto cache_load_t0 = std::chrono::steady_clock::now();
+    const auto cache_file = ResolveVkPipelineCachePath();
     std::vector<u8> initial_data;
     if (std::filesystem::exists(cache_file)) {
         std::ifstream file(cache_file, std::ios::binary | std::ios::ate);
@@ -1149,96 +1257,596 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
-
-    WarmUp();
-    SaveVkPipelineCache();
+    if (shader_prof.enabled) {
+        shader_prof.cache_init_bytes = initial_data.size();
+        shader_prof.cache_load_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - cache_load_t0)
+                .count());
+    }
 }
 
-void PipelineCache::SaveVkPipelineCache() {
-    if (!pipeline_cache) {
-        return;
-    }
-    auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
-    if (result != vk::Result::eSuccess || data.size() <= 32) {
-        return;
-    }
-    const char* env = std::getenv("RC_VK_PIPELINE_CACHE_FILE");
-    if (!env) env = std::getenv("BB_VK_PIPELINE_CACHE_FILE");
-    std::filesystem::path cache_file;
-    if (env && env[0] != '\0') {
-        cache_file = std::filesystem::path{env};
-    } else {
-        const auto& game_info = Common::ElfInfo::Instance();
-        std::string serial{game_info.GameSerial()};
+void PipelineCache::StartupAndWarmUp(const PrecompileUiHost& ui) {
+    using namespace VideoCore::Precompile;
+
+    bool stage2_handled = false;
+    bool precompile_cancelled = false;
+    if (EmulatorSettings.IsPipelineCacheEnabled()) {
+        std::string serial{Common::ElfInfo::Instance().GameSerial()};
         if (serial.empty()) {
             serial = "CUSA01073";
         }
-        cache_file = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / (serial + "_vk_pipeline.bin");
+        const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / serial;
+        const auto vk_cache_file = ResolveVkPipelineCachePath();
+
+        PrecompilePlan plan = EvaluatePrecompilePlan(instance, profile, cache_dir, vk_cache_file);
+        if (!plan.reason.empty()) {
+            LOG_INFO(Render_Vulkan, "Shader precompile: {} (stage1={}, stage2={})", plan.reason,
+                     plan.run_stage1 ? 1 : 0, plan.run_stage2 ? 1 : 0);
+        }
+
+        if (plan.run_stage1 || plan.run_stage2) {
+            std::string prep_err;
+            if (PrepareCacheDirectoriesForPlan(plan, prep_err)) {
+                if (plan.reset_vk_pipeline_cache) {
+                    auto [res, clean_cache] = instance.GetDevice().createPipelineCacheUnique({});
+                    if (res == vk::Result::eSuccess) {
+                        pipeline_cache = std::move(clean_cache);
+                    }
+                }
+
+                PrecompileProgress progress;
+                progress.start_time = std::chrono::steady_clock::now();
+                progress.phase.store(plan.run_stage1 ? PrecompilePhase::ScanningArchives
+                                                     : PrecompilePhase::Stage2Pipelines,
+                                     std::memory_order_release);
+
+                if (ui.begin_splash) {
+                    ui.begin_splash(progress);
+                }
+
+                std::atomic<bool> worker_done{false};
+                const u32 worker_count = ResolvePrecompileWorkerCount();
+
+                std::jthread orchestrator([&] {
+                    Common::SetCurrentThreadName("rc:precompile_main");
+                    std::string err;
+                    bool stage1_ok = !plan.run_stage1;
+                    if (plan.run_stage1) {
+                        stage1_ok = RunPrecompileStage1(plan, instance, profile, worker_count,
+                                                        progress, err);
+                        if (!stage1_ok && err != "Cancelled") {
+                            LOG_WARNING(Render_Vulkan, "Precompile Stage 1 failed: {}", err);
+                        }
+                    }
+
+                    if (stage1_ok && plan.run_stage2 &&
+                        !progress.cancel_requested.load(std::memory_order_acquire)) {
+                        stage2_handled = RunPrecompileStage2(plan, worker_count, progress);
+                    }
+
+                    progress.phase.store(PrecompilePhase::Finalizing, std::memory_order_release);
+                    worker_done.store(true, std::memory_order_release);
+                });
+
+                while (!worker_done.load(std::memory_order_acquire)) {
+                    if (ui.pump_frame && !ui.pump_frame()) {
+                        progress.cancel_requested.store(true, std::memory_order_release);
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                }
+
+                orchestrator.join();
+                precompile_cancelled = progress.cancel_requested.load(std::memory_order_acquire);
+                if (ui.end_splash) {
+                    ui.end_splash();
+                }
+            } else {
+                LOG_WARNING(Render_Vulkan, "Precompile setup failed: {}", prep_err);
+            }
+        }
     }
-    std::error_code ec;
-    std::filesystem::create_directories(cache_file.parent_path(), ec);
-    const auto tmp_file = cache_file.string() + ".tmp";
-    std::ofstream file(tmp_file, std::ios::binary | std::ios::trunc);
-    if (file.is_open()) {
-        file.write(reinterpret_cast<const char*>(data.data()), data.size());
-        file.close();
-        std::filesystem::rename(tmp_file, cache_file, ec);
-        LOG_INFO(Render_Vulkan, "Saved VkPipelineCache to {} ({} bytes)", cache_file.string(), data.size());
+
+    if (!stage2_handled) {
+        if (precompile_cancelled) {
+            // User skipped startup precompilation: open the shader DB for runtime saves without
+            // stalling the main thread with a synchronous WarmUp().
+            Storage::DataBase::Instance().Open();
+            std::vector<u8> profile_data{};
+            Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile",
+                                               profile_data);
+            if (profile_data.empty()) {
+                profile_data.resize(sizeof(profile));
+                std::memcpy(profile_data.data(), &profile, sizeof(profile));
+                Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
+                                                   std::move(profile_data));
+            }
+            Storage::DataBase::Instance().FinishPreload();
+            LOG_INFO(Render_Vulkan,
+                     "Shader precompile skipped by user; continuing directly into gameplay");
+        } else {
+            shader_prof.in_init = true;
+            WarmUp();
+            SaveVkPipelineCache(true);
+            shader_prof.in_init = false;
+        }
+    }
+
+    u32 async_workers = 0;
+    if (async_shaders_ || async_pipeline_save_) {
+        if (async_shaders_) {
+            async_workers = ResolveAsyncWorkerCount(EmulatorSettings.GetAsyncShaderThreads());
+        }
+        std::vector<u8> seed_data;
+        if (async_workers > 0 && pipeline_cache) {
+            auto [res, cached] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+            if (res == vk::Result::eSuccess && cached.size() > 32) {
+                seed_data = std::move(cached);
+            }
+        }
+        async_compiler = std::make_unique<AsyncCompiler>(
+            instance, scheduler, desc_heap, share_layouts ? &layouts : nullptr, profile,
+            spec_fp_cache, async_workers, seed_data);
+    }
+
+    if (shader_prof.enabled) {
+        const u64 warmup_vk_ns = shader_prof.warmup_gfx_vk_ns + shader_prof.warmup_cs_vk_ns;
+        const u64 warmup_other_ns = shader_prof.warmup_total_ns > warmup_vk_ns
+                                        ? (shader_prof.warmup_total_ns - warmup_vk_ns)
+                                        : 0;
+        const u32 active_workers = async_compiler ? async_compiler->WorkerCount() : 0u;
+        const char* env_rc_async = std::getenv("RC_ASYNC_SHADERS");
+        const char* env_bb_async = std::getenv("BB_ASYNC_SHADERS");
+        std::fprintf(stderr,
+                     "[ShaderProf] INIT thr=%ums async=%u(w=%u save=%d val=%d rc=%s bb=%s) | "
+                     "vk_cache_load=%.1fms (%.2fMB) | "
+                     "warmup=%.1fms (gfx=%u vk=%.1fms, cs=%u vk=%.1fms, io_spv_layout=%.1fms) | "
+                     "init_save=%.1fms (%.2fMB)\n",
+                     EmulatorSettings.GetShaderProfThresholdMs(), async_shaders_ ? 1u : 0u,
+                     active_workers, async_pipeline_save_ ? 1 : 0, spec_fp_validate ? 1 : 0,
+                     env_rc_async ? env_rc_async : "-", env_bb_async ? env_bb_async : "-",
+                     NsToMs(shader_prof.cache_load_ns),
+                     static_cast<double>(shader_prof.cache_init_bytes) / (1024.0 * 1024.0),
+                     NsToMs(shader_prof.warmup_total_ns), shader_prof.warmup_gfx_pipes,
+                     NsToMs(shader_prof.warmup_gfx_vk_ns), shader_prof.warmup_cs_pipes,
+                     NsToMs(shader_prof.warmup_cs_vk_ns), NsToMs(warmup_other_ns),
+                     NsToMs(shader_prof.init_save_ns),
+                     static_cast<double>(shader_prof.init_save_bytes) / (1024.0 * 1024.0));
+        std::fflush(stderr);
+    }
+}
+
+void PipelineCache::SaveVkPipelineCache(bool synchronous) {
+    if (!pipeline_cache) {
+        return;
+    }
+    if (!synchronous && async_compiler && async_pipeline_save_ && async_compiler->IsSaveBusy()) {
+        return;
+    }
+    if (async_compiler) {
+        async_compiler->MergeWorkerCaches(*pipeline_cache, synchronous);
+        if (const u64 completed_io = async_compiler->ConsumeCompletedSaveIoNs();
+            completed_io > 0 && shader_prof.enabled) {
+            shader_prof.save_io_total_ns += completed_io;
+            shader_prof.dirty = true;
+        }
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+    const auto t1 = std::chrono::steady_clock::now();
+    if (result != vk::Result::eSuccess || data.size() <= 32) {
+        return;
+    }
+    auto cache_file = ResolveVkPipelineCachePath();
+
+    const u64 vk_get_ns =
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    const size_t data_size = data.size();
+
+    if (!synchronous && async_compiler && async_pipeline_save_) {
+        if (async_compiler->EnqueueCacheSave(std::move(cache_file), std::move(data))) {
+            num_new_pipelines = 0;
+            if (shader_prof.enabled) {
+                ++shader_prof.saves;
+                shader_prof.save_vk_get_total_ns += vk_get_ns;
+                shader_prof.save_max_ns = std::max(shader_prof.save_max_ns, vk_get_ns);
+                shader_prof.last_save_bytes = data_size;
+                shader_prof.dirty = true;
+                if (vk_get_ns >= shader_prof.threshold_ns) {
+                    std::fprintf(stderr,
+                                 "[ShaderProf] SAVE_ASYNC #%llu vk_pipeline (%.2fMB): "
+                                 "vkGet=%.2fms\n",
+                                 static_cast<unsigned long long>(shader_prof.saves),
+                                 static_cast<double>(data_size) / (1024.0 * 1024.0),
+                                 NsToMs(vk_get_ns));
+                    std::fflush(stderr);
+                }
+            }
+        }
+        return;
+    }
+
+    if (async_compiler) {
+        async_compiler->WaitSaveIdle();
+    }
+    if (AsyncCompiler::WriteVkPipelineCacheFile(cache_file, data)) {
         num_new_pipelines = 0;
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    if (shader_prof.enabled) {
+        const u64 io_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
+        const u64 total_ns = vk_get_ns + io_ns;
+        if (shader_prof.in_init) {
+            shader_prof.init_save_ns = total_ns;
+            shader_prof.init_save_bytes = data_size;
+        } else {
+            ++shader_prof.saves;
+            shader_prof.save_vk_get_total_ns += vk_get_ns;
+            shader_prof.save_io_total_ns += io_ns;
+            shader_prof.save_max_ns = std::max(shader_prof.save_max_ns, total_ns);
+            shader_prof.last_save_bytes = data_size;
+            shader_prof.dirty = true;
+            if (total_ns >= shader_prof.threshold_ns) {
+                std::fprintf(stderr,
+                             "[ShaderProf] SAVE #%llu vk_pipeline (%.2fMB): total=%.2fms "
+                             "(vkGet=%.2fms io=%.2fms)\n",
+                             static_cast<unsigned long long>(shader_prof.saves),
+                             static_cast<double>(data_size) / (1024.0 * 1024.0), NsToMs(total_ns),
+                             NsToMs(vk_get_ns), NsToMs(io_ns));
+                std::fflush(stderr);
+            }
+        }
     }
 }
 
 PipelineCache::~PipelineCache() {
-    SaveVkPipelineCache();
+    if (async_compiler) {
+        async_compiler->WaitIdle();
+        PublishCompletedJobs();
+        SaveVkPipelineCache(true);
+        async_compiler.reset();
+    } else {
+        SaveVkPipelineCache(true);
+    }
+    if (shader_prof.enabled) {
+        DumpShaderProfSummary(true);
+    }
 }
 
-const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
-    ++graphics_lookups;
-    // The indirect draw's SGPR offsets reach the vertex runtime info without
-    // passing through a register, so the register stamp does not cover them.
-    // Both offsets are u16 at the only producer (Rasterizer::DrawIndirect), so
-    // the packed word is injective - the same bound indirect_key_ already has.
-    const u32 key = static_cast<u32>(params.vertex_sgpr_offset) |
-                    (static_cast<u32>(params.instance_sgpr_offset) << 16);
-    const bool params_changed = key != indirect_key_;
-    draw_indirect_params = params;
-    indirect_key_ = key;
-    // pipe_gen invalidates the cached pair when ReplaceShader erases entries.
-    const u64 pipe_gen =
-        Skipcache::Framework::Instance().Gens().pipe_gen.load(std::memory_order_acquire);
-    lookup_pipe_gen_ = pipe_gen;
-    if (key_stamp_reuse && !params_changed && ReuseGraphicsKey(pipe_gen)) {
-        return last_graphics_pipeline;
+bool PipelineCache::IsDrawAsyncEligibleBeforeStages() const noexcept {
+    if (!async_shaders_ || !async_compiler || async_compiler->WorkerCount() == 0) {
+        return false;
     }
-    if (!RefreshGraphicsKey()) {
-        return nullptr;
+    if (EmulatorSettings.IsShaderCollect() || spec_fp_validate) {
+        return false;
     }
-    // Registers the key does not read (viewport, scissor) restamp every draw,
-    // so the restamp here keys the reuse on the stamp this key was last built
-    // at, not on the one that first stored it.
-    if (last_graphics_pipeline && pipe_gen == last_graphics_pipe_gen &&
-        graphics_key == last_graphics_key) {
-        last_key_stamp = liverpool->GetGfxStateStamp();
-        key_is_last = true;
-        ++key_refresh_same;
-        return last_graphics_pipeline;
+    const auto& regs = liverpool->regs;
+    if (regs.stage_enable.hs_en) {
+        return false;
     }
+    if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable ||
+        regs.color_target_mask.raw == 0) {
+        return false;
+    }
+    return true;
+}
+
+bool PipelineCache::IsDrawAsyncEligibleAfterStages() const noexcept {
+    if (graphics_key.num_color_attachments == 0) {
+        return false;
+    }
+    for (u32 s = 0; s < MaxShaderStages; ++s) {
+        const auto* info = infos[s];
+        if (!info) {
+            continue;
+        }
+        for (const auto& img : info->images) {
+            if (img.is_written) {
+                return false;
+            }
+        }
+        for (const auto& buf : info->buffers) {
+            if (!buf.IsSpecial() && buf.is_written) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void PipelineCache::DiscardAsyncJob(std::unique_ptr<AsyncGraphicsJob> job) {
+    if (!job) {
+        return;
+    }
+    const vk::Device device = instance.GetDevice();
+    for (auto& st : job->stages) {
+        if (st.compiled_new_module && st.module) {
+            device.destroyShaderModule(st.module);
+            st.module = nullptr;
+        }
+    }
+}
+
+const Program* PipelineCache::CommitCompiledStage(u64 pgm_hash, Shader::Info&& compiled_info,
+                                                    Shader::StageSpecialization&& spec,
+                                                    vk::ShaderModule module, std::vector<u32>&& spv,
+                                                    u32& out_perm_idx, u64& out_perm_hash) {
+    const auto [it_pgm, inserted] = program_cache.try_emplace(pgm_hash);
+    if (inserted) {
+        if (shader_prof.enabled) {
+            ++shader_prof.new_programs;
+        }
+        auto prog = std::make_unique<Program>();
+        prog->info = std::move(compiled_info);
+        if (prog->info.flattened_ud_buf.empty() && prog->info.srt_info.flattened_bufsize_dw > 0) {
+            const size_t dw = prog->info.srt_info.flattened_bufsize_dw;
+            prog->info.flattened_ud_buf.resize(dw);
+            const u32* src_ud =
+                prog->info.flat_ud ? prog->info.flat_ud : prog->info.user_data.data();
+            const size_t copy_dw = prog->info.flat_ud
+                                       ? dw
+                                       : std::min<size_t>(dw, prog->info.user_data.size());
+            if (src_ud && copy_dw > 0) {
+                std::copy_n(src_ud, copy_dw, prog->info.flattened_ud_buf.data());
+            }
+        }
+        prog->info.user_data = {};
+        prog->info.flat_ud =
+            prog->info.flattened_ud_buf.empty() ? nullptr : prog->info.flattened_ud_buf.data();
+        prog->info.fetch_snapshot.reset();
+        it_pgm.value() = std::move(prog);
+    }
+    Program* prog = it_pgm.value().get();
+    const vk::Device device = instance.GetDevice();
+    if (inserted) {
+        srt_cache_.erase(pgm_hash);
+        prescan_cache_.erase(HashCombine(pgm_hash, static_cast<u64>(prog->info.sw_stage)));
+        out_perm_idx = 0;
+        out_perm_hash = HashCombine(pgm_hash, 0);
+        spec.info = &prog->info;
+        if (spec_fp_cache && spec.sig == 0) {
+            spec.ComputeSig();
+        }
+        NoteSharpVerdicts(prog->info);
+        RegisterShaderMeta(prog->info, spec.fetch_shader_data, spec, out_perm_hash, 0);
+        RegisterShaderBinary(std::move(spv), pgm_hash, 0);
+        Vulkan::SetObjectName(device, module,
+                              GetShaderName(prog->info.hw_stage, pgm_hash, size_t{0}));
+        prog->AddPermut(module, std::move(spec));
+        return prog;
+    }
+
+    size_t hit_idx = std::numeric_limits<size_t>::max();
+    if (spec_fp_cache && spec.sig != 0) {
+        if (const auto it_sig = prog->perm_index_by_sig.find(spec.sig);
+            it_sig != prog->perm_index_by_sig.end() && it_sig->second < prog->modules.size()) {
+            const auto& ms = prog->modules[it_sig->second].spec;
+            if (ms.sig == spec.sig && ms.sig2 == spec.sig2 && ms == spec) {
+                hit_idx = it_sig->second;
+            }
+        }
+    }
+    if (hit_idx == std::numeric_limits<size_t>::max()) {
+        for (size_t i = 0; i < prog->modules.size(); ++i) {
+            if (prog->modules[i].spec == spec) {
+                hit_idx = i;
+                break;
+            }
+        }
+    }
+    if (hit_idx != std::numeric_limits<size_t>::max()) {
+        device.destroyShaderModule(module);
+        out_perm_idx = static_cast<u32>(hit_idx);
+        out_perm_hash = HashCombine(pgm_hash, hit_idx);
+        return prog;
+    }
+
+    const size_t perm_idx = prog->modules.size();
+    out_perm_idx = static_cast<u32>(perm_idx);
+    out_perm_hash = HashCombine(pgm_hash, perm_idx);
+    spec.info = &prog->info;
+    if (spec_fp_cache && spec.sig == 0) {
+        spec.ComputeSig();
+    }
+    MergeCommutingBufferTags(prog->info, compiled_info);
+    RegisterShaderMeta(prog->info, spec.fetch_shader_data, spec, out_perm_hash, perm_idx);
+    RegisterShaderBinary(std::move(spv), pgm_hash, perm_idx);
+    Vulkan::SetObjectName(device, module, GetShaderName(prog->info.hw_stage, pgm_hash, perm_idx));
+    prog->AddPermut(module, std::move(spec));
+    return prog;
+}
+
+void PipelineCache::PublishAsyncPipelines() {
+    PublishCompletedJobs();
+}
+
+void PipelineCache::PublishCompletedJobs() {
+    if (!async_compiler || !async_compiler->HasCompleted()) {
+        return;
+    }
+    const auto pub_t0 =
+        shader_prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    bool any_published = false;
+    while (auto job = async_compiler->TryPopCompleted()) {
+        if (job->generation != async_generation_) {
+            in_flight_jobs_.erase(job->dedup_key);
+            DiscardAsyncJob(std::move(job));
+            continue;
+        }
+        in_flight_jobs_.erase(job->dedup_key);
+        any_published = true;
+
+        GraphicsPipelineKey final_key = job->key;
+        std::array<const Shader::Info*, MaxShaderStages> final_infos{};
+        u32 job_compiled_modules = 0;
+        u64 job_be_ns = 0;
+        u64 job_spv_ns = 0;
+        u64 job_mod_ns = 0;
+
+        for (u32 s = 0; s < MaxShaderStages; ++s) {
+            auto& st = job->stages[s];
+            if (!st.active) {
+                continue;
+            }
+            if (st.discovered_srt) {
+                srt_cache_.try_emplace(st.pgm_hash, st.discovered_srt_info);
+                if (!st.compiled_new_module) {
+                    job_be_ns += st.be_ns;
+                }
+            }
+            if (st.compiled_new_module) {
+                ASSERT(st.session && st.spec && st.module);
+                ++job_compiled_modules;
+                job_be_ns += st.be_ns;
+                job_spv_ns += st.spv_ns;
+                job_mod_ns += st.mod_ns;
+
+                u32 final_perm_idx = 0;
+                u64 final_perm_hash = 0;
+                const Program* prog = CommitCompiledStage(
+                    st.pgm_hash, std::move(st.session->info), std::move(*st.spec), st.module,
+                    std::move(st.spv), final_perm_idx, final_perm_hash);
+                final_infos[s] = &prog->info;
+                final_key.stage_hashes[s] = final_perm_hash;
+            } else if (job->pipeline) {
+                const auto it_pgm = program_cache.find(st.pgm_hash);
+                if (it_pgm != program_cache.end() && it_pgm->second) {
+                    final_infos[s] = &it_pgm->second->info;
+                }
+                final_key.stage_hashes[s] =
+                    st.reused_candidate ? st.reused_perm_hash : st.source_perm_hash;
+            }
+        }
+
+        if (job->pipeline) {
+            const auto [it_pipe, is_new_pipe] = graphics_pipelines.try_emplace(final_key);
+            if (is_new_pipe) {
+                job->pipeline->FinalizePublished(final_key, final_infos);
+                const u64 pipeline_hash = std::hash<GraphicsPipelineKey>{}(final_key);
+                constexpr auto full_mask = vk::ColorComponentFlagBits::eR |
+                                           vk::ColorComponentFlagBits::eG |
+                                           vk::ColorComponentFlagBits::eB |
+                                           vk::ColorComponentFlagBits::eA;
+                for (u32 cb = 0; cb < final_key.num_color_attachments; ++cb) {
+                    if (final_key.write_masks[cb] != full_mask) {
+                        ++nonfull_mask_pipelines;
+                        break;
+                    }
+                }
+                RegisterPipelineData(final_key, pipeline_hash, job->sdata);
+                it_pipe.value() = std::move(job->pipeline);
+                ++num_new_pipelines;
+            }
+        }
+
+        if (shader_prof.enabled) {
+            ++shader_prof.async_jobs_done;
+            const u64 wk_be = job_be_ns + job_spv_ns + job_mod_ns;
+            shader_prof.async_be_total_ns += wk_be;
+            shader_prof.async_be_max_ns = std::max(shader_prof.async_be_max_ns, wk_be);
+            shader_prof.async_pipe_total_ns += job->pipe_ns;
+            shader_prof.async_vk_total_ns += job->vk_ns;
+            shader_prof.async_vk_max_ns = std::max(shader_prof.async_vk_max_ns, job->vk_ns);
+            shader_prof.compiled_modules += job_compiled_modules;
+            shader_prof.dirty = true;
+        }
+    }
+    if (any_published && shader_prof.enabled) {
+        const u64 pub_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                 pub_t0)
+                .count());
+        shader_prof.async_pub_total_ns += pub_ns;
+        shader_prof.async_pub_max_ns = std::max(shader_prof.async_pub_max_ns, pub_ns);
+        shader_prof.dirty = true;
+    }
+}
+
+u64 PipelineCache::ComputeAsyncDedupKey(const AsyncPlan& plan) noexcept {
+    GraphicsPipelineKey norm_key = graphics_key;
+    for (u32 s = 0; s < MaxShaderStages; ++s) {
+        const auto& st = plan.stages[s];
+        if (st.active && (st.needs_compile || st.has_candidates)) {
+            norm_key.stage_hashes[s] = 0;
+        }
+    }
+    u64 h = std::hash<GraphicsPipelineKey>{}(norm_key);
+    for (const auto l_stage : AsyncGraphicsStageOrder) {
+        const u32 s = static_cast<u32>(l_stage);
+        const auto& st = plan.stages[s];
+        if (!st.active) {
+            continue;
+        }
+        h = HashCombine(h, st.pgm_hash);
+        h = HashCombine(h, (static_cast<u64>(st.hw_stage) << 8) | static_cast<u64>(st.sw_stage));
+        if (st.needs_compile || st.has_candidates) {
+            if (st.frontend_done && st.session) {
+                spec_scratch.Rebuild(st.session->info, st.session->runtime_info, profile, {});
+                spec_scratch.ComputeSig();
+                h = HashCombine(h, spec_scratch.sig);
+                h = HashCombine(h, spec_scratch.sig2);
+            } else if (!st.is_new_program && st.program) {
+                spec_scratch.Rebuild(st.program->info, st.runtime_info_copy, profile, {});
+                spec_scratch.ComputeSig();
+                h = HashCombine(h, spec_scratch.sig);
+                h = HashCombine(h, spec_scratch.sig2);
+            } else {
+                if (st.discover_srt_only) {
+                    h = HashCombine(h, 0x53525431ULL);
+                }
+                h = HashCombine(h, RuntimeInfoProxyHash(st.runtime_info_copy));
+                if (st.sw_stage == Shader::SwStage::Vertex && st.prescan_has_fetch_shader) {
+                    Shader::Gcn::FetchShaderData live_fetch{};
+                    if (Shader::Gcn::ParseFetchShader(deferred_stub_infos_[s], live_fetch)) {
+                        for (const auto& attr : live_fetch.attributes) {
+                            h = HashCombine(h, XXH3_64bits(&attr, sizeof(attr)));
+                            const auto buf = attr.GetSharp(deferred_stub_infos_[s]);
+                            const u64 w1 =
+                                std::bit_cast<std::array<u64, 2>>(buf)[1] & kSpecSharpMasks.attrib;
+                            h = HashCombine(h, w1);
+                        }
+                    }
+                }
+            }
+        } else {
+            h = HashCombine(h, st.perm_hash);
+        }
+    }
+    return h;
+}
+
+const GraphicsPipeline* PipelineCache::CreateGraphicsPipelineSync(u64 pipe_gen,
+                                                                  bool from_fallback) {
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
     if (is_new) {
+        if (shader_prof.enabled && !from_fallback) {
+            if (!async_shaders_ || !async_compiler || async_compiler->WorkerCount() == 0) {
+                ++shader_prof.async_sync_no_off;
+            } else if (EmulatorSettings.IsShaderCollect() || spec_fp_validate) {
+                ++shader_prof.async_sync_no_val;
+            } else if (liverpool->regs.stage_enable.hs_en) {
+                ++shader_prof.async_sync_no_hs;
+            } else {
+                ++shader_prof.async_sync_no_cb;
+            }
+        }
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
 
         GraphicsPipeline::SerializationSupport sdata{};
+        const auto prof_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
         if (pre_compile_hook_) {
             pre_compile_hook_(pre_compile_user_);
         }
+        const auto prof_t1 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
         const Shader::Gcn::FetchShaderData* fetch_shader =
             fetch_shader_ref ? &fetch_shader_ref.Get() : nullptr;
         Shader::Gcn::FetchShaderData live_fetch{};
         if (!fetch_shader) {
-            // A vertex stage that reads its attributes through a fetch shader must never get a
-            // pipeline with no vertex input: the draw faults the GPU. Decode the live fetch
-            // shader when the permutation resolve handed over none.
             const auto* vs_info = infos[static_cast<u32>(Shader::SwStage::Vertex)];
             if (vs_info && vs_info->has_fetch_shader) {
                 if (Shader::Gcn::ParseFetchShader(*vs_info, live_fetch)) {
@@ -1254,6 +1862,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             instance, scheduler, desc_heap, share_layouts ? &layouts : nullptr, profile,
             graphics_key, *pipeline_cache, infos, runtime_infos, fetch_shader, modules, sdata,
             false);
+        const auto prof_t2 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
         constexpr auto full_mask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                                    vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
         for (u32 cb = 0; cb < graphics_key.num_color_attachments; ++cb) {
@@ -1265,6 +1875,25 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 
         RegisterPipelineData(graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
+        const auto prof_t3 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
+
+        if (shader_prof.enabled) {
+            u32 active_mask = 0;
+            for (u32 s = 0; s < MaxShaderStages; ++s) {
+                if (infos[s]) {
+                    active_mask |= (1u << s);
+                }
+            }
+            const u64 hook_ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(prof_t1 - prof_t0).count());
+            const u64 pipe_ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(prof_t2 - prof_t1).count());
+            const u64 reg_ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(prof_t3 - prof_t2).count());
+            FinishPipelineProf(false, pipeline_hash, hook_ns, pipe_ns, it->second->VkCreateNs(),
+                               reg_ns, active_mask, true);
+        }
 
         if (EmulatorSettings.IsShaderCollect()) {
             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
@@ -1274,6 +1903,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 }
             }
         }
+    } else if (shader_prof.cur.compiled_stages != 0) [[unlikely]] {
+        FinishPipelineProf(false, std::hash<GraphicsPipelineKey>{}(graphics_key), 0, 0, 0, 0,
+                           shader_prof.cur.compiled_mask, false);
     }
     // memcpy keeps the padding bytes deterministic for the memcmp-based compare.
     std::memcpy(&last_graphics_key, &graphics_key, sizeof(graphics_key));
@@ -1282,6 +1914,500 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     last_key_stamp = liverpool->GetGfxStateStamp();
     key_is_last = true;
     return last_graphics_pipeline;
+}
+
+void PipelineCache::EnsureAsyncStageFrontend(AsyncStageCapture& st) {
+    if (st.frontend_done && st.session) {
+        return;
+    }
+    const auto t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
+    if (!st.session) {
+        Shader::ShaderParams sp{.user_data = st.user_data_copy,
+                                .code = st.code_span,
+                                .hash = st.pgm_hash};
+        st.session = std::make_unique<Shader::StageCompileSession>(
+            st.hw_stage, st.sw_stage, sp, st.runtime_info_copy);
+        st.session->info.pgm_base = st.pgm_base;
+        if (st.sw_stage == Shader::SwStage::Vertex) {
+            if (st.program) {
+                st.session->info.has_fetch_shader = st.program->info.has_fetch_shader;
+                st.session->info.fetch_shader_sgpr_base =
+                    st.program->info.fetch_shader_sgpr_base;
+            } else if (st.prescan_has_fetch_shader) {
+                st.session->info.has_fetch_shader = true;
+                st.session->info.fetch_shader_sgpr_base = st.prescan_fetch_sgpr_base;
+            }
+            Shader::Gcn::CaptureFetchSnapshot(st.session->info);
+        }
+    }
+    if (!st.frontend_done) {
+        Shader::TranslateProgramBegin(st.code_span, *st.session, profile);
+        st.frontend_done = true;
+        st.code_span = {};
+    }
+    if (shader_prof.enabled) {
+        st.fe_ns += static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                 t0)
+                .count());
+    }
+}
+
+const GraphicsPipeline* PipelineCache::FallbackSyncFromPlan(AsyncPlan& plan, u64 pipe_gen) {
+    if (shader_prof.enabled) {
+        ++shader_prof.async_sync_fallbacks;
+        if (graphics_key.num_color_attachments == 0) {
+            ++shader_prof.async_fb_nocb;
+        } else {
+            bool any_img_w = false;
+            bool any_buf_w = false;
+            for (u32 s = 0; s < MaxShaderStages; ++s) {
+                const auto* info = infos[s];
+                if (!info) {
+                    continue;
+                }
+                for (const auto& img : info->images) {
+                    if (img.is_written) {
+                        any_img_w = true;
+                        break;
+                    }
+                }
+                for (const auto& buf : info->buffers) {
+                    if (!buf.IsSpecial() && buf.is_written) {
+                        any_buf_w = true;
+                        break;
+                    }
+                }
+            }
+            if (any_img_w) {
+                ++shader_prof.async_fb_imgw;
+            } else if (any_buf_w) {
+                ++shader_prof.async_fb_bufw;
+            }
+        }
+    }
+    const vk::Device device = instance.GetDevice();
+    Shader::Backend::Bindings running_binding{};
+    fetch_shader_ref = {};
+
+    for (const auto l_stage : AsyncGraphicsStageOrder) {
+        const u32 slot = static_cast<u32>(l_stage);
+        auto& st = plan.stages[slot];
+        if (!st.active) {
+            continue;
+        }
+        if (!st.needs_compile && st.has_candidates) {
+            auto* mutable_prog = program_cache.at(st.pgm_hash).get();
+            ASSERT(mutable_prog);
+            spec_scratch.Rebuild(mutable_prog->info, st.runtime_info_copy, profile,
+                                 running_binding);
+            size_t hit_idx = std::numeric_limits<size_t>::max();
+            for (size_t i = 0; i < mutable_prog->modules.size(); ++i) {
+                if (mutable_prog->modules[i].spec == spec_scratch) {
+                    hit_idx = i;
+                    break;
+                }
+            }
+            if (hit_idx != std::numeric_limits<size_t>::max()) {
+                mutable_prog->info.AddBindings(running_binding);
+                st.perm_idx = static_cast<u32>(hit_idx);
+                st.perm_hash = HashCombine(st.pgm_hash, hit_idx);
+                st.module = mutable_prog->modules[hit_idx].module;
+                st.program = mutable_prog;
+                st.has_candidates = false;
+                st.session.reset();
+            } else {
+                st.needs_compile = true;
+            }
+        }
+
+        if (st.needs_compile) {
+            if (pre_compile_hook_) {
+                pre_compile_hook_(pre_compile_user_);
+            }
+            EnsureAsyncStageFrontend(st);
+            ASSERT(st.session);
+            const Shader::Backend::Bindings start_binding = running_binding;
+            const auto be_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
+            Shader::TranslateProgramFinish(*st.session, profile);
+            st.session->info.ResolveDirectReads();
+            if (st.prescan_checked && st.sw_stage == Shader::SwStage::Fragment &&
+                st.session->info.mrt_mask != st.prescan_mrt_mask) {
+                LOG_WARNING(Render_Vulkan,
+                            "Prescan MRT mask mismatch (sync fallback) for PS {:#x}: "
+                            "prescan={:#x} actual={:#x}",
+                            st.pgm_hash, st.prescan_mrt_mask, st.session->info.mrt_mask);
+            }
+            const auto spv_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
+            std::vector<u32> spv;
+            if (st.is_new_program) {
+                spv = Shader::Backend::SPIRV::EmitSPIRV(
+                    profile, st.session->runtime_info, *st.session->ir_program, running_binding);
+            } else {
+                Shader::Backend::Bindings tmp_binding = start_binding;
+                spv = Shader::Backend::SPIRV::EmitSPIRV(
+                    profile, st.session->runtime_info, *st.session->ir_program, tmp_binding);
+                st.program->info.AddBindings(running_binding);
+            }
+            const auto mod_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
+            ScanCommutingBufferAtomics(st.session->info, spv, start_binding.unified, false);
+            const vk::ShaderModule mod = CompileSPV(spv, device);
+            const auto mod_t1 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
+
+            Shader::StageSpecialization spec(st.session->info, st.session->runtime_info, profile,
+                                             start_binding);
+            if (spec_fp_cache) {
+                spec.ComputeSig();
+            }
+
+            if (shader_prof.enabled) {
+                const u64 be_ns = static_cast<u64>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(spv_t0 - be_t0).count());
+                const u64 spv_ns = static_cast<u64>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(mod_t0 - spv_t0).count());
+                const u64 mod_ns = static_cast<u64>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(mod_t1 - mod_t0).count());
+                const u64 tr_ns = st.fe_ns + be_ns;
+                RecordShaderCompileProf(tr_ns, spv_ns, mod_ns, tr_ns + spv_ns + mod_ns, st.sw_stage);
+            }
+
+            u32 committed_idx = 0;
+            u64 committed_hash = 0;
+            const Program* prog = CommitCompiledStage(
+                st.pgm_hash, std::move(st.session->info), std::move(spec), mod, std::move(spv),
+                committed_idx, committed_hash);
+            st.program = prog;
+            st.perm_idx = committed_idx;
+            st.perm_hash = committed_hash;
+            st.module = prog->modules[committed_idx].module;
+            st.session.reset();
+        } else {
+            st.program->info.AddBindings(running_binding);
+        }
+
+        infos[slot] = &st.program->info;
+        modules[slot] = st.module;
+        graphics_key.stage_hashes[slot] = st.perm_hash;
+        if (l_stage != Shader::SwStage::Compute) {
+            const FetchShaderRef ref{st.program, st.perm_idx};
+            if (ref) {
+                fetch_shader_ref = ref;
+            }
+        }
+    }
+    return CreateGraphicsPipelineSync(pipe_gen, true);
+}
+
+const GraphicsPipeline* PipelineCache::HandleAsyncMiss(AsyncPlan& plan, u64 pipe_gen) {
+    if (!IsDrawAsyncEligibleAfterStages()) {
+        return FallbackSyncFromPlan(plan, pipe_gen);
+    }
+
+    const u64 dedup_key = ComputeAsyncDedupKey(plan);
+    u64 fe_total_ns = 0;
+    u32 active_mask = 0;
+    for (u32 s = 0; s < MaxShaderStages; ++s) {
+        if (plan.stages[s].active) {
+            fe_total_ns += plan.stages[s].fe_ns;
+            active_mask |= (1u << s);
+        }
+    }
+    if (shader_prof.enabled && fe_total_ns > 0) {
+        shader_prof.async_fe_total_ns += fe_total_ns;
+        shader_prof.async_fe_max_ns = std::max(shader_prof.async_fe_max_ns, fe_total_ns);
+        shader_prof.dirty = true;
+    }
+
+    if (in_flight_jobs_.contains(dedup_key)) {
+        if (shader_prof.enabled) {
+            ++shader_prof.async_dedup_skips;
+            shader_prof.dirty = true;
+        }
+        key_is_last = false;
+        return nullptr;
+    }
+
+    auto job = std::make_unique<AsyncGraphicsJob>();
+    job->generation = async_generation_;
+    job->dedup_key = dedup_key;
+    job->key = graphics_key;
+    job->runtime_infos = runtime_infos;
+    job->active_mask = active_mask;
+
+    const bool need_vtx_sharps = !instance.IsVertexInputDynamicState();
+    for (u32 s = 0; s < MaxShaderStages; ++s) {
+        auto& src = plan.stages[s];
+        if (!src.active) {
+            continue;
+        }
+        auto& dst = job->stages[s];
+        dst.active = true;
+        dst.needs_compile = src.needs_compile;
+        dst.is_new_program = src.is_new_program;
+        dst.frontend_done = src.frontend_done;
+        dst.discover_srt_only = src.discover_srt_only;
+        dst.prescan_checked = src.prescan_checked;
+        dst.prescan_mrt_mask = src.prescan_mrt_mask;
+        dst.prescan_maybe_writes_storage = src.prescan_maybe_writes_storage;
+        dst.hw_stage = src.hw_stage;
+        dst.sw_stage = src.sw_stage;
+        dst.pgm_hash = src.pgm_hash;
+        dst.out_slot = src.out_slot;
+        dst.source_perm_hash = src.perm_hash;
+        dst.module = src.module;
+        dst.pgm_base = src.pgm_base;
+        if (!src.frontend_done && (src.needs_compile || src.has_candidates)) {
+            dst.code_copy.assign(src.code_span.begin(), src.code_span.end());
+        }
+        dst.user_data_copy = src.user_data_copy;
+        dst.runtime_info_copy = src.runtime_info_copy;
+
+        if (!src.is_new_program && src.program) {
+            const bool capture_fetch =
+                (s == static_cast<u32>(Shader::SwStage::Vertex)) &&
+                (src.has_candidates || src.needs_compile || (!src.needs_compile && need_vtx_sharps));
+            dst.snapshot_info =
+                CloneStageInfoSnapshot(src.program->info, dst.snapshot_ud, capture_fetch);
+        } else if (src.is_new_program && !src.frontend_done &&
+                   s == static_cast<u32>(Shader::SwStage::Vertex) && src.prescan_has_fetch_shader) {
+            Shader::ShaderParams sp{.user_data = dst.user_data_copy,
+                                    .code = dst.code_copy,
+                                    .hash = src.pgm_hash};
+            dst.snapshot_info = std::make_unique<Shader::Info>(src.hw_stage, src.sw_stage, sp);
+            dst.snapshot_info->pgm_base = src.pgm_base;
+            dst.snapshot_info->flat_ud = dst.snapshot_info->user_data.data();
+            dst.snapshot_info->mrt_mask = src.prescan_mrt_mask;
+            dst.snapshot_info->has_fetch_shader = true;
+            dst.snapshot_info->fetch_shader_sgpr_base = src.prescan_fetch_sgpr_base;
+            Shader::Gcn::CaptureFetchSnapshot(*dst.snapshot_info);
+        }
+        if (!src.frontend_done && (src.needs_compile || src.has_candidates) &&
+            !src.discover_srt_only) {
+            if (src.is_new_program && src.srt_info && src.srt_info->walker_func &&
+                src.srt_info->flattened_bufsize_dw > 0) {
+                dst.pre_flattened_ud.resize(src.srt_info->flattened_bufsize_dw);
+                const size_t n =
+                    std::min<size_t>(dst.user_data_copy.size(), dst.pre_flattened_ud.size());
+                std::copy_n(dst.user_data_copy.data(), n, dst.pre_flattened_ud.data());
+                src.srt_info->walker_func(dst.user_data_copy.data(), dst.pre_flattened_ud.data());
+            } else if (!src.is_new_program && dst.snapshot_info &&
+                       dst.snapshot_info->srt_info.walker_func &&
+                       !dst.snapshot_info->flattened_ud_buf.empty()) {
+                dst.pre_flattened_ud = dst.snapshot_info->flattened_ud_buf;
+            }
+        }
+        if (src.has_candidates && src.program) {
+            dst.existing_candidates.reserve(src.program->modules.size());
+            for (size_t i = 0; i < src.program->modules.size(); ++i) {
+                const auto& m = src.program->modules[i];
+                dst.existing_candidates.push_back(AsyncStageJob::CandidatePerm{
+                    .module = m.module,
+                    .spec = m.spec,
+                    .perm_hash = HashCombine(src.pgm_hash, i),
+                    .perm_idx = static_cast<u32>(i),
+                });
+            }
+        }
+        if (src.session) {
+            dst.session = std::move(src.session);
+        }
+    }
+
+    if (fetch_shader_ref) {
+        job->fetch_shader = fetch_shader_ref.Get();
+        job->has_fetch_shader = true;
+    } else {
+        const u32 vs_slot = static_cast<u32>(Shader::SwStage::Vertex);
+        const auto& vs_dst = job->stages[vs_slot];
+        if (vs_dst.session && vs_dst.session->info.fetch_snapshot) {
+            job->fetch_shader = vs_dst.session->info.fetch_snapshot->data;
+            job->has_fetch_shader = true;
+        } else if (vs_dst.snapshot_info && vs_dst.snapshot_info->has_fetch_shader) {
+            if (Shader::Gcn::ParseFetchShader(*vs_dst.snapshot_info, job->fetch_shader)) {
+                job->has_fetch_shader = true;
+            }
+        }
+    }
+
+    in_flight_jobs_.insert(dedup_key);
+    const u64 enq_seq = ++shader_prof.async_enqueued;
+    if (shader_prof.enabled) {
+        shader_prof.dirty = true;
+        if (fe_total_ns >= shader_prof.threshold_ns) {
+            char stg_buf[32];
+            FormatStageMask(active_mask, stg_buf, sizeof(stg_buf));
+            std::fprintf(stderr,
+                         "[ShaderProf] ASYNC_ENQ #%llu 0x%016llx [%s] cap_fe=%.2fms "
+                         "(dedup_skips=%llu)\n",
+                         static_cast<unsigned long long>(enq_seq),
+                         static_cast<unsigned long long>(std::hash<GraphicsPipelineKey>{}(graphics_key)),
+                         stg_buf, NsToMs(fe_total_ns),
+                         static_cast<unsigned long long>(shader_prof.async_dedup_skips));
+            std::fflush(stderr);
+        }
+    }
+    async_compiler->EnqueueGraphics(std::move(job));
+    key_is_last = false;
+    return nullptr;
+}
+
+void PipelineCache::ResetAsyncPlan(AsyncPlan& plan) noexcept {
+    plan.active = false;
+    plan.has_any_pending = false;
+    plan.has_new_program_stage = false;
+    for (auto& st : plan.stages) {
+        if (st.active || st.session) {
+            st = AsyncStageCapture{};
+        }
+    }
+}
+
+SHAD_NO_INLINE const GraphicsPipeline* PipelineCache::HandleAsyncStageMiss(u64 pipe_gen) {
+    ResetAsyncPlan(async_plan_);
+    async_plan_.active = true;
+    active_async_plan_ = &async_plan_;
+    const bool refreshed = RefreshGraphicsKey();
+    active_async_plan_ = nullptr;
+    if (!refreshed) {
+        ResetAsyncPlan(async_plan_);
+        if (shader_prof.cur.compiled_stages != 0) [[unlikely]] {
+            FinishPipelineProf(false, 0, 0, 0, 0, 0, shader_prof.cur.compiled_mask, false);
+        }
+        return nullptr;
+    }
+    if (!async_plan_.has_any_pending) {
+        if (const auto it_hit = graphics_pipelines.find(graphics_key);
+            it_hit != graphics_pipelines.end()) {
+            ResetAsyncPlan(async_plan_);
+            std::memcpy(&last_graphics_key, &graphics_key, sizeof(graphics_key));
+            last_graphics_pipeline = it_hit->second.get();
+            last_graphics_pipe_gen = pipe_gen;
+            last_key_stamp = liverpool->GetGfxStateStamp();
+            key_is_last = true;
+            return last_graphics_pipeline;
+        }
+    }
+    const GraphicsPipeline* const result = HandleAsyncMiss(async_plan_, pipe_gen);
+    ResetAsyncPlan(async_plan_);
+    return result;
+}
+
+SHAD_NO_INLINE const GraphicsPipeline* PipelineCache::HandleAsyncPipelineMiss(u64 pipe_gen) {
+    if (!IsDrawAsyncEligibleAfterStages()) {
+        return CreateGraphicsPipelineSync(pipe_gen, false);
+    }
+    ResetAsyncPlan(async_plan_);
+    async_plan_.active = true;
+    for (u32 s = 0; s < MaxShaderStages; ++s) {
+        const Shader::Info* info = infos[s];
+        const vk::ShaderModule mod = modules[s];
+        if (!info || !mod) {
+            continue;
+        }
+        auto& st = async_plan_.stages[s];
+        st.active = true;
+        st.needs_compile = false;
+        st.is_new_program = false;
+        st.has_candidates = false;
+        st.hw_stage = info->hw_stage;
+        st.sw_stage = static_cast<Shader::SwStage>(s);
+        st.pgm_hash = info->pgm_hash;
+        st.out_slot = s;
+        st.perm_hash = graphics_key.stage_hashes[s];
+        const auto it_pgm = program_cache.find(info->pgm_hash);
+        st.program = (it_pgm != program_cache.end()) ? it_pgm->second.get() : nullptr;
+        st.module = mod;
+        st.pgm_base = info->pgm_base;
+    }
+    const GraphicsPipeline* const result = HandleAsyncMiss(async_plan_, pipe_gen);
+    ResetAsyncPlan(async_plan_);
+    return result;
+}
+
+const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
+    ++graphics_lookups;
+    PublishCompletedJobs();
+
+    // The indirect draw's SGPR offsets reach the vertex runtime info without
+    // passing through a register, so the register stamp does not cover them.
+    // Both offsets are u16 at the only producer (Rasterizer::DrawIndirect), so
+    // the packed word is injective - the same bound indirect_key_ already has.
+    const u32 key = static_cast<u32>(params.vertex_sgpr_offset) |
+                    (static_cast<u32>(params.instance_sgpr_offset) << 16);
+    const bool params_changed = key != indirect_key_;
+    draw_indirect_params = params;
+    indirect_key_ = key;
+    // pipe_gen invalidates the cached pair when ReplaceShader erases entries.
+    const u64 pipe_gen =
+        Skipcache::Framework::Instance().Gens().pipe_gen.load(std::memory_order_acquire);
+    lookup_pipe_gen_ = pipe_gen;
+
+    const bool async_eligible = IsDrawAsyncEligibleBeforeStages();
+    if (key_stamp_reuse && !params_changed) {
+        async_probe_only_ = async_eligible;
+        async_probe_missed_ = false;
+        const bool reused = ReuseGraphicsKey(pipe_gen);
+        async_probe_only_ = false;
+        const bool reuse_probe_missed = std::exchange(async_probe_missed_, false);
+        if (reused) {
+            if (shader_prof.cur.compiled_stages != 0) [[unlikely]] {
+                FinishPipelineProf(false, 0, 0, 0, 0, 0, shader_prof.cur.compiled_mask, false);
+            }
+            return last_graphics_pipeline;
+        }
+        if (reuse_probe_missed) [[unlikely]] {
+            return HandleAsyncStageMiss(pipe_gen);
+        }
+    }
+
+    async_probe_only_ = async_eligible;
+    async_probe_missed_ = false;
+    const bool refreshed = RefreshGraphicsKey();
+    async_probe_only_ = false;
+    const bool stage_missed = std::exchange(async_probe_missed_, false);
+    if (stage_missed) [[unlikely]] {
+        return HandleAsyncStageMiss(pipe_gen);
+    }
+    if (!refreshed) {
+        if (shader_prof.cur.compiled_stages != 0) [[unlikely]] {
+            FinishPipelineProf(false, 0, 0, 0, 0, 0, shader_prof.cur.compiled_mask, false);
+        }
+        return nullptr;
+    }
+
+    // Registers the key does not read (viewport, scissor) restamp every draw,
+    // so the restamp here keys the reuse on the stamp this key was last built
+    // at, not on the one that first stored it.
+    if (last_graphics_pipeline && pipe_gen == last_graphics_pipe_gen &&
+        graphics_key == last_graphics_key) {
+        last_key_stamp = liverpool->GetGfxStateStamp();
+        key_is_last = true;
+        ++key_refresh_same;
+        if (shader_prof.cur.compiled_stages != 0) [[unlikely]] {
+            FinishPipelineProf(false, 0, 0, 0, 0, 0, shader_prof.cur.compiled_mask, false);
+        }
+        return last_graphics_pipeline;
+    }
+
+    if (async_eligible) {
+        if (const auto it_hit = graphics_pipelines.find(graphics_key);
+            it_hit != graphics_pipelines.end()) {
+            std::memcpy(&last_graphics_key, &graphics_key, sizeof(graphics_key));
+            last_graphics_pipeline = it_hit->second.get();
+            last_graphics_pipe_gen = pipe_gen;
+            last_key_stamp = liverpool->GetGfxStateStamp();
+            key_is_last = true;
+            return last_graphics_pipeline;
+        }
+        return HandleAsyncPipelineMiss(pipe_gen);
+    }
+
+    return CreateGraphicsPipelineSync(pipe_gen, false);
 }
 
 // The stamp covers every register the key reads (context, SH and uconfig), so
@@ -1504,9 +2630,13 @@ void PipelineCache::DumpKeyReuseStats() {
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
+    PublishCompletedJobs();
     lookup_pipe_gen_ =
         Skipcache::Framework::Instance().Gens().pipe_gen.load(std::memory_order_acquire);
     if (!RefreshComputeKey()) {
+        if (shader_prof.cur.compiled_stages != 0) [[unlikely]] {
+            FinishPipelineProf(true, 0, 0, 0, 0, 0, shader_prof.cur.compiled_mask, false);
+        }
         return nullptr;
     }
     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
@@ -1515,19 +2645,41 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
 
         ComputePipeline::SerializationSupport sdata{};
+        const auto prof_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
         if (pre_compile_hook_) {
             pre_compile_hook_(pre_compile_user_);
         }
+        const auto prof_t1 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
         it.value() = std::make_unique<ComputePipeline>(
             instance, scheduler, desc_heap, share_layouts ? &layouts : nullptr, profile,
             *pipeline_cache, compute_key, *infos[0], modules[0], sdata, false);
+        const auto prof_t2 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
         RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
+        const auto prof_t3 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
+
+        if (shader_prof.enabled) {
+            const u64 hook_ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(prof_t1 - prof_t0).count());
+            const u64 pipe_ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(prof_t2 - prof_t1).count());
+            const u64 reg_ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(prof_t3 - prof_t2).count());
+            FinishPipelineProf(true, pipeline_hash, hook_ns, pipe_ns, it->second->VkCreateNs(),
+                               reg_ns, 1u << static_cast<u32>(SwStage::Compute), true);
+        }
 
         if (EmulatorSettings.IsShaderCollect()) {
             auto& m = modules[0];
             module_related_pipelines[m].emplace_back(compute_key);
         }
+    } else if (shader_prof.cur.compiled_stages != 0) [[unlikely]] {
+        FinishPipelineProf(true, std::hash<ComputePipelineKey>{}(compute_key), 0, 0, 0, 0,
+                           shader_prof.cur.compiled_mask, false);
     }
     return it->second.get();
 }
@@ -1716,6 +2868,9 @@ bool PipelineCache::RefreshGraphicsStages(bool track_hash_diff) {
 
         const auto params = ResolveParams(stage_out, *pgm);
         store_hash(stage_out_idx, GetProgram(stage_in, stage_out, params, binding, stage_out_idx));
+        if (async_probe_missed_) {
+            return false;
+        }
         return true;
     };
 
@@ -1740,6 +2895,9 @@ bool PipelineCache::RefreshGraphicsStages(bool track_hash_diff) {
     }
 
     bind_stage(HwStage::Fragment, SwStage::Fragment);
+    if (async_probe_missed_) {
+        return false;
+    }
 
     const auto* fs_info = infos[static_cast<u32>(SwStage::Fragment)];
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
@@ -1806,6 +2964,9 @@ bool PipelineCache::RefreshGraphicsStages(bool track_hash_diff) {
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::Vs:
         bind_stage(HwStage::Vertex, SwStage::Vertex);
+        if (async_probe_missed_) {
+            return false;
+        }
         break;
     default:
         LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
@@ -1813,17 +2974,31 @@ bool PipelineCache::RefreshGraphicsStages(bool track_hash_diff) {
     }
 
     const auto* vs_info = infos[static_cast<u32>(Shader::SwStage::Vertex)];
-    if (!instance.IsVertexInputDynamicState() && vs_info && fetch_shader_ref) {
+    if (!instance.IsVertexInputDynamicState() && vs_info) {
         // Without vertex input dynamic state, the pipeline needs to specialize on format.
         // Stride will still be handled outside the pipeline using dynamic state.
-        u32 vertex_binding = 0;
-        for (const auto& attrib : fetch_shader_ref.Get().attributes) {
-            const auto& buffer = attrib.GetSharp(*vs_info);
-            ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
-                       "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
-                       MaxVertexBufferCount);
-            key.vertex_buffer_formats[vertex_binding++] =
-                Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+        const auto fill_vertex_formats = [&](const auto& attribs) {
+            u32 vertex_binding = 0;
+            for (size_t i = 0; i < attribs.size(); ++i) {
+                const auto buffer = vs_info->fetch_snapshot ? vs_info->fetch_snapshot->sharps[i]
+                                                            : attribs[i].GetSharp(*vs_info);
+                ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
+                           "Vertex attribute binding count exceeded limit: {} >= {}",
+                           vertex_binding, MaxVertexBufferCount);
+                key.vertex_buffer_formats[vertex_binding++] =
+                    Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(),
+                                                         buffer.GetNumberFmt());
+            }
+        };
+        if (fetch_shader_ref || vs_info->fetch_snapshot) {
+            const auto& attribs = vs_info->fetch_snapshot ? vs_info->fetch_snapshot->data.attributes
+                                                          : fetch_shader_ref.Get().attributes;
+            fill_vertex_formats(attribs);
+        } else if (vs_info->has_fetch_shader) {
+            Shader::Gcn::FetchShaderData live_fetch{};
+            if (Shader::Gcn::ParseFetchShader(*vs_info, live_fetch)) {
+                fill_vertex_formats(live_fetch.attributes);
+            }
         }
     }
 
@@ -1844,6 +3019,8 @@ bool PipelineCache::RefreshComputeKey() {
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
                                               Shader::Backend::Bindings& binding) {
+    const auto cm_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
     if (pre_compile_hook_) {
         pre_compile_hook_(pre_compile_user_);
     }
@@ -1852,9 +3029,15 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
 
+    const auto tr_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
     info.ResolveDirectReads();
+    const auto spv_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    const auto mod_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
@@ -1869,6 +3052,8 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         ScanCommutingBufferAtomics(info, spv, start_unified, false);
         module = CompileSPV(spv, instance.GetDevice());
     }
+    const auto mod_t1 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
 
     RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
 
@@ -1877,6 +3062,18 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     if (EmulatorSettings.IsShaderCollect()) {
         DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
+    }
+    if (shader_prof.enabled) {
+        const auto cm_t1 = std::chrono::steady_clock::now();
+        const u64 tr_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(spv_t0 - tr_t0).count());
+        const u64 spv_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(mod_t0 - spv_t0).count());
+        const u64 mod_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(mod_t1 - mod_t0).count());
+        const u64 tot_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(cm_t1 - cm_t0).count());
+        RecordShaderCompileProf(tr_ns, spv_ns, mod_ns, tot_ns, info.sw_stage);
     }
     return module;
 }
@@ -1893,6 +3090,21 @@ SHAD_FORCE_INLINE u64 PipelineCache::Publish(u32 out_slot, SwStage l_stage,
     if (l_stage != SwStage::Compute && ref) {
         fetch_shader_ref = ref;
     }
+    if (active_async_plan_ && active_async_plan_->active && out_info) [[unlikely]] {
+        auto& st = active_async_plan_->stages[out_slot];
+        st.active = true;
+        st.needs_compile = false;
+        st.is_new_program = false;
+        st.has_candidates = false;
+        st.hw_stage = out_info->hw_stage;
+        st.sw_stage = l_stage;
+        st.pgm_hash = out_info->pgm_hash;
+        st.out_slot = out_slot;
+        st.perm_hash = hash;
+        st.perm_idx = perm_idx;
+        st.program = pgm;
+        st.module = module;
+    }
     return hash;
 }
 
@@ -1902,6 +3114,11 @@ u64 PipelineCache::CreateProgramSlow(HwStage stage, SwStage l_stage,
                                      const Shader::ShaderParams& params,
                                      Shader::Backend::Bindings& binding, u32 out_slot,
                                      std::unique_ptr<Program>& created_slot, StageIdentity& id) {
+    if (shader_prof.enabled) {
+        ++shader_prof.new_programs;
+    }
+    srt_cache_.erase(params.hash);
+    prescan_cache_.erase(HashCombine(params.hash, static_cast<u64>(l_stage)));
     const auto& runtime_info = runtime_infos[static_cast<u32>(l_stage)];
     created_slot = std::make_unique<Program>(stage, l_stage, params);
     auto start = binding;
@@ -1920,6 +3137,42 @@ u64 PipelineCache::CreateProgramSlow(HwStage stage, SwStage l_stage,
     id.program_hash = params.hash;
     return Publish(out_slot, l_stage, &created_slot->info, module, created_slot.get(), 0u,
                    perm_hash);
+}
+
+void PipelineCache::InitDeferredKnownStage(Shader::HwStage stage, Shader::SwStage l_stage,
+                                           const Shader::ShaderParams& params,
+                                           const Shader::RuntimeInfo& runtime_info,
+                                           const Program* program, u32 out_slot, bool needs_compile,
+                                           bool has_candidates) {
+    const auto fe_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
+    auto& st = active_async_plan_->stages[out_slot];
+    st.active = true;
+    st.needs_compile = needs_compile;
+    st.is_new_program = false;
+    st.has_candidates = has_candidates;
+    st.frontend_done = false;
+    st.discover_srt_only = false;
+    st.prescan_checked = false;
+    st.prescan_has_fetch_shader = false;
+    st.prescan_fetch_sgpr_base = 0;
+    st.hw_stage = stage;
+    st.sw_stage = l_stage;
+    st.pgm_hash = params.hash;
+    st.out_slot = out_slot;
+    st.program = program;
+    st.srt_info = nullptr;
+    st.module = nullptr;
+    st.session.reset();
+    SnapshotAsyncStageInputs(st, params, runtime_info);
+    st.fe_ns = shader_prof.enabled
+                   ? static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - fe_t0)
+                                          .count())
+                   : 0;
+    active_async_plan_->has_any_pending = true;
+    infos[out_slot] = &program->info;
+    modules[out_slot] = nullptr;
 }
 
 u64 PipelineCache::GetProgram(HwStage stage, SwStage l_stage, const Shader::ShaderParams& params,
@@ -1962,18 +3215,110 @@ u64 PipelineCache::GetProgram(HwStage stage, SwStage l_stage, const Shader::Shad
         ++pgmid_map_hits;
     } else {
         ++pgmid_map_probes;
-        auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
-        if (new_program) {
-            return CreateProgramSlow(stage, l_stage, params, binding, out_slot, it_pgm.value(), id);
+        if (async_probe_only_ || active_async_plan_) {
+            const auto it_pgm = program_cache.find(params.hash);
+            if (it_pgm == program_cache.end()) {
+                if (async_probe_only_) {
+                    async_probe_missed_ = true;
+                    return 0;
+                }
+                const auto fe_t0 = shader_prof.enabled ? std::chrono::steady_clock::now()
+                                                       : std::chrono::steady_clock::time_point{};
+                const u64 prescan_key = HashCombine(params.hash, static_cast<u64>(l_stage));
+                Shader::FrontendPrescan prescan{};
+                if (const auto it_ps = prescan_cache_.find(prescan_key);
+                    it_ps != prescan_cache_.end()) {
+                    prescan = it_ps->second;
+                } else {
+                    prescan = Shader::PrescanStage(params.code, l_stage);
+                    prescan_cache_.try_emplace(prescan_key, prescan);
+                }
+                auto& st = active_async_plan_->stages[out_slot];
+                st.active = true;
+                st.needs_compile = true;
+                st.is_new_program = true;
+                st.has_candidates = false;
+                st.discover_srt_only = false;
+                st.hw_stage = stage;
+                st.sw_stage = l_stage;
+                st.pgm_hash = params.hash;
+                st.out_slot = out_slot;
+                st.program = nullptr;
+                st.srt_info = nullptr;
+                st.module = nullptr;
+                st.prescan_checked = true;
+                st.prescan_mrt_mask = prescan.mrt_mask;
+                st.prescan_maybe_writes_storage = prescan.maybe_writes_storage;
+                st.prescan_has_fetch_shader = prescan.has_fetch_shader;
+                st.prescan_fetch_sgpr_base = prescan.fetch_shader_sgpr_base;
+                if (prescan.maybe_writes_storage) {
+                    st.frontend_done = true;
+                    st.session = CaptureStageSessionAsync(stage, l_stage, params, runtime_info,
+                                                          profile, shader_prof.enabled, st.fe_ns);
+                    infos[out_slot] = &st.session->info;
+                } else {
+                    st.frontend_done = false;
+                    st.session.reset();
+                    SnapshotAsyncStageInputs(st, params, runtime_info);
+                    if (prescan.uses_smrd) {
+                        if (const auto it_srt = srt_cache_.find(params.hash);
+                            it_srt != srt_cache_.end()) {
+                            st.srt_info = &it_srt->second;
+                        } else {
+                            st.discover_srt_only = true;
+                        }
+                    }
+                    auto& stub = deferred_stub_infos_[out_slot];
+                    stub.hw_stage = stage;
+                    stub.sw_stage = l_stage;
+                    stub.pgm_hash = params.hash;
+                    stub.mrt_mask = prescan.mrt_mask;
+                    stub.has_fetch_shader = prescan.has_fetch_shader;
+                    stub.fetch_shader_sgpr_base = prescan.fetch_shader_sgpr_base;
+                    stub.pgm_base = params.Base();
+                    const size_t ud_n =
+                        std::min<size_t>(params.user_data.size(), st.user_data_copy.size());
+                    stub.user_data = std::span<const u32>{st.user_data_copy.data(), ud_n};
+                    stub.flat_ud = st.user_data_copy.data();
+                    stub.fetch_snapshot.reset();
+                    st.fe_ns =
+                        shader_prof.enabled
+                            ? static_cast<u64>(
+                                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - fe_t0)
+                                      .count())
+                            : 0;
+                    infos[out_slot] = &stub;
+                }
+                active_async_plan_->has_any_pending = true;
+                active_async_plan_->has_new_program_stage = true;
+                modules[out_slot] = nullptr;
+                return HashCombine(params.hash, ~0ULL);
+            }
+            program = it_pgm.value().get();
+            id.program = program;
+            id.program_hash = params.hash;
+        } else {
+            auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
+            if (new_program) {
+                return CreateProgramSlow(stage, l_stage, params, binding, out_slot, it_pgm.value(),
+                                         id);
+            }
+            program = it_pgm.value().get();
+            id.program = program;
+            id.program_hash = params.hash;
         }
-        program = it_pgm.value().get();
-        id.program = program;
-        id.program_hash = params.hash;
     }
     auto& info = program->info;
     info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
+
+    if (active_async_plan_ && active_async_plan_->has_new_program_stage) {
+        InitDeferredKnownStage(stage, l_stage, params, runtime_info, program, out_slot, false,
+                               true);
+        return HashCombine(params.hash, ~0ULL);
+    }
 
     // Spec-fingerprint tier: catches the per-draw UBO-pointer churn a raw user_data key cannot
     // (the raw bytes change every draw, the spec result does not). A hit skips the
@@ -2310,6 +3655,16 @@ u64 PipelineCache::ResolvePermutationSlow(HwStage stage, SwStage l_stage,
         }
     }
     if (hit_idx == std::numeric_limits<size_t>::max()) {
+        if (async_probe_only_) {
+            async_probe_missed_ = true;
+            return 0;
+        }
+        if (active_async_plan_) {
+            info.AddBindings(binding);
+            InitDeferredKnownStage(stage, l_stage, params, runtime_info, program, out_slot, true,
+                                   false);
+            return HashCombine(params.hash, ~0ULL);
+        }
         auto new_info = Shader::Info(stage, l_stage, params);
         auto ri_compile = runtime_info;
         module = CompileModule(new_info, ri_compile, params.code, perm_idx, binding);
@@ -2371,6 +3726,12 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
         pre_replace_hook_(pre_replace_user_);
     } else {
         scheduler.Finish();
+    }
+    ++async_generation_;
+    if (async_compiler) {
+        async_compiler->WaitIdle();
+        in_flight_jobs_.clear();
+        PublishCompletedJobs();
     }
     std::optional<vk::ShaderModule> new_module{};
     for (const auto& [_, program] : program_cache) {
@@ -2446,5 +3807,155 @@ std::optional<std::vector<u32>> PipelineCache::GetShaderPatch(u64 hash, Shader::
     std::vector<u32> code(file.GetSize() / sizeof(u32));
     file.Read(code);
     return code;
+}
+
+void PipelineCache::RecordShaderCompileProf(u64 tr_ns, u64 spv_ns, u64 mod_ns, u64 total_ns,
+                                            Shader::SwStage stage) {
+    auto& cur = shader_prof.cur;
+    ++cur.compiled_stages;
+    cur.compiled_mask |= (1u << static_cast<u32>(stage));
+    cur.tr_ns += tr_ns;
+    cur.spv_ns += spv_ns;
+    cur.mod_ns += mod_ns;
+    cur.total_ns += total_ns;
+
+    ++shader_prof.compiled_modules;
+    shader_prof.tr_total_ns += tr_ns;
+    shader_prof.tr_max_ns = std::max(shader_prof.tr_max_ns, tr_ns);
+    shader_prof.spv_total_ns += spv_ns;
+    shader_prof.spv_max_ns = std::max(shader_prof.spv_max_ns, spv_ns);
+    shader_prof.mod_total_ns += mod_ns;
+    shader_prof.mod_max_ns = std::max(shader_prof.mod_max_ns, mod_ns);
+    shader_prof.compile_total_ns += total_ns;
+    shader_prof.compile_max_ns = std::max(shader_prof.compile_max_ns, total_ns);
+    shader_prof.dirty = true;
+}
+
+void PipelineCache::FinishPipelineProf(bool is_compute, u64 hash, u64 hook_ns, u64 pipe_ns,
+                                       u64 vk_ns, u64 reg_ns, u32 active_stage_mask,
+                                       bool built_pipeline) {
+    const auto cur = shader_prof.cur;
+    shader_prof.cur = {};
+    if (!shader_prof.enabled) {
+        return;
+    }
+
+    const u64 total_ns = cur.total_ns + hook_ns + pipe_ns + reg_ns;
+    const u64 aux_ns = pipe_ns > vk_ns ? (pipe_ns - vk_ns) : 0;
+    u64 seq_idx = 0;
+
+    if (built_pipeline) {
+        shader_prof.hook_total_ns += hook_ns;
+        shader_prof.reg_total_ns += reg_ns;
+        shader_prof.dirty = true;
+        if (is_compute) {
+            seq_idx = ++shader_prof.cs_pipes;
+            shader_prof.cs_total_ns += pipe_ns;
+            shader_prof.cs_vk_total_ns += vk_ns;
+            shader_prof.cs_max_ns = std::max(shader_prof.cs_max_ns, total_ns);
+            shader_prof.cs_vk_max_ns = std::max(shader_prof.cs_vk_max_ns, vk_ns);
+        } else {
+            seq_idx = ++shader_prof.gfx_pipes;
+            shader_prof.gfx_total_ns += pipe_ns;
+            shader_prof.gfx_vk_total_ns += vk_ns;
+            shader_prof.gfx_max_ns = std::max(shader_prof.gfx_max_ns, total_ns);
+            shader_prof.gfx_vk_max_ns = std::max(shader_prof.gfx_vk_max_ns, vk_ns);
+        }
+    }
+
+    if (total_ns >= shader_prof.threshold_ns) {
+        char stg_buf[32];
+        char comp_buf[32];
+        FormatStageMask(active_stage_mask, stg_buf, sizeof(stg_buf));
+        FormatStageMask(cur.compiled_mask, comp_buf, sizeof(comp_buf));
+        std::fprintf(stderr,
+                     "[ShaderProf] %s #%llu 0x%016llx [%s] total=%.2fms | "
+                     "new_stg=%u[%s](tot=%.2f tr=%.2f spv=%.2f mod=%.2f) | "
+                     "pipe=%.2f(vk=%.2f aux=%.2f) | hook=%.2f reg=%.2f\n",
+                     is_compute ? "CS " : "GFX", static_cast<unsigned long long>(seq_idx),
+                     static_cast<unsigned long long>(hash), stg_buf, NsToMs(total_ns),
+                     cur.compiled_stages, comp_buf, NsToMs(cur.total_ns), NsToMs(cur.tr_ns),
+                     NsToMs(cur.spv_ns), NsToMs(cur.mod_ns), NsToMs(pipe_ns), NsToMs(vk_ns),
+                     NsToMs(aux_ns), NsToMs(hook_ns), NsToMs(reg_ns));
+        std::fflush(stderr);
+    }
+}
+
+void PipelineCache::DumpShaderProfSummary(bool final_dump) {
+    if (async_compiler) {
+        if (const u64 completed_io = async_compiler->ConsumeCompletedSaveIoNs(); completed_io > 0) {
+            shader_prof.save_io_total_ns += completed_io;
+        }
+    }
+    const auto& p = shader_prof;
+    if (!p.enabled) {
+        return;
+    }
+    if (p.new_programs == 0 && p.compiled_modules == 0 && p.gfx_pipes == 0 && p.cs_pipes == 0 &&
+        p.saves == 0 && p.async_enqueued == 0 && p.async_jobs_done == 0) {
+        return;
+    }
+    const u64 gfx_aux_ns =
+        p.gfx_total_ns > p.gfx_vk_total_ns ? (p.gfx_total_ns - p.gfx_vk_total_ns) : 0;
+    const u64 cs_aux_ns = p.cs_total_ns > p.cs_vk_total_ns ? (p.cs_total_ns - p.cs_vk_total_ns) : 0;
+    const u64 save_tot_ns = p.save_vk_get_total_ns + p.save_io_total_ns;
+    const u64 fg_tot_ns =
+        p.compile_total_ns + p.gfx_total_ns + p.cs_total_ns + p.hook_total_ns + p.reg_total_ns +
+        p.async_fe_total_ns + p.async_pub_total_ns + p.save_vk_get_total_ns +
+        (async_pipeline_save_ ? 0 : p.save_io_total_ns);
+
+    const u32 async_on = async_shaders_ ? 1u : 0u;
+    const u32 async_w = async_compiler ? async_compiler->WorkerCount() : 0u;
+    const u64 async_sync_no =
+        p.async_sync_no_off + p.async_sync_no_val + p.async_sync_no_hs + p.async_sync_no_cb;
+
+    std::fprintf(stderr,
+                 "[ShaderProf] %s fg=%.1fms | prog=%llu mod=%llu(sync=%.1fms tr=%.1f spv=%.1f "
+                 "mod=%.1f max=%.1f) | gfx=%llu(tot=%.1fms vk=%.1f aux=%.1f max=%.1f max_vk=%.1f) "
+                 "| cs=%llu(tot=%.1fms vk=%.1f aux=%.1f max=%.1f) | saves=%llu(tot=%.1fms "
+                 "vkGet=%.1f bg_io=%.1f max=%.1f last=%.2fMB) | async(on=%u/w=%u enq=%llu "
+                 "done=%llu skip=%llu fb=%llu[%llu/%llu/%llu] no=%llu[off=%llu val=%llu hs=%llu "
+                 "cb=%llu] fe=%.1fms/max=%.1fms pub=%.1fms be=%.1fms wk_vk=%.1fms/max=%.1fms)\n",
+                 final_dump ? "FINAL" : "SUMMARY", NsToMs(fg_tot_ns),
+                 static_cast<unsigned long long>(p.new_programs),
+                 static_cast<unsigned long long>(p.compiled_modules), NsToMs(p.compile_total_ns),
+                 NsToMs(p.tr_total_ns), NsToMs(p.spv_total_ns), NsToMs(p.mod_total_ns),
+                 NsToMs(p.compile_max_ns), static_cast<unsigned long long>(p.gfx_pipes),
+                 NsToMs(p.gfx_total_ns), NsToMs(p.gfx_vk_total_ns), NsToMs(gfx_aux_ns),
+                 NsToMs(p.gfx_max_ns), NsToMs(p.gfx_vk_max_ns),
+                 static_cast<unsigned long long>(p.cs_pipes), NsToMs(p.cs_total_ns),
+                 NsToMs(p.cs_vk_total_ns), NsToMs(cs_aux_ns), NsToMs(p.cs_max_ns),
+                 static_cast<unsigned long long>(p.saves), NsToMs(save_tot_ns),
+                 NsToMs(p.save_vk_get_total_ns), NsToMs(p.save_io_total_ns), NsToMs(p.save_max_ns),
+                 static_cast<double>(p.last_save_bytes) / (1024.0 * 1024.0), async_on, async_w,
+                 static_cast<unsigned long long>(p.async_enqueued),
+                 static_cast<unsigned long long>(p.async_jobs_done),
+                 static_cast<unsigned long long>(p.async_dedup_skips),
+                 static_cast<unsigned long long>(p.async_sync_fallbacks),
+                 static_cast<unsigned long long>(p.async_fb_nocb),
+                 static_cast<unsigned long long>(p.async_fb_imgw),
+                 static_cast<unsigned long long>(p.async_fb_bufw),
+                 static_cast<unsigned long long>(async_sync_no),
+                 static_cast<unsigned long long>(p.async_sync_no_off),
+                 static_cast<unsigned long long>(p.async_sync_no_val),
+                 static_cast<unsigned long long>(p.async_sync_no_hs),
+                 static_cast<unsigned long long>(p.async_sync_no_cb),
+                 NsToMs(p.async_fe_total_ns), NsToMs(p.async_fe_max_ns),
+                 NsToMs(p.async_pub_total_ns), NsToMs(p.async_be_total_ns),
+                 NsToMs(p.async_vk_total_ns), NsToMs(p.async_vk_max_ns));
+    std::fflush(stderr);
+}
+
+void PipelineCache::TickShaderProf() {
+    if (!shader_prof.enabled || !shader_prof.dirty) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - shader_prof.last_summary_tp < std::chrono::seconds(5)) {
+        return;
+    }
+    shader_prof.last_summary_tp = now;
+    shader_prof.dirty = false;
+    DumpShaderProfSummary(false);
 }
 } // namespace Vulkan

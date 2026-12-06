@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 #include <boost/container/small_vector.hpp>
 
@@ -44,7 +45,10 @@ GraphicsPipeline::GraphicsPipeline(
     const auto debug_str = GetDebugString();
     BuildDescSetLayout(preloading, debug_str);
 
-    if (!preloading) {
+    if (!preloading || (!instance.IsVertexInputDynamicState() && !fetch_shader.Empty() &&
+                        sdata.vertex_attributes.empty() &&
+                        stages[u32(Shader::SwStage::Vertex)] &&
+                        stages[u32(Shader::SwStage::Vertex)]->fetch_snapshot)) {
         VertexInputs<AmdGpu::Buffer> guest_buffers;
         if (!instance.IsVertexInputDynamicState()) {
             const auto& vs_info = runtime_infos[u32(Shader::SwStage::Vertex)].sw.vs;
@@ -102,13 +106,15 @@ GraphicsPipeline::GraphicsPipeline(
         raster_chain.unlink<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>();
     }
 
-    if (!preloading) {
+    if (!preloading || infos[u32(Shader::SwStage::Fragment)] != nullptr ||
+        sdata.multisampling.rasterizationSamples == vk::SampleCountFlagBits{}) {
         const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
         sdata.multisampling = {
             .rasterizationSamples = LiverpoolToVK::NumSamples(
                 key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts()),
-            .sampleShadingEnable =
-                fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
+            .sampleShadingEnable = infos[u32(Shader::SwStage::Fragment)] != nullptr &&
+                                   (fs_info.addr_flags.persp_sample_ena ||
+                                    fs_info.addr_flags.linear_sample_ena),
         };
     }
 
@@ -154,6 +160,7 @@ GraphicsPipeline::GraphicsPipeline(
 
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
         shader_stages;
+    boost::container::static_vector<vk::UniqueShaderModule, 3> aux_modules;
     auto stage = u32(Shader::SwStage::Vertex);
     if (infos[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
@@ -179,15 +186,17 @@ GraphicsPipeline::GraphicsPipeline(
         });
     } else if (is_rect_list || is_quad_list) {
         const auto type = is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS;
-        if (!preloading) {
+        if (!preloading || sdata.tcs.empty()) {
             const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
             sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info);
         }
+        vk::UniqueShaderModule mod(CompileSPV(sdata.tcs, device), device);
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationControl,
-            .module = CompileSPV(sdata.tcs, instance.GetDevice()),
+            .module = *mod,
             .pName = "main",
         });
+        aux_modules.push_back(std::move(mod));
     }
     stage = u32(Shader::SwStage::TessellationEval);
     if (infos[stage]) {
@@ -197,16 +206,18 @@ GraphicsPipeline::GraphicsPipeline(
             .pName = "main",
         });
     } else if (is_rect_list || is_quad_list) {
-        if (!preloading) {
+        if (!preloading || sdata.tes.empty()) {
             const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
             sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
                 AuxShaderType::PassthroughTES, fs_info);
         }
+        vk::UniqueShaderModule mod(CompileSPV(sdata.tes, device), device);
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
-            .module = CompileSPV(sdata.tes, instance.GetDevice()),
+            .module = *mod,
             .pName = "main",
         });
+        aux_modules.push_back(std::move(mod));
     }
     stage = u32(Shader::SwStage::Fragment);
     if (infos[stage]) {
@@ -215,17 +226,20 @@ GraphicsPipeline::GraphicsPipeline(
             .module = modules[stage],
             .pName = "main",
         });
-    } else if (runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation) {
-        if (!preloading) {
+    } else if (runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation ||
+               (!sdata.fragment.empty() && preloading)) {
+        if (!preloading || sdata.fragment.empty()) {
             const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
 
             sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
         }
+        vk::UniqueShaderModule mod(CompileSPV(sdata.fragment, device), device);
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = CompileSPV(sdata.fragment, instance.GetDevice()),
+            .module = *mod,
             .pName = "main",
         });
+        aux_modules.push_back(std::move(mod));
     }
 
     const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
@@ -399,8 +413,12 @@ GraphicsPipeline::GraphicsPipeline(
         .layout = pipeline_layout,
     };
 
+    const auto vk_t0 = std::chrono::steady_clock::now();
     auto [pipeline_result, pipe] =
         device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+    vk_create_ns = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - vk_t0)
+            .count());
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
@@ -418,6 +436,13 @@ void GraphicsPipeline::GetVertexInputs(
         return;
     }
     const auto& vs_info = GetStage(Shader::SwStage::Vertex);
+    if (vs_info.fetch_snapshot) {
+        GetVertexInputs(attributes, bindings, divisors,
+                        std::span<const AmdGpu::Buffer>{vs_info.fetch_snapshot->sharps.data(),
+                                                        vs_info.fetch_snapshot->sharps.size()},
+                        step_rate_0, step_rate_1);
+        return;
+    }
     for (const auto& attrib : fetch_shader.attributes) {
         guest_buffers.emplace_back(attrib.GetSharp(vs_info));
     }
@@ -491,10 +516,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading, std::string_view debu
             continue;
         }
         const auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
-        for (const auto& buffer : stage->buffers) {
-            const auto sharp =
-                preloading ? AmdGpu::Buffer{}
-                           : buffer.GetSharp(*stage); // See for the comment in compute PL creation
+        for ([[maybe_unused]] const auto& buffer : stage->buffers) {
             bindings.push_back({
                 .binding = binding++,
                 .descriptorType = vk::DescriptorType::eStorageBuffer,

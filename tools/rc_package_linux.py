@@ -40,11 +40,13 @@ for line in out.splitlines():
 shutil.copy(ROOT / "run.sh", dist / "run.sh")
 (dist / "run.sh").chmod(0o755)
 
-# 4. Patches
+# 4. Patches & resources
 for p in (ROOT / "patches").glob("*.toml"):
     shutil.copy(p, dist / "patches" / p.name)
 if (ROOT / "patches" / "active.txt").exists():
     shutil.copy(ROOT / "patches" / "active.txt", dist / "patches" / "active.txt")
+if (ROOT / "resources" / "recasted.rcm").exists():
+    shutil.copy(ROOT / "resources" / "recasted.rcm", dist / "recasted.rcm")
 
 # 5. Docs and licenses
 shutil.copy(ROOT / "README.md", dist / "README.md")

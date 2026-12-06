@@ -15,6 +15,11 @@
 #include <sys/param.h>
 #endif
 
+#ifdef __linux__
+#include <limits.h>
+#include <unistd.h>
+#endif
+
 #ifndef MAX_PATH
 #ifdef _WIN32
 // This is the maximum number of UTF-16 code units permissible in Windows file paths
@@ -257,6 +262,30 @@ std::optional<fs::path> FindGameByID(const fs::path& dir, const std::string& gam
     }
 
     return std::nullopt;
+}
+
+std::filesystem::path GetExecutableDir() {
+    std::error_code ec;
+#ifdef _WIN32
+    std::wstring buf(32768, L'\0');
+    const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (len > 0 && len < buf.size()) {
+        return fs::path(buf.substr(0, len)).parent_path();
+    }
+#elif defined(__linux__)
+    std::string buf(PATH_MAX, '\0');
+    const ssize_t len = readlink("/proc/self/exe", buf.data(), buf.size() - 1);
+    if (len > 0) {
+        buf.resize(static_cast<size_t>(len));
+        return fs::path(buf).parent_path();
+    }
+#elif defined(__APPLE__)
+    if (auto p = GetBundleParentDirectory()) {
+        return *p;
+    }
+#endif
+    const auto cwd = fs::current_path(ec);
+    return ec ? fs::path{} : cwd;
 }
 
 } // namespace Common::FS

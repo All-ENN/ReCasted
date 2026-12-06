@@ -12,6 +12,7 @@
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/perf_stats.h"
+#include "video_core/precompile/precompile_splash.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
@@ -153,6 +154,60 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 
     fsr_pass.Create(device, instance.GetAllocator(), num_images);
     pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
+
+    std::unique_ptr<VideoCore::Precompile::PrecompileSplashLayer> splash_layer;
+    VideoCore::Precompile::PrecompileProgress* active_progress = nullptr;
+    const PrecompileUiHost ui_host{
+        .begin_splash =
+            [&](VideoCore::Precompile::PrecompileProgress& progress) {
+                active_progress = &progress;
+                window.SetPrecompileActive(true);
+                splash_layer =
+                    std::make_unique<VideoCore::Precompile::PrecompileSplashLayer>(progress);
+                ImGui::Layer::AddLayer(splash_layer.get());
+            },
+        .pump_frame =
+            [&]() {
+                if (!window.IsOpen()) {
+                    return false;
+                }
+                if (active_progress && window.ConsumePrecompileSkip()) {
+                    active_progress->cancel_requested.store(true, std::memory_order_release);
+                }
+                if (window.GetWidth() > 0 && window.GetHeight() > 0) {
+                    if (Frame* frame = PrepareBlankFrame(true)) {
+                        Present(frame, false, false);
+                    }
+                    if (active_progress && window.ConsumePrecompileSkip()) {
+                        active_progress->cancel_requested.store(true, std::memory_order_release);
+                    }
+                }
+                return window.IsOpen();
+            },
+        .end_splash =
+            [&]() {
+                if (splash_layer) {
+                    if (active_progress) {
+                        active_progress->finished.store(true, std::memory_order_release);
+                    }
+                    ImGui::Layer::RemoveLayer(splash_layer.get());
+                    // Flush one visible frame when the window is unminimized so the cleared screen
+                    // presents before the first game frame; always remove synchronously afterward so
+                    // layers never holds a dangling pointer if Present skipped while minimized.
+                    if (window.IsOpen() && window.GetWidth() > 0 && window.GetHeight() > 0) {
+                        if (Frame* frame = PrepareBlankFrame(true)) {
+                            Present(frame, false, false);
+                        }
+                    }
+                    present_scheduler.Finish();
+                    ImGui::Layer::RemoveLayerNow(splash_layer.get());
+                    splash_layer.reset();
+                }
+                window.SetPrecompileActive(false);
+                active_progress = nullptr;
+            },
+    };
+    rasterizer->GetPipelineCache().StartupAndWarmUp(ui_host);
 }
 
 Presenter::~Presenter() {

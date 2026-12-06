@@ -105,6 +105,12 @@ public:
         return key;
     }
 
+    void FinalizePublished(const GraphicsPipelineKey& final_key,
+                           std::span<const Shader::Info*, MaxShaderStages> final_stages) noexcept {
+        key = final_key;
+        std::ranges::copy(final_stages, stages.begin());
+    }
+
     /// Gets the attributes and bindings for vertex inputs.
     template <typename Attribute, typename Binding>
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,

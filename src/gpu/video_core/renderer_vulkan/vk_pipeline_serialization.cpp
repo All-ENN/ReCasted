@@ -5,26 +5,38 @@
 #include <spirv/unified1/spirv.hpp>
 
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <span>
+#include <thread>
 #include <vector>
+#include <xxhash.h>
 
 #include "common/serdes.h"
+#include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "video_core/cache_storage.h"
+#include "video_core/precompile/precompile_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
-namespace Serialization {
-/* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 17u;
-static constexpr u32 ShaderMetaVersion = 12u;
-static constexpr u32 PipelineKeyVersion = 3u;
-} // namespace Serialization
+static_assert(sizeof(Shader::InfoPersistent) == 7768);
+static_assert(sizeof(Shader::PersistentSrtInfo) == 24);
+static_assert(sizeof(Shader::RuntimeInfo) == 184);
+static_assert(offsetof(Shader::RuntimeInfo, hw) == 40);
+static_assert(sizeof(Shader::HwFragmentRuntimeInfo) == 144);
+static_assert(sizeof(Shader::BufferSpecialization) == 12);
+static_assert(sizeof(Vulkan::GraphicsPipelineKey) == 344);
+static_assert(offsetof(Vulkan::GraphicsPipelineKey, color_buffers) == 184);
 
 namespace Vulkan {
 
@@ -127,7 +139,41 @@ void ForEachFunctionOperandId(spv::Op op, std::span<const u32> spv, size_t off, 
     }
 }
 
+bool ValidatePreloadDescriptorBindings(
+    std::span<const Shader::Info* const, MaxShaderStages> stage_infos,
+    std::span<const Shader::Backend::Bindings, MaxShaderStages> stage_starts,
+    std::span<const bool, MaxShaderStages> stage_has_bindings) noexcept {
+    u32 expected_uni = 0;
+    u32 expected_buf = 0;
+    for (size_t s = 0; s < MaxShaderStages; ++s) {
+        const auto* info = stage_infos[s];
+        if (!info) {
+            continue;
+        }
+        if (stage_has_bindings[s] && (stage_starts[s].unified != expected_uni ||
+                                      stage_starts[s].buffer != expected_buf)) {
+            return false;
+        }
+        expected_buf += static_cast<u32>(info->buffers.size());
+        expected_uni += static_cast<u32>(info->buffers.size() + info->samplers.size());
+        for (const auto& img : info->images) {
+            expected_uni += img.NumBindings(*info);
+        }
+    }
+    return true;
+}
+
 } // namespace
+
+void PipelineCache::ClearPreloadStageState() noexcept {
+    infos.fill(nullptr);
+    modules.fill(nullptr);
+    for (auto& ri : runtime_infos) {
+        std::memset(&ri, 0, sizeof(ri));
+    }
+    preload_stage_starts.fill({});
+    preload_stage_has_bindings.fill(false);
+}
 
 void PipelineCache::MergeCommutingBufferTags(Shader::Info& dst, const Shader::Info& src) {
     for (size_t i = 0; i < Shader::NUM_BUFFERS; ++i) {
@@ -494,9 +540,12 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
     it.value() = std::make_unique<ComputePipeline>(
         instance, scheduler, desc_heap, share_layouts ? &layouts : nullptr, profile,
         *pipeline_cache, compute_key, *infos[0], modules[0], sdata, true);
+    if (shader_prof.enabled) {
+        shader_prof.warmup_cs_vk_ns += it->second->VkCreateNs();
+        ++shader_prof.warmup_cs_pipes;
+    }
 
-    infos.fill(nullptr);
-    modules.fill(nullptr);
+    ClearPreloadStageState();
 
     return true;
 }
@@ -523,6 +572,7 @@ void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& a
     sdata.Write(multisampling);
     sdata.Write(tcs);
     sdata.Write(tes);
+    sdata.Write(fragment);
 }
 
 bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive& ar) {
@@ -534,6 +584,7 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
     sdata.Read(multisampling);
     sdata.Read(tcs);
     sdata.Read(tes);
+    sdata.Read(fragment);
     return true;
 }
 
@@ -566,15 +617,31 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         }
     }
     if (const auto* vs_info = infos[static_cast<u32>(Shader::SwStage::Vertex)];
-        vs_info && vs_info->has_fetch_shader && fetch_data.Empty()) {
-        // Never preload a pipeline that would draw without vertex input; it compiles at runtime
-        // from the live fetch shader instead.
+        vs_info && vs_info->has_fetch_shader) {
+        if (fetch_data.Empty()) {
+            // Never preload a pipeline that would draw without vertex input; it compiles at runtime
+            // from the live fetch shader instead.
+            LOG_WARNING(Render_Vulkan,
+                        "Skipping preload of a pipeline: vertex shader {:#x} has a fetch shader but "
+                        "the cache carries no fetch data for it",
+                        vs_info->pgm_hash);
+            ClearPreloadStageState();
+            return false;
+        }
+        if (!instance.IsVertexInputDynamicState() && sdata.vertex_attributes.empty() &&
+            !vs_info->fetch_snapshot) {
+            // Pipeline key recorded on a VK_EXT_vertex_input_dynamic_state GPU omits baked
+            // attribute strides/formats; skip static-input preload so it builds live with sharps.
+            ClearPreloadStageState();
+            return false;
+        }
+    }
+
+    if (!ValidatePreloadDescriptorBindings(infos, preload_stage_starts, preload_stage_has_bindings)) {
         LOG_WARNING(Render_Vulkan,
-                    "Skipping preload of a pipeline: vertex shader {:#x} has a fetch shader but "
-                    "the cache carries no fetch data for it",
-                    vs_info->pgm_hash);
-        infos.fill(nullptr);
-        modules.fill(nullptr);
+                    "Skipping preload of graphics pipeline with mismatched descriptor stage "
+                    "offsets");
+        ClearPreloadStageState();
         return false;
     }
 
@@ -585,9 +652,12 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         instance, scheduler, desc_heap, share_layouts ? &layouts : nullptr, profile, graphics_key,
         *pipeline_cache, infos, runtime_infos, fetch_data.Empty() ? nullptr : &fetch_data, modules,
         sdata, true);
+    if (shader_prof.enabled) {
+        shader_prof.warmup_gfx_vk_ns += it->second->VkCreateNs();
+        ++shader_prof.warmup_gfx_pipes;
+    }
 
-    infos.fill(nullptr);
-    modules.fill(nullptr);
+    ClearPreloadStageState();
 
     return true;
 }
@@ -655,6 +725,9 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
             ScanCommutingBufferAtomics(it_pgm.value()->info, spv, spec.start.unified, true);
         }
     }
+    preload_stage_starts[stage] = spec.start;
+    preload_stage_has_bindings[stage] = spec.HasBindings();
+    runtime_infos[stage] = spec.runtime_info;
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 
     infos[stage] = &it_pgm.value()->info;
@@ -663,11 +736,334 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     return true;
 }
 
+bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompilePlan& plan,
+                                        u32 worker_count,
+                                        VideoCore::Precompile::PrecompileProgress& progress) {
+    using namespace VideoCore::Precompile;
+
+    if (!EmulatorSettings.IsPipelineCacheEnabled()) {
+        return false;
+    }
+
+    const auto warmup_t0 = std::chrono::steady_clock::now();
+    shader_prof.in_init = true;
+
+    const auto journal_path = plan.cache_dir / "precompile_journal.bin";
+    const auto skiplist_path = plan.cache_dir / "precompile_skiplist.bin";
+    CrashJournal::RecoverToSkiplist(journal_path, skiplist_path, instance);
+    const auto skiplist = LoadSkiplist(skiplist_path, instance);
+
+    Storage::DataBase::Instance().Open();
+    std::vector<u8> profile_data{};
+    Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
+    if (profile_data.empty()) {
+        WriteProfileBlob(plan.cache_dir, profile);
+    } else if (profile_data.size() == sizeof(Shader::Profile)) {
+        Shader::Profile cached_profile{};
+        std::memcpy(&cached_profile, profile_data.data(), sizeof(cached_profile));
+        if (cached_profile != profile) {
+            LOG_WARNING(Render_Vulkan, "Stage 2 aborted: profile mismatch on disk");
+            Storage::DataBase::Instance().FinishPreload();
+            shader_prof.in_init = false;
+            return false;
+        }
+    }
+
+    struct Stage2Job {
+        u64 key_hash{};
+        bool is_compute{};
+        GraphicsPipelineKey gfx_key{};
+        GraphicsPipeline::SerializationSupport gfx_sdata{};
+        ComputePipelineKey cs_key{};
+        ComputePipeline::SerializationSupport cs_sdata{};
+        std::array<const Shader::Info*, MaxShaderStages> infos{};
+        std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
+        Shader::Gcn::FetchShaderData fetch_data{};
+        std::array<vk::ShaderModule, MaxShaderStages> modules{};
+    };
+
+    std::vector<std::filesystem::path> key_paths;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(plan.cache_dir, ec)) {
+        if (entry.path().extension() == ".key") {
+            key_paths.push_back(entry.path());
+        }
+    }
+    progress.step_done.store(0, std::memory_order_relaxed);
+    progress.step_total.store(static_cast<u32>(key_paths.size()), std::memory_order_relaxed);
+    progress.phase.store(PrecompilePhase::Stage2LoadModules, std::memory_order_release);
+
+    std::vector<Stage2Job> jobs;
+    jobs.reserve(key_paths.size());
+    u32 skipped_static_vertex_input = 0;
+    for (const auto& key_path : key_paths) {
+        if (progress.cancel_requested.load(std::memory_order_acquire)) {
+            break;
+        }
+        progress.step_done.fetch_add(1u, std::memory_order_relaxed);
+        std::ifstream ifs(key_path, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) {
+            continue;
+        }
+        const size_t sz = static_cast<size_t>(ifs.tellg());
+        if (sz < 8u || sz > 8u * 1024u * 1024u) {
+            continue;
+        }
+        ifs.seekg(0, std::ios::beg);
+        std::vector<u8> raw(sz);
+        if (!ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(sz))) {
+            continue;
+        }
+
+        Serialization::Archive ar{std::move(raw)};
+        Serialization::Reader pldata{ar};
+        u32 version{};
+        pldata.Read(version);
+        if (version != Serialization::PipelineKeyVersion) {
+            continue;
+        }
+        u32 is_compute{};
+        pldata.Read(is_compute);
+
+        Stage2Job job{};
+        job.is_compute = (is_compute != 0);
+
+        if (is_compute) {
+            job.cs_key.Deserialize(ar);
+            job.cs_sdata.Deserialize(ar);
+            job.key_hash = job.cs_key.value;
+            if (skiplist.contains(job.key_hash) || compute_pipelines.contains(job.cs_key)) {
+                continue;
+            }
+            std::vector<u8> meta_blob;
+            Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta,
+                                               fmt::format("{:#018x}", job.cs_key.value),
+                                               meta_blob);
+            if (meta_blob.empty()) {
+                continue;
+            }
+            Serialization::Archive meta_ar{std::move(meta_blob)};
+            Shader::Gcn::FetchShaderData unused_fetch{};
+            if (!LoadPipelineStage(meta_ar, 0, unused_fetch)) {
+                ClearPreloadStageState();
+                continue;
+            }
+            job.infos[0] = infos[0];
+            job.modules[0] = modules[0];
+            job.runtime_infos[0] = runtime_infos[0];
+            ClearPreloadStageState();
+            jobs.push_back(std::move(job));
+        } else {
+            job.gfx_key.Deserialize(ar);
+            job.gfx_sdata.Deserialize(ar);
+            job.key_hash = XXH3_64bits(&job.gfx_key, sizeof(job.gfx_key));
+            if (skiplist.contains(job.key_hash) || graphics_pipelines.contains(job.gfx_key)) {
+                continue;
+            }
+            Shader::Gcn::FetchShaderData fetch_data{};
+            bool stages_ok = true;
+            for (int s = 0; s < static_cast<int>(MaxShaderStages); ++s) {
+                const auto& h = job.gfx_key.stage_hashes[s];
+                if (!h) {
+                    continue;
+                }
+                std::vector<u8> meta_blob;
+                Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta,
+                                                   fmt::format("{:#018x}", h), meta_blob);
+                if (meta_blob.empty()) {
+                    stages_ok = false;
+                    break;
+                }
+                Serialization::Archive meta_ar{std::move(meta_blob)};
+                if (!LoadPipelineStage(meta_ar, static_cast<size_t>(s), fetch_data)) {
+                    stages_ok = false;
+                    break;
+                }
+            }
+            if (stages_ok) {
+                const auto* vs_info = infos[static_cast<u32>(Shader::SwStage::Vertex)];
+                if (vs_info && vs_info->has_fetch_shader &&
+                    (fetch_data.Empty() || (!instance.IsVertexInputDynamicState() &&
+                                            job.gfx_sdata.vertex_attributes.empty() &&
+                                            !vs_info->fetch_snapshot))) {
+                    if (!instance.IsVertexInputDynamicState() &&
+                        job.gfx_sdata.vertex_attributes.empty()) {
+                        ++skipped_static_vertex_input;
+                    }
+                    stages_ok = false;
+                }
+            }
+            if (stages_ok && !ValidatePreloadDescriptorBindings(infos, preload_stage_starts,
+                                                              preload_stage_has_bindings)) {
+                LOG_WARNING(Render_Vulkan,
+                            "Skipping Stage 2 preload of pipeline key {:#018x} due to mismatched "
+                            "descriptor stage offsets",
+                            job.key_hash);
+                stages_ok = false;
+            }
+            if (stages_ok) {
+                job.infos = infos;
+                job.modules = modules;
+                job.runtime_infos = runtime_infos;
+                job.fetch_data = std::move(fetch_data);
+                jobs.push_back(std::move(job));
+            }
+            ClearPreloadStageState();
+        }
+    }
+
+    if (skipped_static_vertex_input > 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Stage 2 skipped {} static vertex-input pipelines (GPU lacks "
+                 "VK_EXT_vertex_input_dynamic_state; Stage 1 SPIR-V modules stay warmed)",
+                 skipped_static_vertex_input);
+    }
+
+    const u32 total_jobs = static_cast<u32>(jobs.size());
+    progress.step_done.store(0, std::memory_order_relaxed);
+    progress.step_total.store(total_jobs, std::memory_order_relaxed);
+    progress.phase.store(PrecompilePhase::Stage2Pipelines, std::memory_order_release);
+
+    const u32 n_threads = std::min<u32>(std::max<u32>(1u, worker_count),
+                                        std::max<u32>(1u, total_jobs));
+    std::vector<std::unique_ptr<GraphicsPipeline>> gfx_built(jobs.size());
+    std::vector<std::unique_ptr<ComputePipeline>> cs_built(jobs.size());
+
+    if (total_jobs > 0 && !progress.cancel_requested.load(std::memory_order_acquire)) {
+        const vk::Device device = instance.GetDevice();
+        std::vector<u8> seed_data;
+        if (pipeline_cache) {
+            auto [res, cached] = device.getPipelineCacheData(*pipeline_cache);
+            if (res == vk::Result::eSuccess && cached.size() > 32 &&
+                cached.size() < 64u * 1024u * 1024u) {
+                seed_data = std::move(cached);
+            }
+        }
+
+        std::vector<vk::UniquePipelineCache> worker_caches;
+        worker_caches.reserve(n_threads);
+        for (u32 i = 0; i < n_threads; ++i) {
+            const vk::PipelineCacheCreateInfo cache_ci = {
+                .initialDataSize = seed_data.empty() ? 0u : seed_data.size(),
+                .pInitialData = seed_data.empty() ? nullptr : seed_data.data(),
+            };
+            auto [res, wc] = device.createPipelineCacheUnique(cache_ci);
+            if (res != vk::Result::eSuccess && !seed_data.empty()) {
+                auto [cres, cwc] = device.createPipelineCacheUnique({});
+                res = cres;
+                wc = std::move(cwc);
+            }
+            ASSERT_MSG(res == vk::Result::eSuccess, "Failed to create Stage 2 pipeline cache: {}",
+                       vk::to_string(res));
+            worker_caches.push_back(std::move(wc));
+        }
+
+        CrashJournal journal;
+        (void)journal.Open(journal_path, n_threads);
+
+        std::atomic<u32> next_job{0};
+        {
+            std::vector<std::jthread> workers;
+            workers.reserve(n_threads);
+            for (u32 w = 0; w < n_threads; ++w) {
+                workers.emplace_back([&, w] {
+                    Common::SetCurrentThreadName(fmt::format("rc:precompile_vk_{}", w).c_str());
+                    const vk::PipelineCache wcache = *worker_caches[w];
+                    for (;;) {
+                        if (progress.cancel_requested.load(std::memory_order_relaxed)) {
+                            break;
+                        }
+                        const u32 idx = next_job.fetch_add(1u, std::memory_order_relaxed);
+                        if (idx >= total_jobs) {
+                            break;
+                        }
+                        auto& job = jobs[idx];
+                        journal.SetSlot(w, job.key_hash);
+                        if (job.is_compute) {
+                            cs_built[idx] = std::make_unique<ComputePipeline>(
+                                instance, scheduler, desc_heap, share_layouts ? &layouts : nullptr,
+                                profile, wcache, job.cs_key, *job.infos[0], job.modules[0],
+                                job.cs_sdata, true);
+                        } else {
+                            gfx_built[idx] = std::make_unique<GraphicsPipeline>(
+                                instance, scheduler, desc_heap, share_layouts ? &layouts : nullptr,
+                                profile, job.gfx_key, wcache, job.infos, job.runtime_infos,
+                                job.fetch_data.Empty() ? nullptr : &job.fetch_data, job.modules,
+                                job.gfx_sdata, true);
+                        }
+                        journal.ClearSlot(w);
+                        progress.step_done.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                });
+            }
+        }
+
+        journal.CloseAndDelete();
+
+        std::vector<vk::PipelineCache> raw_caches;
+        raw_caches.reserve(worker_caches.size());
+        for (const auto& wc : worker_caches) {
+            if (wc) {
+                raw_caches.push_back(*wc);
+            }
+        }
+        if (!raw_caches.empty() && pipeline_cache) {
+            const auto merge_res = device.mergePipelineCaches(*pipeline_cache, raw_caches);
+            if (merge_res != vk::Result::eSuccess) {
+                LOG_WARNING(Render_Vulkan, "Stage 2 mergePipelineCaches failed: {}",
+                            vk::to_string(merge_res));
+            }
+        }
+
+        u32 built_gfx = 0;
+        u32 built_cs = 0;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            if (cs_built[i]) {
+                if (shader_prof.enabled) {
+                    shader_prof.warmup_cs_vk_ns += cs_built[i]->VkCreateNs();
+                    ++shader_prof.warmup_cs_pipes;
+                }
+                compute_pipelines.try_emplace(jobs[i].cs_key, std::move(cs_built[i]));
+                ++built_cs;
+            } else if (gfx_built[i]) {
+                if (shader_prof.enabled) {
+                    shader_prof.warmup_gfx_vk_ns += gfx_built[i]->VkCreateNs();
+                    ++shader_prof.warmup_gfx_pipes;
+                }
+                graphics_pipelines.try_emplace(jobs[i].gfx_key, std::move(gfx_built[i]));
+                ++built_gfx;
+            }
+        }
+
+        LOG_INFO(Render_Vulkan, "Precompile Stage 2 {}: built {} graphics + {} compute pipelines",
+                 progress.cancel_requested.load() ? "cancelled" : "completed", built_gfx,
+                 built_cs);
+    }
+
+    Storage::DataBase::Instance().FinishPreload();
+    SaveVkPipelineCache(true);
+
+    PrecompileStateRecord done_state = plan.next_state;
+    done_state.stage1_done = 1;
+    done_state.stage2_done = progress.cancel_requested.load(std::memory_order_acquire) ? 0 : 1;
+    SaveStateRecord(plan.cache_dir, done_state);
+
+    if (shader_prof.enabled) {
+        shader_prof.warmup_total_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - warmup_t0)
+                .count());
+    }
+    shader_prof.in_init = false;
+    return true;
+}
+
 void PipelineCache::WarmUp() {
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
         return;
     }
 
+    const auto warmup_t0 = std::chrono::steady_clock::now();
     Storage::DataBase::Instance().Open();
 
     // Check if cache is compatible
@@ -737,6 +1133,12 @@ void PipelineCache::WarmUp() {
     }
 
     Storage::DataBase::Instance().FinishPreload();
+    if (shader_prof.enabled) {
+        shader_prof.warmup_total_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - warmup_t0)
+                .count());
+    }
 }
 
 void PipelineCache::Sync() {

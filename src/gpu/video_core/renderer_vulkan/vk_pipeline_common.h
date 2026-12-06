@@ -72,6 +72,10 @@ public:
     bool HasDescriptorArrays() const noexcept {
         return has_desc_arrays;
     }
+    /// Driver vkCreateGraphicsPipelines / vkCreateComputePipelines time in nanoseconds.
+    u64 VkCreateNs() const noexcept {
+        return vk_create_ns;
+    }
 
     static constexpr u32 NUM_DESCRIPTOR_WRITES = 128;
 
@@ -163,6 +167,7 @@ protected:
     bool is_compute;
     // maintenance6 entry points skip the runtime's forwarding wrappers.
     const bool direct_push;
+    u64 vk_create_ns{};
 };
 
 } // namespace Vulkan

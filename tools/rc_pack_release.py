@@ -13,9 +13,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import sys
 import tarfile
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -65,13 +67,26 @@ def audit_file(path: Path, archive_relpath: str) -> None:
     # 2. Content signature check
     try:
         with open(path, "rb") as f:
-            header = f.read(16)
+            header = f.read(64)
             for magic in FORBIDDEN_MAGIC_SIGNATURES:
                 if magic in header:
                     raise RuntimeError(
                         f"[SECURITY VIOLATION] File '{rel}' contains forbidden signature '{magic.decode()}'! "
                         f"Game-derived images must NEVER be packaged. Packaging ABORTED."
                     )
+            if path.suffix == ".rcm":
+                if header[:8] != b"RCMN0001":
+                    raise RuntimeError(f"[SECURITY VIOLATION] Manifest '{rel}' has invalid header! ABORTED.")
+                uncomp_sz, comp_sz = struct.unpack_from("<II", header, 48)
+                f.seek(64)
+                payload = zlib.decompress(f.read(comp_sz))
+                if len(payload) != uncomp_sz:
+                    raise RuntimeError(f"[SECURITY VIOLATION] Manifest '{rel}' size mismatch! ABORTED.")
+                for bad in (b"OrbShdr", b"\x7fELF", b"O\x15=\x1d", b"RCPROBE", b"BBPROBE"):
+                    if bad in payload:
+                        raise RuntimeError(
+                            f"[SECURITY VIOLATION] Manifest '{rel}' payload contains forbidden bytes! ABORTED."
+                        )
     except OSError as e:
         raise RuntimeError(f"Failed to read candidate file {path}: {e}")
 
@@ -116,11 +131,14 @@ def build_linux_release(out_dir: Path) -> Path:
     # 3. Runners & scripts
     whitelist.append((ROOT / "run.sh", f"{prefix}/run.sh"))
 
-    # 4. Preset patches (modern TOML)
+    # 4. Preset patches (modern TOML) & resources
     for p in sorted((ROOT / "patches").glob("*.toml")):
         whitelist.append((p, f"{prefix}/patches/{p.name}"))
     if (ROOT / "patches" / "active.txt").exists():
         whitelist.append((ROOT / "patches" / "active.txt", f"{prefix}/patches/active.txt"))
+    recasted_rcm = ROOT / "resources" / "recasted.rcm"
+    if recasted_rcm.exists():
+        whitelist.append((recasted_rcm, f"{prefix}/recasted.rcm"))
 
     # 5. Documentation & License
     whitelist.append((ROOT / "README.md", f"{prefix}/README.md"))
@@ -194,11 +212,14 @@ def build_windows_release(out_dir: Path) -> Path | None:
     # 3. Runners & scripts
     whitelist.append((ROOT / "run.bat", f"{prefix}/run.bat"))
 
-    # 4. Preset patches (modern TOML)
+    # 4. Preset patches (modern TOML) & resources
     for p in sorted((ROOT / "patches").glob("*.toml")):
         whitelist.append((p, f"{prefix}/patches/{p.name}"))
     if (ROOT / "patches" / "active.txt").exists():
         whitelist.append((ROOT / "patches" / "active.txt", f"{prefix}/patches/active.txt"))
+    recasted_rcm = ROOT / "resources" / "recasted.rcm"
+    if recasted_rcm.exists():
+        whitelist.append((recasted_rcm, f"{prefix}/recasted.rcm"))
 
     # 5. Documentation & License
     whitelist.append((ROOT / "README.md", f"{prefix}/README.md"))
