@@ -388,23 +388,41 @@ bool Instance::CreateDevice() {
     static constexpr std::array gfx_priority_dual = {1.0f, 0.5f};
     static constexpr std::array transfer_priority = {1.0f};
 
+    // Intel proprietary Windows driver (igvk64) has sparse concurrency / cross-queue coherency
+    // bugs with CONCURRENT sparse buffers and async copy queues on Arc; keep exclusive single-queue
+    // unless explicitly overridden with RC_ASYNC_COPY_QUEUE=1.
+    const s32 async_copy_mode = EmulatorSettings.GetAsyncCopyQueueMode();
+    const bool allow_async_copy =
+        async_copy_mode > 0 ||
+        (async_copy_mode < 0 && driver_id != vk::DriverId::eIntelProprietaryWindows);
+
+    // Distinct async copy queues share MemoryType::Sparse buffers (eSparseBinding | eSparseResidency)
+    // in CONCURRENT mode and execute general buffer copies, so exclude video/optical-flow queues
+    // and require eSparseBinding.
+    static constexpr vk::QueueFlags kDisallowedAsyncCopyFlags =
+        vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eVideoDecodeKHR |
+        vk::QueueFlagBits::eVideoEncodeKHR | vk::QueueFlagBits::eOpticalFlowNV;
+
     std::optional<u32> pure_transfer;
     std::optional<u32> compute_transfer;
-    for (std::size_t i = 0; i < family_properties.size(); i++) {
-        const u32 index = static_cast<u32>(i);
-        if (index == queue_family_index || family_properties[i].queueCount == 0) {
-            continue;
-        }
-        const auto flags = family_properties[i].queueFlags;
-        if (!(flags & vk::QueueFlagBits::eTransfer) || (flags & vk::QueueFlagBits::eGraphics)) {
-            continue;
-        }
-        if (!(flags & vk::QueueFlagBits::eCompute)) {
-            if (!pure_transfer) {
-                pure_transfer = index;
+    if (allow_async_copy) {
+        for (std::size_t i = 0; i < family_properties.size(); i++) {
+            const u32 index = static_cast<u32>(i);
+            if (index == queue_family_index || family_properties[i].queueCount == 0) {
+                continue;
             }
-        } else if (!compute_transfer) {
-            compute_transfer = index;
+            const auto flags = family_properties[i].queueFlags;
+            if ((flags & kDisallowedAsyncCopyFlags) || !(flags & vk::QueueFlagBits::eTransfer) ||
+                !(flags & vk::QueueFlagBits::eSparseBinding)) {
+                continue;
+            }
+            if (!(flags & vk::QueueFlagBits::eCompute)) {
+                if (!pure_transfer) {
+                    pure_transfer = index;
+                }
+            } else if (!compute_transfer) {
+                compute_transfer = index;
+            }
         }
     }
 
@@ -424,7 +442,7 @@ bool Instance::CreateDevice() {
             .queueCount = static_cast<u32>(transfer_priority.size()),
             .pQueuePriorities = transfer_priority.data(),
         });
-    } else if (family_properties[queue_family_index].queueCount >= 2) {
+    } else if (allow_async_copy && family_properties[queue_family_index].queueCount >= 2) {
         queue_infos.push_back(vk::DeviceQueueCreateInfo{
             .queueFamilyIndex = queue_family_index,
             .queueCount = static_cast<u32>(gfx_priority_dual.size()),
@@ -655,10 +673,17 @@ bool Instance::CreateDevice() {
     if (async_copy_queue_enabled) {
         async_copy_queue = device->getQueue(async_copy_queue_family_index, async_copy_queue_index);
         LOG_INFO(Render_Vulkan,
-                 "Vulkan async copy queue: gfx_family={}, copy_family={}, queue_index={}, "
-                 "distinct={}",
-                 queue_family_index, async_copy_queue_family_index, async_copy_queue_index,
-                 has_distinct_async_copy_family);
+                 "Vulkan async copy queue: gfx_family={}, copy_family={}, copy_flags={}, "
+                 "queue_index={}, distinct={}",
+                 queue_family_index, async_copy_queue_family_index,
+                 vk::to_string(family_properties[async_copy_queue_family_index].queueFlags),
+                 async_copy_queue_index, has_distinct_async_copy_family);
+    } else {
+        LOG_INFO(Render_Vulkan,
+                 "Vulkan async copy queue: disabled (mode={}, allow={}, gfx_family={}, "
+                 "gfx_queues={}, families={})",
+                 async_copy_mode, allow_async_copy, queue_family_index,
+                 family_properties[queue_family_index].queueCount, family_properties.size());
     }
 
     if (calibrated_timestamps) {

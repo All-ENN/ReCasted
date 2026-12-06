@@ -236,9 +236,13 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
 
     scheduler.ResumeAsync();
     scheduler.EndRendering();
-    if (runtime.IsBufferAccessed(in_buffer, in_offset, resident_size, false,
-                                 vk::PipelineStageFlagBits2::eComputeShader,
-                                 vk::AccessFlagBits2::eShaderRead)) {
+    bool needs_detile_flush = runtime.IsBufferAccessed(
+        in_buffer, in_offset, resident_size, false,
+        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+    needs_detile_flush |= runtime.IsBufferAccessed(
+        staging.buffer, staging.offset, resident_size, true,
+        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
+    if (needs_detile_flush) {
         runtime.FlushBarriers();
     }
 
