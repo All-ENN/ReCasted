@@ -6,6 +6,7 @@
 #include "../../libs/imgui/imgui.h"
 #include "../../libs/imgui/backends/imgui_impl_sdl3.h"
 #include "../../libs/imgui/backends/imgui_impl_sdlrenderer3.h"
+#include "common/app_icons.h"
 #include "ui.h"
 #include "ui_theme.h"
 
@@ -88,6 +89,7 @@ int main(int argc, char* argv[]) {
         SDL_Quit();
         return 1;
     }
+    rc::icons::ApplyWindowIcon(window, false);
 
     float ui_scale = (forced_scale > 0.0f) ? forced_scale : ComputeWindowUIScale(window);
 

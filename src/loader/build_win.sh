@@ -12,10 +12,11 @@ mkdir -p "$OUT" "$BUILD_TMP/objs" "$BUILD_TMP/atrac9"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
 CXX="${CXX:-x86_64-w64-mingw32-g++}"
 AR="${AR:-x86_64-w64-mingw32-ar}"
+WINDRES="${WINDRES:-x86_64-w64-mingw32-windres}"
 PKG_CONFIG="${PKG_CONFIG:-x86_64-w64-mingw32-pkg-config}"
 
 echo "== Checking MinGW toolchain =="
-for tool in "${CC%% *}" "${CXX%% *}" "${AR%% *}" "${PKG_CONFIG%% *}"; do
+for tool in "${CC%% *}" "${CXX%% *}" "${AR%% *}" "${WINDRES%% *}" "${PKG_CONFIG%% *}"; do
     command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 1; }
 done
 
@@ -75,6 +76,10 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/runtime_occlusion_static.cpp \
          "$ROOT"/src/runtime/runtime_mouse_camera.cpp \
          "$ROOT"/src/loader/patch_engine.cpp; do cxxob "$s"; done
+
+if [[ ! "$BUILD_TMP/objs/runtime_icon.o" -nt "$ROOT/resources/icons/runtime.rc" || ! "$BUILD_TMP/objs/runtime_icon.o" -nt "$ROOT/resources/icons/recasted-runtime.ico" ]]; then
+    $WINDRES -I"$ROOT/resources/icons" "$ROOT/resources/icons/runtime.rc" -O coff -o "$BUILD_TMP/objs/runtime_icon.o"
+fi
 
 echo "== Linking rcps4-probe.exe =="
 # Linker options:

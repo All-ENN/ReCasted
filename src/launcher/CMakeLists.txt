@@ -34,6 +34,9 @@ target_include_directories(recasted-launcher PRIVATE
 )
 
 if (WIN32)
+    target_sources(recasted-launcher PRIVATE
+        "${ROOT_DIR}/resources/icons/launcher.rc"
+    )
     set_target_properties(recasted-launcher PROPERTIES
         WIN32_EXECUTABLE TRUE
     )
