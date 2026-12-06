@@ -538,7 +538,7 @@ static void BeginSectionPanel(const char* id, const char* title, const char* des
         ImGui::PopStyleColor();
         ImGui::PopFont();
 
-        ImGui::Dummy(ImVec2(0, 2 * s_ui_scale));
+        // CursorScreenPos.y is already ItemRectMax.y + ItemSpacing.y (12px), matching top WindowPadding.y (12px).
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ImVec2 cur = ImGui::GetCursorScreenPos();
         float avail = ImGui::GetContentRegionAvail().x;
@@ -1158,11 +1158,11 @@ void LauncherUI::RenderPlayTab() {
         }
         if (LauncherFonts::Small) ImGui::PopFont();
 
-        ImGui::Dummy(ImVec2(0, 2 * scale_));
         ImVec2 cur = ImGui::GetCursorScreenPos();
+        cur.y -= 4.0f * scale_;
         float avail = ImGui::GetContentRegionAvail().x;
         dl->AddLine(cur, ImVec2(cur.x + avail, cur.y), IM_COL32(56, 56, 56, 255));
-        ImGui::Dummy(ImVec2(0, 6 * scale_));
+        ImGui::Dummy(ImVec2(0, 4 * scale_));
     }
 
     float avail_w = ImGui::GetContentRegionAvail().x;
