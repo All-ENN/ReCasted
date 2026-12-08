@@ -15,6 +15,7 @@
 #include "video_core/page_manager.h"
 #include "video_core/perf_stats.h"
 #include "video_core/renderer_vulkan/cp_stage_stream.h"
+#include "video_core/renderer_vulkan/vk_fsr3_pass.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/skipcache/skipcache.h"
@@ -774,6 +775,11 @@ private:
                                     u32& out_num_idx_reg, u32& out_idx_type_raw);
     AmdGpu::Buffer GetStageBufferSharp(const Shader::Info& stage, u32 buf_idx) const;
     const u8* GetStageBufferCpuPtr(u32 buf_idx);
+    u32 ReadStageRoBufferDwords(const Shader::Info& stage, u32 stage_buf_base, u32 ro_target_idx,
+                                std::span<u32> dst_words, VAddr* out_addr = nullptr,
+                                u32* out_size = nullptr);
+    void ObserveFsr3GraphicsStage(const Shader::Info& stage, u32 stage_buf_base);
+    bool TryExecuteFsr3Compute(const ComputePipeline& pipeline, u32 dim_x, u32 dim_y, u32 dim_z);
     void FrontDraw(bool is_indexed, u32 index_offset);
     void FrontDrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
                            u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
@@ -996,6 +1002,9 @@ private:
         std::array<u64, static_cast<size_t>(Scheduler::FlushReason::Count)> prev_reasons{};
     };
     std::array<WrFlushSlot, 4> perf_wr_flush_{};
+
+    std::unique_ptr<Fsr3::Fsr3Pass> fsr3_pass_;
+    Fsr3::PassConfig fsr3_config_{};
 
     // Kept last so worker is stopped & joined before caches/front_stream_buffer_ destroy.
     std::unique_ptr<CpStageStream> cp_stage_stream_;

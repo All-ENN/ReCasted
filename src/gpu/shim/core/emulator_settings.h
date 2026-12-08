@@ -84,6 +84,36 @@ public:
     bool IsDirectMemoryAccessEnabled() { static const auto value = Flag("RC_DIRECT_MEMORY_ACCESS", "BB_DIRECT_MEMORY_ACCESS", false); return value; }
     bool IsDumpShaders() { static const auto value = Flag("RC_DUMP_SHADERS", "BB_DUMP_SHADERS", false); return value; }
     bool IsFsrEnabled() { static const auto value = Flag("RC_FSR1", "BB_FSR1", false); return value; }
+    bool IsFsr3Enabled() { static const auto value = Flag("RC_FSR3", nullptr, false); return value; }
+    float GetFsr3Sharpness() {
+        static const auto value =
+            static_cast<float>(std::clamp(Number("RC_FSR3_SHARPNESS", nullptr, 50), 0L, 100L)) /
+            100.0f;
+        return value;
+    }
+    /// Returns: -1 = auto (FP32 on Intel, FP16 on AMD/NVIDIA), 0 = force FP32, 1 = force FP16.
+    int GetFsr3Fp16Mode() {
+        static const int value = []() {
+            const char* v = std::getenv("RC_FSR3_FP16");
+            if (!v || v[0] == '\0' || v[0] == 'a' || v[0] == 'A') return -1;
+            if (v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F') return 0;
+            if (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T') return 1;
+            return -1;
+        }();
+        return value;
+    }
+    /// Returns: 0 = luna (default), 1 = auto (SDK), 2 = off.
+    int GetFsr3ReactiveMode() {
+        static const int value = []() {
+            const char* v = std::getenv("RC_FSR3_REACTIVE");
+            if (!v || v[0] == '\0') return 0;
+            if (v[0] == 'a' || v[0] == 'A') return 1;
+            if (v[0] == 'o' || v[0] == 'O' || v[0] == '0' || v[0] == 'n' || v[0] == 'N') return 2;
+            return 0;
+        }();
+        return value;
+    }
+    bool IsFsr3DebugViewEnabled() { static const auto value = Flag("RC_FSR3_DEBUG_VIEW", nullptr, false); return value; }
     bool IsHdrAllowed() { static const auto value = Flag("RC_HDR", "BB_HDR", false); return value; }
     bool IsNullGPU() { static const auto value = Flag("RC_NULL_GPU", "BB_NULL_GPU", false); return value; }
     bool IsPatchShaders() { return false; }

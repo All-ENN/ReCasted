@@ -354,6 +354,19 @@ public:
         return image;
     }
 
+    /// Safely retrieves the image if the slot is still allocated and matches expected uid.
+    [[nodiscard]] Image* TryGetImage(ImageId id, u64 expected_uid) {
+        if (!id || !slot_images.IsAllocated(id)) {
+            return nullptr;
+        }
+        auto& image = slot_images[id];
+        if (image.image_uid != expected_uid || False(image.flags & ImageFlagBits::Registered)) {
+            return nullptr;
+        }
+        TouchImage(image);
+        return &image;
+    }
+
     // UpdateImage would take its no-op tier for this image right now. Reads the
     // slot directly so the LRU is not touched.
     [[nodiscard]] bool IsImageUpdateNoop(ImageId id, u64 now_tick) const noexcept {

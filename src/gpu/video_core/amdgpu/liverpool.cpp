@@ -859,6 +859,16 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
                 }
                 break;
             }
+            case PM4CmdNop::PayloadType::DebugSetMarker: {
+                if (guest_markers_enabled) {
+                    const size_t max_sz = static_cast<size_t>(nop->header.count.Value()) * 4;
+                    const char* str = reinterpret_cast<const char*>(&nop->data_block[1]);
+                    std::string_view label{str, max_sz};
+                    label = label.substr(0, label.find('\0'));
+                    rasterizer->ScopedMarkerInsert(label, true);
+                }
+                break;
+            }
             default:
                 break;
             }

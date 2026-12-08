@@ -58,11 +58,67 @@ add_host_shader(fault_buffer_process.comp fault_buffer_process_comp)
 add_host_shader(fs_tri.vert fs_tri_vert)
 add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
 add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
+add_host_shader(fsr3_reactive_luna.comp fsr3_reactive_luna_comp)
 add_host_shader(post_process.frag post_process_frag)
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
 endforeach()
+
+set(FFX_SDK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/fidelityfx-sdk/sdk)
+set(FFX_GPU_INC_DIR ${FFX_SDK_DIR}/include/FidelityFX/gpu)
+set(FFX_SHADER_SRC_DIR ${FFX_SDK_DIR}/src/backends/vk/shaders/fsr3upscaler)
+file(GLOB_RECURSE FFX_SHADER_DEPS CONFIGURE_DEPENDS ${FFX_GPU_INC_DIR}/*.h)
+
+function(add_fsr3_shader PASS_GLSL SHADER_NAME)
+    set(OUT ${SHADER_DIR}/${SHADER_NAME}.h)
+    string(TOUPPER ${SHADER_NAME} SYMBOL)
+    set(DEFINES ${ARGN})
+    list(TRANSFORM DEFINES PREPEND "-D")
+    add_custom_command(OUTPUT ${OUT}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
+        COMMAND ${GLSLANG_COMPILER} -S comp --target-env vulkan1.3 -Os
+            -o ${OUT} --vn ${SYMBOL}
+            -DFFX_GPU=1 -DFFX_GLSL=1
+            -DFFX_FSR3UPSCALER_OPTION_UPSAMPLE_SAMPLERS_USE_DATA_HALF=0
+            -DFFX_FSR3UPSCALER_OPTION_ACCUMULATE_SAMPLERS_USE_DATA_HALF=0
+            -DFFX_FSR3UPSCALER_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF=1
+            -DFFX_FSR3UPSCALER_OPTION_POSTPROCESSLOCKSTATUS_SAMPLERS_USE_DATA_HALF=0
+            -DFFX_FSR3UPSCALER_OPTION_UPSAMPLE_USE_LANCZOS_TYPE=2
+            -DFFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT=1
+            -DFFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS=1
+            -DFFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS=0
+            -DFFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH=1
+            -DFFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING=0
+            ${DEFINES}
+            -I${FFX_GPU_INC_DIR}
+            -I${FFX_SDK_DIR}/include
+            ${FFX_SHADER_SRC_DIR}/${PASS_GLSL}
+        COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${SHADER_SRC}/AddShaderHeaderInclude.cmake
+        DEPENDS ${FFX_SHADER_SRC_DIR}/${PASS_GLSL} ${FFX_SHADER_DEPS} VERBATIM)
+    set(SHADER_HEADERS ${SHADER_HEADERS} ${OUT} PARENT_SCOPE)
+endfunction()
+
+add_fsr3_shader(ffx_fsr3upscaler_prepare_inputs_pass.glsl ffx_fsr3_prepare_inputs_fp32_comp FFX_HALF=0)
+add_fsr3_shader(ffx_fsr3upscaler_luma_pyramid_pass.glsl ffx_fsr3_luma_pyramid_fp32_comp FFX_HALF=0)
+add_fsr3_shader(ffx_fsr3upscaler_shading_change_pyramid_pass.glsl ffx_fsr3_shading_change_pyramid_fp32_comp FFX_HALF=0)
+add_fsr3_shader(ffx_fsr3upscaler_luma_instability_pass.glsl ffx_fsr3_luma_instability_fp32_comp FFX_HALF=0)
+add_fsr3_shader(ffx_fsr3upscaler_debug_view_pass.glsl ffx_fsr3_debug_view_fp32_comp FFX_HALF=0)
+add_fsr3_shader(ffx_fsr3upscaler_rcas_pass.glsl ffx_fsr3_rcas_fp32_comp FFX_HALF=0)
+
+foreach(HALF IN ITEMS 0 1)
+    if (HALF EQUAL 0)
+        set(PFX fp32)
+    else()
+        set(PFX fp16)
+    endif()
+    add_fsr3_shader(ffx_fsr3upscaler_shading_change_pass.glsl ffx_fsr3_shading_change_${PFX}_comp FFX_HALF=${HALF})
+    add_fsr3_shader(ffx_fsr3upscaler_prepare_reactivity_pass.glsl ffx_fsr3_prepare_reactivity_${PFX}_comp FFX_HALF=${HALF})
+    add_fsr3_shader(ffx_fsr3upscaler_autogen_reactive_pass.glsl ffx_fsr3_autogen_reactive_${PFX}_comp FFX_HALF=${HALF})
+    add_fsr3_shader(ffx_fsr3upscaler_accumulate_pass.glsl ffx_fsr3_accumulate_${PFX}_lut0_comp FFX_HALF=${HALF} FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE=0)
+    add_fsr3_shader(ffx_fsr3upscaler_accumulate_pass.glsl ffx_fsr3_accumulate_${PFX}_lut1_comp FFX_HALF=${HALF} FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE=1)
+endforeach()
+
 add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS})
 
 file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/video_core/*.cpp)
@@ -116,6 +172,16 @@ else()
     set(RCGPU_KIND SHARED)
 endif()
 
+set(FFX_SOURCES
+    ${FFX_SDK_DIR}/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp
+    ${FFX_SDK_DIR}/src/shared/ffx_assert.cpp
+    ${FFX_SDK_DIR}/src/shared/ffx_message.cpp
+    ${FFX_SDK_DIR}/src/shared/ffx_object_management.cpp
+)
+set_source_files_properties(${FFX_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "-Wno-missing-field-initializers;-Wno-unknown-pragmas;-Wno-unused-variable;-Wno-sign-compare;-Wno-unused-function;-Wno-unused-but-set-variable;-Wno-missing-braces"
+)
+
 add_library(rcgpu ${RCGPU_KIND}
     ${VIDEO_CORE}
     ${RECOMPILER}
@@ -123,6 +189,7 @@ add_library(rcgpu ${RCGPU_KIND}
     ${SHIM_SOURCES}
     ${AVPLAYER}
     ${VIDEODEC_SOURCES}
+    ${FFX_SOURCES}
     core/libraries/gnmdriver/gnmdriver.cpp
     core/libraries/videoout/driver.cpp
     core/libraries/videoout/video_out.cpp
@@ -138,6 +205,9 @@ target_include_directories(rcgpu PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/imgui
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/stb
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs
+    ${FFX_SDK_DIR}/include
+    ${FFX_SDK_DIR}/src/shared
+    ${FFX_SDK_DIR}/src/components/fsr3upscaler
     ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${SHADER_INCLUDE}
     ${CMAKE_CURRENT_SOURCE_DIR}/externals/gcn/include

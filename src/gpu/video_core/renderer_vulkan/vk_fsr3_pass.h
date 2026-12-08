@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: Copyright 2026 ReCasted Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <chrono>
+#include <memory>
+#include <span>
+
+#include "common/types.h"
+#include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_fsr3_backend.h"
+#include "video_core/texture_cache/types.h"
+
+#include <FidelityFX/host/ffx_fsr3upscaler.h>
+
+namespace VideoCore {
+class TextureCache;
+}
+
+namespace Vulkan {
+class Instance;
+class Runtime;
+class Scheduler;
+} // namespace Vulkan
+
+namespace Vulkan::Fsr3 {
+
+inline constexpr u64 kHashDepthLinearize = 0x000000000dac375bULL;
+inline constexpr u64 kHashGenLinFloatDepth = 0x000000006809cccbULL;
+inline constexpr u64 kHashTaaApply = 0x000000004595ddd5ULL;
+inline constexpr u64 kHashTaaApplyUpsample = 0x00000000282474e9ULL;
+inline constexpr u64 kHashTaaSharpen = 0x0000000017f7e64aULL;
+
+enum class ReactiveMode : u8 {
+    Luna = 0,
+    Auto = 1,
+    Off = 2,
+};
+
+struct PassConfig {
+    bool enabled{false};
+    float sharpness{0.5f};
+    bool allow_fp16{false};
+    ReactiveMode reactive_mode{ReactiveMode::Luna};
+    bool debug_view{false};
+};
+
+struct BoundImageSlot {
+    VideoCore::ImageId image_id{};
+    vk::ImageView view{};
+    bool is_written{false};
+    u32 slot_index{0};
+};
+
+struct ComputePassInput {
+    u64 pgm_hash{0};
+    u32 dim_x{0};
+    u32 dim_y{0};
+    u32 dim_z{0};
+    std::span<const BoundImageSlot> images;
+    std::span<const u32> cb0_dwords;
+};
+
+/// Orchestrates FidelityFX FSR 3.1.4 + RCAS interception of Luna Engine's TAA passes.
+class Fsr3Pass {
+public:
+    Fsr3Pass(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
+             VideoCore::TextureCache& texture_cache);
+    ~Fsr3Pass();
+
+    Fsr3Pass(const Fsr3Pass&) = delete;
+    Fsr3Pass& operator=(const Fsr3Pass&) = delete;
+
+    /// Caches the hardware depth target (D32SfloatS8Uint) and near/far clip planes observed on
+    /// PS_DepthLinearize / PS_GenLinFloatDepth.
+    void ObserveDepthLinearize(VideoCore::ImageId depth_id, std::span<const u32> cb0_dwords);
+
+    /// Intercepts CS_TemporalAaApply / CS_TemporalAaApplyUpsample / CS_TemporalAaSharpen.
+    /// Returns true if FSR3/RCAS handled the dispatch (original CS should be skipped).
+    bool TryExecuteCompute(const ComputePassInput& input, const PassConfig& cfg);
+
+    /// Releases GPU resources cleanly before Vulkan device teardown.
+    void Shutdown();
+
+private:
+    bool EnsureContext(u32 max_render_w, u32 max_render_h, u32 max_upscale_w, u32 max_upscale_h,
+                       bool allow_fp16);
+    void DestroyContext();
+    bool HandleTaaApply(const ComputePassInput& input, const PassConfig& cfg);
+    bool HandleTaaSharpen(const ComputePassInput& input, const PassConfig& cfg);
+
+    const Instance& instance_;
+    Scheduler& scheduler_;
+    Runtime& runtime_;
+    VideoCore::TextureCache& texture_cache_;
+
+    std::unique_ptr<Backend> backend_;
+    FfxFsr3UpscalerContext fsr_ctx_{};
+    bool ctx_created_{false};
+    bool first_frame_after_create_{true};
+    bool ctx_allow_fp16_{false};
+    u32 ctx_max_render_w_{0};
+    u32 ctx_max_render_h_{0};
+    u32 ctx_max_upscale_w_{0};
+    u32 ctx_max_upscale_h_{0};
+
+    ManagedImage reactive_mask_tex_{};
+    ManagedImage dilated_depth_tex_{};
+    ManagedImage dilated_mv_tex_{};
+    ManagedImage reconstructed_depth_tex_{};
+
+    VideoCore::ImageId cached_depth_id_{};
+    u64 cached_depth_uid_{0};
+    VAddr cached_depth_addr_{0};
+    u32 cached_depth_size_{0};
+    float camera_near_{0.1f};
+    float camera_far_{3800.0f};
+    float camera_fov_y_rad_{1.04719755f};
+
+    std::chrono::steady_clock::time_point last_dispatch_time_{};
+    bool has_last_dispatch_time_{false};
+    bool unsupported_logged_{false};
+    bool depth_miss_logged_{false};
+    bool first_apply_logged_{false};
+    bool first_sharpen_logged_{false};
+};
+
+} // namespace Vulkan::Fsr3

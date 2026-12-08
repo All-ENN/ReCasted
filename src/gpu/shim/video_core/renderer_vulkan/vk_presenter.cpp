@@ -148,7 +148,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     }
 
     fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
-    fsr_settings.use_rcas = EmulatorSettings.IsRcasEnabled();
+    const bool has_explicit_rcas = std::getenv("RC_RCAS") || std::getenv("BB_RCAS");
+    fsr_settings.use_rcas = (EmulatorSettings.IsFsr3Enabled() && !has_explicit_rcas)
+                                ? false
+                                : EmulatorSettings.IsRcasEnabled();
     fsr_settings.rcas_attenuation =
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 

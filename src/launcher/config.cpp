@@ -218,6 +218,16 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("use_binary_patches")) cfg.graphics.use_binary_patches = g["use_binary_patches"].get<bool>();
             if (g.contains("disable_vblank")) cfg.graphics.disable_vblank = g["disable_vblank"].get<bool>();
             if (g.contains("fps_limit")) cfg.graphics.fps_limit = g["fps_limit"].get<int>();
+            if (g.contains("present_mode")) {
+                const std::string pm = g["present_mode"].get<std::string>();
+                if (pm == "Mailbox" || pm == "Fifo") {
+                    cfg.graphics.present_mode = pm;
+                }
+            }
+            if (g.contains("fsr3")) cfg.graphics.fsr3 = g["fsr3"].get<bool>();
+            if (g.contains("fsr3_sharpness")) {
+                cfg.graphics.fsr3_sharpness = std::clamp(g["fsr3_sharpness"].get<int>(), 0, 100);
+            }
             if (g.contains("vk_backend")) cfg.graphics.vk_backend = g["vk_backend"].get<bool>();
             if (g.contains("cp_async")) cfg.graphics.cp_async = g["cp_async"].get<bool>();
             if (g.contains("precompile_shaders")) cfg.graphics.precompile_shaders = g["precompile_shaders"].get<bool>();
@@ -317,6 +327,9 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"use_binary_patches", graphics.use_binary_patches},
             {"disable_vblank", graphics.disable_vblank},
             {"fps_limit", graphics.fps_limit},
+            {"present_mode", graphics.present_mode},
+            {"fsr3", graphics.fsr3},
+            {"fsr3_sharpness", graphics.fsr3_sharpness},
             {"vk_backend", graphics.vk_backend},
             {"cp_async", graphics.cp_async},
             {"precompile_shaders", graphics.precompile_shaders},
