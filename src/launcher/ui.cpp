@@ -1065,6 +1065,13 @@ bool LauncherUI::LaunchGame() {
         }
         process_manager_.AppendLog("[" + t + "] [Environment] RC_DMEM_MB=" + std::to_string(config_.graphics.direct_memory_gb * 1024) +
                                    " (" + std::to_string(config_.graphics.direct_memory_gb) + " GiB Direct Memory)");
+        if (config_.graphics.present_mode == "Fifo") {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_PRESENT_MODE=Fifo (Strict V-Sync)");
+        }
+        if (config_.graphics.fsr3) {
+            process_manager_.AppendLog("[" + t + "] [Environment] RC_FSR3=1 (FidelityFX FSR 3.1.4, RCAS Sharpness=" +
+                                       std::to_string(std::clamp(config_.graphics.fsr3_sharpness, 0, 100)) + "%)");
+        }
         if (config_.experimental.occlude_all) {
             process_manager_.AppendLog("[" + t + "] [Environment] RC_OCCLUDE_ALL=1 (Freeze occlusion counter / no flare wall-bleed)");
         }
@@ -1477,6 +1484,22 @@ void LauncherUI::RenderSettingsTab() {
         RenderSettingRowIntSlider("FPS Limit", "Frame rate limiter (RC_FPS_LIMIT). 0 = Uncapped",
                                   "##FpsLimit", &config_.graphics.fps_limit, 0, 240, " FPS", &changed);
 
+        // Column 2: Present Mode
+        ImGui::TableSetColumnIndex(1);
+        const char* present_modes[] = {
+            "Mailbox (Low-Latency V-Sync)",
+            "Fifo (Strict V-Sync)"
+        };
+        const char* present_values[] = { "Mailbox", "Fifo" };
+        int present_idx = (config_.graphics.present_mode == "Fifo") ? 1 : 0;
+        bool present_changed = false;
+        RenderSettingRowDropdown("Present Mode", "Vulkan swapchain presentation mode (RC_PRESENT_MODE)",
+                                 "##PresentMode", &present_idx, present_modes, 2, &present_changed);
+        if (present_changed) {
+            config_.graphics.present_mode = present_values[present_idx];
+            changed = true;
+        }
+
         ImGui::EndTable();
     }
     ImGui::PopStyleVar();
@@ -1494,6 +1517,58 @@ void LauncherUI::RenderSettingsTab() {
         "- When Internal Render Resolution matches Resolution Mode, the engine uses native TAA.\n"
         "- If Internal Resolution is higher than Resolution Mode, Luna Engine engages IGTI (temporal injection) as an upscaler.\n"
         "- At any Internal Resolution above 1080p with Neo Mode active, the engine automatically targets 4K and uses IGTI for reprojection."
+    );
+    ImGui::PopStyleColor();
+    if (LauncherFonts::Small) ImGui::PopFont();
+
+    EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 1.5. FIDELITYFX FSR Panel
+    BeginSectionPanel("Fsr3Panel", "FIDELITYFX FSR", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("Fsr3Grid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableNextRow(0, 0.0f);
+
+        // Column 1: Enable FSR 3.1.4
+        ImGui::TableSetColumnIndex(0);
+        RenderSettingRowCheckbox("FidelityFX FSR 3.1.4",
+                                 "Sets RC_FSR3=1. Replaces Luna TAA / IGTI pass with FSR 3.1.4 + RCAS",
+                                 "##Fsr3Enable", &config_.graphics.fsr3, nullptr, &changed);
+
+        // Column 2: RCAS Sharpness
+        ImGui::TableSetColumnIndex(1);
+        const bool fsr3_disabled = !config_.graphics.fsr3;
+        if (fsr3_disabled) {
+            ImGui::BeginDisabled();
+        }
+        RenderSettingRowIntSlider("RCAS Sharpness",
+                                  "Sharpening strength (RC_FSR3_SHARPNESS). 0% disables sharpening pass",
+                                  "##Fsr3Sharpness", &config_.graphics.fsr3_sharpness, 0, 100, "%", &changed);
+        if (fsr3_disabled) {
+            ImGui::EndDisabled();
+        }
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+
+    ImGui::Dummy(ImVec2(0, 4.0f * scale_));
+
+    if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
+    ImGui::TextUnformatted("NOTE: FidelityFX FSR 3.1.4 & RCAS Behavior");
+    ImGui::PopStyleColor();
+
+    ImGui::Dummy(ImVec2(0, 2.0f * scale_));
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
+    ImGui::TextWrapped("%s",
+        "- TAA / IGTI Replacement: Replaces Luna Engine's native TAA / IGTI pass and built-in sharpen filter. When Internal Render Resolution matches Resolution Mode, it acts as Native AA; when Internal Resolution is higher (or in PS4 Pro / Neo mode), it acts as a temporal upscaler.\n"
+        "- RCAS Sharpness (0-100%, Default 50%): Controls FidelityFX RCAS sharpening intensity (0% disables sharpening). When FSR 3.1.4 is enabled, the post-process swapchain RCAS filter (RC_RCAS) is bypassed automatically unless explicitly overridden.\n"
+        "- Compatibility: Requires Vulkan 1.3 storage image extended/formatless support and falls back safely to native TAA on unsupported GPUs. Uses FP32 by default on Intel GPUs for stability (overridable via RC_FSR3_FP16=1/0)."
     );
     ImGui::PopStyleColor();
     if (LauncherFonts::Small) ImGui::PopFont();
@@ -3648,6 +3723,23 @@ void LauncherUI::RenderManualEditTab() {
             : "Uncapped";
         std::string fps_lim_rule = "RC_FPS_LIMIT=" + std::to_string(config_.graphics.fps_limit > 0 ? config_.graphics.fps_limit : 0);
         Row("FPS Limit", fps_lim_val.c_str(), "Environment Variable", false, fps_lim_rule.c_str());
+
+        // 16b. Present Mode
+        const bool is_fifo = (config_.graphics.present_mode == "Fifo");
+        Row("Present Mode",
+            is_fifo ? "Fifo (Strict V-Sync)" : "Mailbox (Low-Latency V-Sync, Default)",
+            "Environment Variable", false,
+            is_fifo ? "RC_PRESENT_MODE=Fifo" : "(Default: Mailbox)");
+
+        // 16c. FidelityFX FSR 3.1.4
+        const int fsr3_sharp = std::clamp(config_.graphics.fsr3_sharpness, 0, 100);
+        std::string fsr3_val = config_.graphics.fsr3
+            ? ("Enabled (RCAS: " + std::to_string(fsr3_sharp) + "%)")
+            : "Disabled (Default Native TAA)";
+        std::string fsr3_rule = config_.graphics.fsr3
+            ? ("RC_FSR3=1, RC_FSR3_SHARPNESS=" + std::to_string(fsr3_sharp))
+            : "(Default disabled: 0)";
+        Row("FidelityFX FSR 3.1.4", fsr3_val.c_str(), "Environment Variable", false, fsr3_rule.c_str());
 
         // 17. Async Vulkan Backend
         Row("Async Vulkan Backend",

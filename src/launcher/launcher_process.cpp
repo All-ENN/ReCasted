@@ -96,6 +96,9 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     // Always pass RC_FPS_LIMIT ("0" when uncapped) so disabling the limiter overrides any
     // previous value inherited across launches or from the host shell.
     envs["RC_FPS_LIMIT"] = std::to_string(config.graphics.fps_limit > 0 ? config.graphics.fps_limit : 0);
+    envs["RC_PRESENT_MODE"] = (config.graphics.present_mode == "Fifo") ? "Fifo" : "Mailbox";
+    envs["RC_FSR3"] = config.graphics.fsr3 ? "1" : "0";
+    envs["RC_FSR3_SHARPNESS"] = std::to_string(std::clamp(config.graphics.fsr3_sharpness, 0, 100));
     envs["RC_VK_BACKEND"] = config.graphics.vk_backend ? "1" : "0";
     envs["RC_CP_ASYNC"] = config.graphics.cp_async ? "1" : "0";
     envs["RC_PRECOMPILE"] = config.graphics.precompile_shaders ? "1" : "0";
@@ -150,6 +153,16 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     if (config.graphics.fps_limit > 0) {
         overrides.push_back({"RC_FPS_LIMIT", std::to_string(config.graphics.fps_limit)});
+    }
+    if (config.graphics.present_mode == "Fifo") {
+        overrides.push_back({"RC_PRESENT_MODE", "Fifo"});
+    }
+    if (config.graphics.fsr3) {
+        overrides.push_back({"RC_FSR3", "1"});
+        const int sharp = std::clamp(config.graphics.fsr3_sharpness, 0, 100);
+        if (sharp != 50) {
+            overrides.push_back({"RC_FSR3_SHARPNESS", std::to_string(sharp)});
+        }
     }
     if (config.graphics.vk_backend) {
         overrides.push_back({"RC_VK_BACKEND", "1"});
@@ -510,6 +523,7 @@ bool ProcessManager::Launch(
         "RC_READBACKS", "RC_READBACK_LINEAR", "RC_READBACK_LINEAR_ASYNC",
         "RC_NEO_MODE", "RC_FULLSCREEN", "RC_WINDOW_WIDTH", "RC_WINDOW_HEIGHT",
         "RC_INTERNAL_WIDTH", "RC_INTERNAL_HEIGHT", "RC_VBLANK_HZ", "RC_FPS_LIMIT",
+        "RC_PRESENT_MODE", "RC_FSR3", "RC_FSR3_SHARPNESS",
         "RC_VK_BACKEND", "RC_CP_ASYNC",
         "RC_PRECOMPILE", "RC_ASYNC_SHADERS", "RC_PRECOMPILE_FORCE",
         "RC_OCCLUDE_ALL", "RC_RED_ZONE", "RC_MOUSE_LOOK", "RC_MOUSE_RAW", "RC_MOUSE_SENSITIVITY",
