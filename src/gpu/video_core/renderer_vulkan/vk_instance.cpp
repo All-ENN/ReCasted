@@ -905,6 +905,18 @@ bool Instance::IsFormatSupported(const vk::Format format,
     return (GetFormatFeatureFlags(format) & flags) == flags;
 }
 
+bool Instance::IsOptimalFormatSupported(const vk::Format format,
+                                        const vk::FormatFeatureFlags2 flags) const {
+    if (format == vk::Format::eUndefined) [[unlikely]] {
+        return true;
+    }
+    const auto it = format_properties.find(format);
+    if (it == format_properties.end()) {
+        return false;
+    }
+    return (it->second.optimalTilingFeatures & flags) == flags;
+}
+
 vk::Format Instance::GetSupportedFormat(const vk::Format format,
                                         const vk::FormatFeatureFlags2 flags) const {
     if (!IsFormatSupported(format, flags)) [[unlikely]] {

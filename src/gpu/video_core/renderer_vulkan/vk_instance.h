@@ -263,6 +263,11 @@ public:
         return features.shaderStorageImageWriteWithoutFormat;
     }
 
+    /// Returns true when extended storage image formats (r8, r16f, rg16f, r11f_g11f_b10f) are supported.
+    bool IsStorageImageExtendedFormatsSupported() const {
+        return features.shaderStorageImageExtendedFormats;
+    }
+
     /// Returns true if the GPU vendor/driver is Intel (used by FSR3 FP16 auto-selection).
     bool IsIntelGpu() const {
         return properties.vendorID == 0x8086u ||
@@ -273,6 +278,13 @@ public:
     /// Returns true if the subgroup size can be set to match guest subgroup size
     bool IsSubgroupSize64Supported() const {
         return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
+    }
+
+    /// Returns true if compute pipelines can legally request requiredSubgroupSize = 64.
+    bool IsComputeSubgroupSize64Supported() const {
+        return vk13_features.subgroupSizeControl &&
+               (vk13_props.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute) &&
+               vk13_props.minSubgroupSize <= 64u && vk13_props.maxSubgroupSize >= 64u;
     }
 
     /// Returns true when VK_KHR_workgroup_memory_explicit_layout is supported.
@@ -385,6 +397,23 @@ public:
 
     /// Returns the subgroup size of the selected physical device.
     u32 SubgroupSize() const {
+        return vk11_props.subgroupSize;
+    }
+
+    /// Returns the minimum supported subgroup size when subgroupSizeControl is available.
+    u32 MinSubgroupSize() const {
+        if (vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize > 0u) {
+            return vk13_props.minSubgroupSize;
+        }
+        return vk11_props.subgroupSize;
+    }
+
+    /// Returns the maximum supported subgroup size when subgroupSizeControl is available.
+    u32 MaxSubgroupSize() const {
+        if (vk13_features.subgroupSizeControl &&
+            vk13_props.maxSubgroupSize >= vk11_props.subgroupSize) {
+            return vk13_props.maxSubgroupSize;
+        }
         return vk11_props.subgroupSize;
     }
 
@@ -512,6 +541,10 @@ public:
 
     /// Determines if a format is supported for a set of feature flags.
     [[nodiscard]] bool IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const;
+
+    /// Determines if a format supports a set of feature flags under optimal image tiling.
+    [[nodiscard]] bool IsOptimalFormatSupported(vk::Format format,
+                                                vk::FormatFeatureFlags2 flags) const;
 
 private:
     /// Creates the logical device opportunistically enabling extensions

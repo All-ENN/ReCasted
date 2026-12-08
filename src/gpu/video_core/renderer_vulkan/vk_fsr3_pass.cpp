@@ -14,7 +14,6 @@
 
 #include "common/logging/log.h"
 #include "video_core/amdgpu/resource.h"
-#include "video_core/renderer_vulkan/vk_fsr3_diag.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -242,8 +241,6 @@ void Fsr3Pass::ObserveDepthLinearize(VideoCore::ImageId depth_id,
             cached_depth_uid_ = img.image_uid;
             cached_depth_addr_ = img.info.guest_address;
             cached_depth_size_ = img.info.guest_size;
-            Fsr3Diag::RecordTrace("Fsr3DepthObs", img.info.guest_address, img.info.size.width,
-                                  img.info.size.height, depth_id.index);
         }
     }
 
@@ -291,18 +288,13 @@ bool Fsr3Pass::TryExecuteCompute(const ComputePassInput& input, const PassConfig
         return 0;
     }();
     if ((bypass_mode == 1 && is_taa_apply) || (bypass_mode == 2 && is_taa_sharpen)) {
-        Fsr3Diag::RecordTrace("Fsr3EnvBypass", input.pgm_hash, static_cast<u32>(bypass_mode));
         return false;
     }
 
-    Fsr3Diag::RecordTrace(is_taa_apply ? "Fsr3TryApply" : "Fsr3TrySharpen", input.pgm_hash,
-                          input.dim_x, input.dim_y, input.dim_z);
-
-    if (!instance_.IsStorageImageWriteWithoutFormatSupported()) {
+    if (std::string reason; !CheckDeviceSupport(instance_, &reason)) {
         if (!unsupported_logged_) {
             unsupported_logged_ = true;
-            LOG_WARNING(Render_Vulkan,
-                        "FSR3 disabled: GPU lacks shaderStorageImageWriteWithoutFormat");
+            LOG_WARNING(Render_Vulkan, "FSR3 disabled (falling back to native TAA): {}", reason);
         }
         return false;
     }
@@ -566,12 +558,8 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
     if (err != FFX_OK) {
         LOG_ERROR(Render_Vulkan, "ffxFsr3UpscalerContextDispatch failed: {}",
                   static_cast<s32>(err));
-        Fsr3Diag::RecordTrace("Fsr3ApplyErr", static_cast<u64>(err));
         return false;
     }
-    Fsr3Diag::NotifyFsr3Dispatch();
-    Fsr3Diag::RecordTrace("Fsr3ApplyEnd", input.pgm_hash, clamped_render_w, clamped_upscale_w,
-                          static_cast<u32>(has_reactive));
     if (!first_apply_logged_) {
         first_apply_logged_ = true;
         VideoCore::Image* slot7_img = nullptr;
@@ -637,7 +625,6 @@ bool Fsr3Pass::HandleTaaSharpen(const ComputePassInput& input, const PassConfig&
     if (cfg.debug_view || cfg.sharpness <= 0.0f) {
         runtime_.CopyImage(&src_img, &dst_img);
         runtime_.FlushBarriers();
-        Fsr3Diag::RecordTrace("Fsr3SharpenCopy", input.pgm_hash, width, height);
         return true;
     }
 
@@ -653,7 +640,6 @@ bool Fsr3Pass::HandleTaaSharpen(const ComputePassInput& input, const PassConfig&
     const bool ok = backend_->DispatchStandaloneRcas(ext_src, ext_dst, width, height, cfg.sharpness);
     SyncImageState(src_img, ext_src);
     SyncImageState(dst_img, ext_dst);
-    Fsr3Diag::RecordTrace("Fsr3SharpenEnd", input.pgm_hash, width, height, ok ? 1u : 0u);
     if (ok && !first_sharpen_logged_) {
         first_sharpen_logged_ = true;
         LOG_INFO(Render_Vulkan, "FSR3 first RCAS Sharpen dispatched: {}x{} sharpness={:.2f}",

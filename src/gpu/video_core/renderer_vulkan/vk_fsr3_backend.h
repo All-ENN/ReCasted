@@ -6,6 +6,7 @@
 #include <array>
 #include <deque>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "common/types.h"
@@ -44,7 +45,7 @@ struct ManagedImage {
 };
 
 /// Lightweight Vulkan backend for FidelityFX FSR 3.1.4 built directly on Scheduler + VMA +
-/// VK_KHR_push_descriptor (no descriptor pools or external DLLs).
+/// DescriptorHeap.
 class Backend {
 public:
     Backend(const Instance& instance, Scheduler& scheduler, Runtime& runtime, bool allow_fp16);
@@ -93,6 +94,10 @@ private:
     std::unique_ptr<Impl> impl_;
     bool allow_fp16_{false};
 };
+
+/// Returns true if the Vulkan physical/logical device supports all features and image formats
+/// required by FSR 3.1.4 + RCAS; optionally populates out_reason on failure.
+[[nodiscard]] bool CheckDeviceSupport(const Instance& instance, std::string* out_reason = nullptr);
 
 /// Builds an FfxResource wrapping a caller-owned ExternalImageResource.
 [[nodiscard]] FfxResource MakeExternalFfxResource(ExternalImageResource* ext,

@@ -780,10 +780,6 @@ private:
                                 u32* out_size = nullptr);
     void ObserveFsr3GraphicsStage(const Shader::Info& stage, u32 stage_buf_base);
     bool TryExecuteFsr3Compute(const ComputePipeline& pipeline, u32 dim_x, u32 dim_y, u32 dim_z);
-    void TraceTargetComputeDispatch(const ComputePipeline& pipeline, u32 dim_x, u32 dim_y,
-                                    u32 dim_z);
-    void InspectFsr3Stage(const Shader::Info& stage, const Shader::PushData& push_data,
-                          u32 stage_buf_base, u32 stage_img_base, u32 push_buf_base);
     void FrontDraw(bool is_indexed, u32 index_offset);
     void FrontDrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
                            u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,

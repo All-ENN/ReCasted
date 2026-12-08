@@ -22,7 +22,6 @@
 #include "shader_recompiler/resource.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/host_shaders/fsr3_reactive_luna_comp.h"
-#include "video_core/renderer_vulkan/vk_fsr3_diag.h"
 #include "video_core/renderer_vulkan/vk_fsr3_shaders.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -94,14 +93,6 @@ std::string WideToAscii(const wchar_t* s) {
         out.push_back((ch >= 0x20 && ch < 0x7f) ? static_cast<char>(ch) : '?');
     }
     return out;
-}
-
-bool SyncEachJobEnabled() noexcept {
-    static const bool enabled = [] {
-        const char* v = std::getenv("RC_FSR3_SYNC");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
 }
 
 vk::Format ToVkFormat(FfxSurfaceFormat fmt) noexcept {
@@ -970,8 +961,8 @@ struct Backend::Impl {
         vk::PipelineLayout pipe_layout = device.createPipelineLayout(layout_ci).value;
 
         const vk::ShaderModule mod = CompileSPV(shader_info.spirv, device);
-        const bool want_wave64 =
-            instance.IsSubgroupSize64Supported() && (permutation_options & kPermForceWave64) != 0;
+        const bool want_wave64 = instance.IsComputeSubgroupSize64Supported() &&
+                                 (permutation_options & kPermForceWave64) != 0;
         const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci{
             .requiredSubgroupSize = 64,
         };
@@ -1386,8 +1377,11 @@ FfxErrorCode CallbackGetDeviceCapabilities(FfxInterface* iface, FfxDeviceCapabil
         return FFX_ERROR_INVALID_ARGUMENT;
     }
     const auto& inst = impl->instance;
-    const u32 min_lanes = inst.SubgroupSize();
-    const u32 max_lanes = inst.IsSubgroupSize64Supported() ? 64u : min_lanes;
+    const u32 min_lanes = inst.MinSubgroupSize();
+    u32 max_lanes = inst.MaxSubgroupSize();
+    if (max_lanes >= 64u && min_lanes < 64u && !inst.IsComputeSubgroupSize64Supported()) {
+        max_lanes = inst.SubgroupSize();
+    }
 
     *out_caps = {};
     out_caps->maximumSupportedShaderModel = FFX_SHADER_MODEL_6_6;
@@ -1561,32 +1555,8 @@ FfxErrorCode CallbackExecuteGpuJobs(FfxInterface* iface, FfxCommandList, FfxUInt
         return FFX_ERROR_INVALID_ARGUMENT;
     }
     ++impl->dispatch_counter;
-    const bool sync_jobs = SyncEachJobEnabled();
-    const bool log_jobs = Fsr3Diag::IsEnabled() && impl->dispatch_counter <= 3;
-    const size_t total = impl->jobs.size();
 
-    for (size_t idx = 0; idx < total; ++idx) {
-        const auto& job = impl->jobs[idx];
-        if (log_jobs) {
-            if (job.jobType == FFX_GPU_JOB_COMPUTE) {
-                auto* pipe = reinterpret_cast<const PipelineObject*>(job.computeJobDescriptor.pipeline.pipeline);
-                std::fprintf(stderr,
-                             "[FSR3-EXEC #%llu] job %zu/%zu COMPUTE '%s' (%s) dim=%ux%ux%u\n",
-                             static_cast<unsigned long long>(impl->dispatch_counter), idx + 1,
-                             total, pipe ? pipe->debug_name.c_str() : "null",
-                             WideToAscii(job.jobLabel).c_str(),
-                             job.computeJobDescriptor.dimensions[0],
-                             job.computeJobDescriptor.dimensions[1],
-                             job.computeJobDescriptor.dimensions[2]);
-                std::fflush(stderr);
-            } else if (job.jobType != FFX_GPU_JOB_DISCARD && job.jobType != FFX_GPU_JOB_BARRIER) {
-                std::fprintf(stderr, "[FSR3-EXEC #%llu] job %zu/%zu type=%u label='%s'\n",
-                             static_cast<unsigned long long>(impl->dispatch_counter), idx + 1,
-                             total, static_cast<u32>(job.jobType),
-                             WideToAscii(job.jobLabel).c_str());
-                std::fflush(stderr);
-            }
-        }
+    for (const auto& job : impl->jobs) {
         switch (job.jobType) {
         case FFX_GPU_JOB_CLEAR_FLOAT:
             impl->ExecuteClearJob(job.clearJobDescriptor);
@@ -1602,9 +1572,6 @@ FfxErrorCode CallbackExecuteGpuJobs(FfxInterface* iface, FfxCommandList, FfxUInt
             break;
         default:
             break;
-        }
-        if (sync_jobs && job.jobType != FFX_GPU_JOB_DISCARD && job.jobType != FFX_GPU_JOB_BARRIER) {
-            impl->scheduler.Finish();
         }
     }
     impl->jobs.clear();
@@ -1736,9 +1703,6 @@ bool Backend::DispatchLunaReactiveMask(ExternalImageResource& post_alpha_srv,
     impl_->BindAndPushCompute(impl_->reactive_pipeline, impl_->reactive_pipeline_layout,
                               impl_->reactive_set_layout, false, writes, &push_data);
     impl_->scheduler.Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
-    if (SyncEachJobEnabled()) {
-        impl_->scheduler.Finish();
-    }
     return true;
 }
 
@@ -1844,9 +1808,6 @@ bool Backend::DispatchStandaloneRcas(ExternalImageResource& input_srv,
 
     impl_->BindAndPushCompute(pipe->pipeline, pipe->layout, pipe->set_layout, true, writes);
     impl_->scheduler.Dispatch((width + 15u) / 16u, (height + 15u) / 16u, 1u);
-    if (SyncEachJobEnabled()) {
-        impl_->scheduler.Finish();
-    }
     return true;
 }
 
@@ -1979,6 +1940,53 @@ void Backend::DestroyManagedImage(ManagedImage& tex) {
             vmaDestroyImage(allocator, static_cast<VkImage>(image), alloc);
         }
     });
+}
+
+bool CheckDeviceSupport(const Instance& instance, std::string* out_reason) {
+    const auto fail = [&](std::string reason) {
+        if (out_reason) {
+            *out_reason = std::move(reason);
+        }
+        return false;
+    };
+
+    if (!instance.IsStorageImageWriteWithoutFormatSupported()) {
+        return fail("GPU lacks shaderStorageImageWriteWithoutFormat");
+    }
+    if (!instance.IsStorageImageExtendedFormatsSupported()) {
+        return fail("GPU lacks shaderStorageImageExtendedFormats");
+    }
+
+    using FF2 = vk::FormatFeatureFlagBits2;
+    static constexpr vk::FormatFeatureFlags2 kStorageSampled =
+        FF2::eSampledImage | FF2::eTransferSrc | FF2::eTransferDst | FF2::eStorageImage;
+    static constexpr vk::FormatFeatureFlags2 kRenderStorage = kStorageSampled | FF2::eColorAttachment;
+    static constexpr vk::FormatFeatureFlags2 kReadOnlyLut = FF2::eSampledImage | FF2::eTransferDst;
+
+    struct FormatReq {
+        vk::Format format;
+        vk::FormatFeatureFlags2 flags;
+    };
+    static constexpr std::array<FormatReq, 11> kRequiredFormats{{
+        {vk::Format::eR8Unorm, kRenderStorage},
+        {vk::Format::eR16Sfloat, kRenderStorage},
+        {vk::Format::eR16G16B16A16Sfloat, kRenderStorage},
+        {vk::Format::eR16G16Sfloat, kStorageSampled},
+        {vk::Format::eR32Sfloat, kStorageSampled},
+        {vk::Format::eR8G8B8A8Unorm, kStorageSampled},
+        {vk::Format::eR32G32B32A32Sfloat, kStorageSampled},
+        {vk::Format::eB10G11R11UfloatPack32, kStorageSampled},
+        {vk::Format::eR32Uint, kStorageSampled | FF2::eStorageImageAtomic},
+        {vk::Format::eR16Snorm, kReadOnlyLut},
+        {vk::Format::eR32G32Sfloat, kReadOnlyLut},
+    }};
+    for (const auto& req : kRequiredFormats) {
+        if (!instance.IsOptimalFormatSupported(req.format, req.flags)) {
+            return fail(
+                "unsupported optimal image format features for " + vk::to_string(req.format));
+        }
+    }
+    return true;
 }
 
 FfxResource MakeExternalFfxResource(ExternalImageResource* ext, FfxSurfaceFormat format, u32 width,
