@@ -10,6 +10,7 @@
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/buffer_cache/stream_copy_lane.h"
 #include "video_core/renderer_vulkan/vk_cmd_stream.h"
+#include "video_core/renderer_vulkan/vk_fsr3_diag.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/skipcache/skipcache.h"
@@ -813,11 +814,18 @@ void Scheduler::BackendSubmit(SubmitInfo& info, u64 signal_value, FlushReason re
     };
 
     ImGui::Core::TextureManager::Submit();
+    const u32 cmd_count = static_cast<u32>(cmd_buffers.size());
+    const bool post_sync = Fsr3Diag::ShouldPostFsr3Sync();
+    Fsr3Diag::RecordTrace("VkSubmitBeg", signal_value, static_cast<u32>(reason), cmd_count,
+                          post_sync ? 1u : 0u);
     const u64 sub_t0 = Common::FencedRDTSC();
     vk::Result submit_result{};
     {
         std::scoped_lock lk{submit_mutex};
         submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+        if (submit_result == vk::Result::eSuccess && post_sync) {
+            submit_result = instance.GetGraphicsQueue().waitIdle();
+        }
     }
     submit_cpu_ticks_.fetch_add(Common::FencedRDTSC() - sub_t0, std::memory_order_relaxed);
     submit_count_.fetch_add(1, std::memory_order_relaxed);
@@ -826,7 +834,13 @@ void Scheduler::BackendSubmit(SubmitInfo& info, u64 signal_value, FlushReason re
         ts_slots_[active_ts_slot_].tick = signal_value;
         active_ts_slot_ = -1;
     }
+    if (submit_result == vk::Result::eErrorDeviceLost) {
+        Fsr3Diag::DumpTraceRing(post_sync ? "BackendSubmit/waitIdle DeviceLost"
+                                          : "BackendSubmit DeviceLost");
+    }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+    Fsr3Diag::RecordTrace("VkSubmitEnd", signal_value, static_cast<u32>(submit_result),
+                          post_sync ? 1u : 0u);
 
     work_semaphore.Refresh();
     DrainTimestamps();
@@ -1083,6 +1097,13 @@ void Scheduler::UpdateBuffer(vk::Buffer dst, u64 offset, u32 size, const void* d
 
 void Scheduler::CopyBufferToImage(vk::Buffer src, vk::Image dst, vk::ImageLayout layout,
                                   std::span<const vk::BufferImageCopy> regions) {
+    if (Fsr3Diag::ShouldPostFsr3Sync()) [[unlikely]] {
+        const u32 w = regions.empty() ? 0u : regions[0].imageExtent.width;
+        const u32 h = regions.empty() ? 0u : regions[0].imageExtent.height;
+        Fsr3Diag::RecordTrace("SchedBufToImg",
+                              static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkImage>(dst))),
+                              static_cast<u32>(regions.size()), w, h);
+    }
     if (UseAsyncStream()) {
         cmd_stream_->PushCopyBufferToImage(src, dst, layout, regions);
     } else {
@@ -1103,6 +1124,13 @@ void Scheduler::CopyImageToBuffer(vk::Image src, vk::ImageLayout layout, vk::Buf
 
 void Scheduler::CopyImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                           vk::ImageLayout dst_layout, std::span<const vk::ImageCopy> regions) {
+    if (Fsr3Diag::ShouldPostFsr3Sync()) [[unlikely]] {
+        const u32 w = regions.empty() ? 0u : regions[0].extent.width;
+        const u32 h = regions.empty() ? 0u : regions[0].extent.height;
+        Fsr3Diag::RecordTrace("SchedCopyImg",
+                              static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkImage>(dst))),
+                              static_cast<u32>(regions.size()), w, h);
+    }
     if (UseAsyncStream()) {
         cmd_stream_->PushCopyImage(src, src_layout, dst, dst_layout, regions);
     } else {
@@ -1124,6 +1152,12 @@ void Scheduler::ResolveImage(vk::Image src, vk::ImageLayout src_layout, vk::Imag
 void Scheduler::ClearColorImage(vk::Image image, vk::ImageLayout layout,
                                 const vk::ClearColorValue& color,
                                 std::span<const vk::ImageSubresourceRange> ranges) {
+    if (Fsr3Diag::ShouldPostFsr3Sync()) [[unlikely]] {
+        Fsr3Diag::RecordTrace(
+            "SchedClrImg",
+            static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkImage>(image))),
+            static_cast<u32>(layout), static_cast<u32>(ranges.size()), 0u);
+    }
     if (UseAsyncStream()) {
         cmd_stream_->PushClearColorImage(image, layout, color, ranges);
     } else {

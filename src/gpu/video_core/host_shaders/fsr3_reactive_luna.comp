@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: Copyright 2026 ReCasted Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_post_alpha;       // Forward Target (B10G11R11)
+layout(set = 0, binding = 1) uniform texture2D u_post_opaque_luma; // Post Opaque Target (R16F YCoCg luma)
+layout(set = 0, binding = 2) uniform texture2D u_taa_mask;         // Temporal Aa Mask (RGBA8)
+layout(set = 0, binding = 3, r8) uniform writeonly image2D rw_reactive;
+
+layout(push_constant) uniform PushConstants {
+    ivec2 render_size;
+    float scale;
+    float threshold;
+    float max_reactive;
+    uint use_taa_mask;
+} pc;
+
+void main() {
+    const ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (pos.x >= pc.render_size.x || pos.y >= pc.render_size.y) {
+        return;
+    }
+
+    vec3 post_alpha = texelFetch(u_post_alpha, pos, 0).rgb;
+    if (any(isnan(post_alpha)) || any(isinf(post_alpha))) {
+        post_alpha = vec3(0.0);
+    } else {
+        post_alpha = max(post_alpha, vec3(0.0));
+    }
+
+    float luma_opaque = texelFetch(u_post_opaque_luma, pos, 0).r;
+    if (isnan(luma_opaque) || isinf(luma_opaque)) {
+        luma_opaque = 0.0;
+    } else {
+        luma_opaque = max(luma_opaque, 0.0);
+    }
+
+    // Matches Luna Engine shader 0x3aa5b111 (Temporal AA Capture Opaque): 0.25*R + 0.5*G + 0.25*B.
+    const float luma_alpha = 0.25 * post_alpha.r + 0.5 * post_alpha.g + 0.25 * post_alpha.b;
+
+    // Reinhard tone compression before differencing avoids over-reacting on HDR highlights
+    // while keeping dim translucent particles sensitive.
+    const float t_alpha = luma_alpha / (1.0 + luma_alpha);
+    const float t_opaque = luma_opaque / (1.0 + luma_opaque);
+    const float delta = abs(t_alpha - t_opaque);
+
+    float reactive = clamp((delta - pc.threshold) * pc.scale, 0.0, pc.max_reactive);
+
+    if (pc.use_taa_mask != 0u) {
+        const ivec2 mask_size = textureSize(u_taa_mask, 0);
+        const ivec2 mask_pos = clamp((pos * mask_size) / max(pc.render_size, ivec2(1)),
+                                     ivec2(0), max(mask_size - ivec2(1), ivec2(0)));
+        const vec4 mask = texelFetch(u_taa_mask, mask_pos, 0);
+        const float mask_max = max(max(mask.r, mask.g), max(mask.b, mask.a));
+        reactive = max(reactive, clamp(mask_max, 0.0, 1.0));
+    }
+
+    imageStore(rw_reactive, pos, vec4(reactive, 0.0, 0.0, 0.0));
+}

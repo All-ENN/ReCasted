@@ -21,6 +21,7 @@
 #include "video_core/buffer_cache/stream_copy_lane.h"
 #include "video_core/perf_stats.h"
 #include "video_core/veh_tracker.h"
+#include "video_core/renderer_vulkan/vk_fsr3_diag.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -830,9 +831,15 @@ void BufferCache::SubmitAsyncCopyJob(Readback& job) {
         .signalSemaphoreCount = 1u,
         .pSignalSemaphores = &rb_sema,
     };
+    Vulkan::Fsr3Diag::RecordTrace("AsyncCopyBeg", signal_tick, static_cast<u32>(job.wait_tick),
+                                  need_work_wait ? 1u : 0u, static_cast<u32>(job.copies.size()));
     const vk::Result submit_res = instance.GetAsyncCopyQueue().submit(submit_info, vk::Fence{});
+    if (submit_res == vk::Result::eErrorDeviceLost) {
+        Vulkan::Fsr3Diag::DumpTraceRing("SubmitAsyncCopyJob DeviceLost");
+    }
     ASSERT_MSG(submit_res != vk::Result::eErrorDeviceLost,
                "Device lost during async readback submit");
+    Vulkan::Fsr3Diag::RecordTrace("AsyncCopyEnd", signal_tick, static_cast<u32>(submit_res));
 }
 
 bool BufferCache::FinishReadback(const Readback& job) {

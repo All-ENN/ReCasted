@@ -23,6 +23,7 @@
 #include "video_core/buffer_cache/stream_copy_lane.h"
 #include "video_core/perf_stats.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vk_fsr3_diag.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 #ifdef _WIN32
@@ -834,7 +835,7 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
                 break;
             }
             case PM4CmdNop::PayloadType::DebugMarkerPush: {
-                if (guest_markers_enabled) {
+                if (guest_markers_enabled || Vulkan::Fsr3Diag::IsEnabled()) {
                     const auto marker_sz = nop->header.count.Value() * 2;
                     const std::string_view label{reinterpret_cast<const char*>(&nop->data_block[1]),
                                                  marker_sz};
@@ -843,7 +844,7 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
                 break;
             }
             case PM4CmdNop::PayloadType::DebugColorMarkerPush: {
-                if (guest_markers_enabled) {
+                if (guest_markers_enabled || Vulkan::Fsr3Diag::IsEnabled()) {
                     const auto marker_sz = nop->header.count.Value() * 2;
                     const std::string_view label{reinterpret_cast<const char*>(&nop->data_block[1]),
                                                  marker_sz};
@@ -854,8 +855,18 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
                 break;
             }
             case PM4CmdNop::PayloadType::DebugMarkerPop: {
-                if (guest_markers_enabled) {
+                if (guest_markers_enabled || Vulkan::Fsr3Diag::IsEnabled()) {
                     rasterizer->ScopeMarkerEnd(true);
+                }
+                break;
+            }
+            case PM4CmdNop::PayloadType::DebugSetMarker: {
+                if (guest_markers_enabled || Vulkan::Fsr3Diag::IsEnabled()) {
+                    const size_t max_sz = static_cast<size_t>(nop->header.count.Value()) * 4;
+                    const char* str = reinterpret_cast<const char*>(&nop->data_block[1]);
+                    std::string_view label{str, max_sz};
+                    label = label.substr(0, label.find('\0'));
+                    rasterizer->ScopedMarkerInsert(label, true);
                 }
                 break;
             }

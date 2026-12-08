@@ -258,6 +258,18 @@ public:
         return vk12_features.shaderSharedInt64Atomics;
     }
 
+    /// Returns true when formatless storage image writes are supported (required for FSR3 output UAV).
+    bool IsStorageImageWriteWithoutFormatSupported() const {
+        return features.shaderStorageImageWriteWithoutFormat;
+    }
+
+    /// Returns true if the GPU vendor/driver is Intel (used by FSR3 FP16 auto-selection).
+    bool IsIntelGpu() const {
+        return properties.vendorID == 0x8086u ||
+               driver_id == vk::DriverId::eIntelProprietaryWindows ||
+               driver_id == vk::DriverId::eIntelOpenSourceMESA;
+    }
+
     /// Returns true if the subgroup size can be set to match guest subgroup size
     bool IsSubgroupSize64Supported() const {
         return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;

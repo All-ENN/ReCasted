@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "video_core/perf_stats.h"
+#include "video_core/renderer_vulkan/vk_fsr3_diag.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -299,6 +300,10 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
                               : Vulkan::Scheduler::kInvalidProfZone;
     scheduler.Dispatch(dim_x, 1, 1);
     scheduler.ProfCloseZone(prof_zone);
+    if (Vulkan::Fsr3Diag::ShouldPostFsr3Sync()) [[unlikely]] {
+        Vulkan::Fsr3Diag::RecordTrace("DetileDisp", info.guest_address, dim_x,
+                                      info.size.width, info.size.height);
+    }
     g_perf_stats.detile_cnt.fetch_add(1, std::memory_order_relaxed);
 
     runtime.AccessBuffer(staging.buffer, staging.offset, resident_size,

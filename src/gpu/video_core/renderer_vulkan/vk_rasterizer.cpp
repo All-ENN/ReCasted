@@ -29,6 +29,8 @@
 #include "video_core/perf_stats.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_cmd_stream.h"
+#include "video_core/renderer_vulkan/vk_fsr3_diag.h"
+#include "video_core/renderer_vulkan/vk_fsr3_pass.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -262,10 +264,29 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             },
             this);
     }
+    fsr3_config_.enabled = EmulatorSettings.IsFsr3Enabled();
+    if (fsr3_config_.enabled) {
+        fsr3_config_.sharpness = EmulatorSettings.GetFsr3Sharpness();
+        const int fp16_mode = EmulatorSettings.GetFsr3Fp16Mode();
+        fsr3_config_.allow_fp16 = (fp16_mode < 0) ? !instance.IsIntelGpu() : (fp16_mode > 0);
+        const int reactive_mode = std::clamp(EmulatorSettings.GetFsr3ReactiveMode(), 0, 2);
+        fsr3_config_.reactive_mode = static_cast<Fsr3::ReactiveMode>(reactive_mode);
+        fsr3_config_.debug_view = EmulatorSettings.IsFsr3DebugViewEnabled();
+        fsr3_pass_ = std::make_unique<Fsr3::Fsr3Pass>(instance, scheduler, runtime, texture_cache);
+        LOG_INFO(
+            Render_Vulkan,
+            "FSR 3.1.4 enabled (sharpness={:.2f}, fp16={}, reactive={}, debug_view={}, intel={})",
+            fsr3_config_.sharpness, fsr3_config_.allow_fp16, reactive_mode,
+            fsr3_config_.debug_view, instance.IsIntelGpu());
+    }
 }
 
 Rasterizer::~Rasterizer() {
     cp_stage_stream_.reset();
+    if (fsr3_pass_) {
+        fsr3_pass_->Shutdown();
+        fsr3_pass_.reset();
+    }
     VideoCore::StreamCopyLane::Instance().Shutdown();
 }
 
@@ -776,6 +797,15 @@ static u64 RenderPassTagHash(const Pipeline* pipeline) {
     return 0;
 }
 
+static void TraceGpuOpAfterReset(Scheduler& sched, const char* tag, u64 hash, u32 a0, u32 a1,
+                                 u32 a2) {
+    Fsr3Diag::RecordTrace(tag, hash, a0, a1, a2);
+    if (Fsr3Diag::ShouldPostFsr3Sync()) [[unlikely]] {
+        sched.Finish();
+        Fsr3Diag::RecordTrace("PostSyncOk", hash, a0, a1, a2);
+    }
+}
+
 struct ScopedCpBucket {
     bool active;
     u64& out;
@@ -947,6 +977,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     DebugState.IncDrawCall();
 
     ResetBindings(false);
+    TraceGpuOpAfterReset(scheduler, is_indexed ? "GfxDrawIdx" : "GfxDraw",
+                         RenderPassTagHash(pipeline), regs.num_indices,
+                         regs.num_instances.NumInstances(), first_index);
     if (flush_draw_interval_ != 0) {
         MaybeIntervalFlush(false);
     }
@@ -1152,6 +1185,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     DebugState.IncDrawCall();
 
     ResetBindings(false);
+    TraceGpuOpAfterReset(scheduler, is_indexed ? "GfxIndIdx" : "GfxInd",
+                         RenderPassTagHash(pipeline), max_count, stride,
+                         count_address != 0 ? 1u : 0u);
 }
 
 void Rasterizer::DispatchDirect() {
@@ -1199,6 +1235,17 @@ void Rasterizer::DispatchDirect() {
     }
 
     scheduler.EndRendering();
+    if (TryExecuteFsr3Compute(*pipeline, cs_program.dim_x, cs_program.dim_y, cs_program.dim_z)) {
+        last_bound_pipeline_ = {};
+        DebugState.IncDispatch();
+        ResetBindings(true);
+        FlushAfterComputeDispatch(true);
+        if (cp_prof) [[unlikely]] {
+            cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
+        }
+        return;
+    }
+    TraceTargetComputeDispatch(*pipeline, cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
     pipeline->BindResources({bind_writes_, bind_write_n_}, push_data, bind_buffer_n_,
                             bind_image_n_);
 
@@ -1212,6 +1259,8 @@ void Rasterizer::DispatchDirect() {
     DebugState.IncDispatch();
 
     ResetBindings(true);
+    TraceGpuOpAfterReset(scheduler, "CsDispDir", cs.pgm_hash, cs_program.dim_x, cs_program.dim_y,
+                         cs_program.dim_z);
     FlushAfterComputeDispatch(true);
     if (cp_prof) [[unlikely]] {
         cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
@@ -1275,6 +1324,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
+    TraceGpuOpAfterReset(scheduler, "CsIndDir", cs.pgm_hash, 0u, 0u, 0u);
     FlushAfterComputeDispatch(false);
     if (cp_prof) [[unlikely]] {
         cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
@@ -2010,6 +2060,7 @@ void Rasterizer::OnSubmit() {
         cp_stage_stream_->CommitPacket(true);
         return;
     }
+    Fsr3Diag::OnFrameBoundary(DebugState.GetFrameNum());
     skipcache.OnSubmit(DebugState.GetFrameNum(), DebugState.IsGuestThreadsPaused());
     buffer_cache.TickFrame();
     texture_cache.ProcessDownloadImages();
@@ -2574,10 +2625,24 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     } else {
         push_data = MakeUserData(CacheRegs());
     }
+    const bool fsr3_diag = Fsr3Diag::IsEnabled();
+    const bool fsr3_active = static_cast<bool>(fsr3_pass_);
     for (const auto* stage : pipeline->GetStages()) {
         if (!stage) {
             continue;
         }
+        const bool inspect_stage = fsr3_diag && Fsr3Diag::ShouldInspectStage(stage->pgm_hash);
+        const bool observe_fsr3_gfx =
+            fsr3_active && !pipeline->IsCompute() &&
+            (stage->pgm_hash == Fsr3::kHashDepthLinearize ||
+             stage->pgm_hash == Fsr3::kHashGenLinFloatDepth);
+        const u32 diag_buf_base =
+            ((inspect_stage || observe_fsr3_gfx) && active_stage_view_)
+                ? active_stage_view_->stage_buf_base
+                : 0;
+        const u32 diag_img_base =
+            (inspect_stage && active_stage_view_) ? active_stage_view_->stage_img_base : 0;
+        const u32 diag_push_buf_base = inspect_stage ? binding.buffer : 0;
         // A stage's buffers and its samplers each collapse into one write; the
         // image loop still emits one per descriptor array.
         const u64 t0 = cp_prof ? Common::FencedRDTSC() : 0;
@@ -2592,6 +2657,12 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             br_sub_ticks += bb_dt + bt_dt;
         } else {
             BindTextures(*stage, binding);
+        }
+        if (observe_fsr3_gfx) [[unlikely]] {
+            ObserveFsr3GraphicsStage(*stage, diag_buf_base);
+        }
+        if (inspect_stage) [[unlikely]] {
+            InspectFsr3Stage(*stage, push_data, diag_buf_base, diag_img_base, diag_push_buf_base);
         }
         uses_dma |= stage->uses_dma;
     }
@@ -6098,6 +6169,380 @@ const u8* Rasterizer::GetStageBufferCpuPtr(u32 buf_idx) {
     return nullptr;
 }
 
+u32 Rasterizer::ReadStageRoBufferDwords(const Shader::Info& stage, u32 stage_buf_base,
+                                        u32 ro_target_idx, std::span<u32> dst_words,
+                                        VAddr* out_addr, u32* out_size) {
+    u32 ro_idx = 0;
+    for (u32 bi = 0; bi < stage.buffers.size(); ++bi) {
+        const auto& bdesc = stage.buffers[bi];
+        if (bdesc.IsSpecial() || bdesc.is_written) {
+            continue;
+        }
+        if (ro_idx++ != ro_target_idx) {
+            continue;
+        }
+
+        VAddr addr = 0;
+        u32 size = 0;
+        const u8* cpu_src = nullptr;
+        if (active_stage_view_) {
+            const auto& pre = active_stage_view_->buf_slots[stage_buf_base + bi];
+            addr = pre.address;
+            size = pre.size;
+            if (pre.kind == CpPreBufferSlot::Kind::PreCopied && front_stream_buffer_ &&
+                !buffer_cache.IsRegionGpuModified(pre.address, pre.size)) {
+                cpu_src = front_stream_buffer_->mapped_data.data() + pre.front_offset;
+            }
+        } else {
+            const auto vsharp = bdesc.GetSharp(stage);
+            addr = vsharp.base_address;
+            size = static_cast<u32>(std::min<u64>(vsharp.GetSize(), UINT32_MAX));
+        }
+
+        if (out_addr) {
+            *out_addr = addr;
+        }
+        if (out_size) {
+            *out_size = size;
+        }
+        if (size < 4 || dst_words.empty()) {
+            return 0;
+        }
+
+        const u32 copy_bytes = std::min<u32>(size, static_cast<u32>(dst_words.size() * sizeof(u32)));
+        u32 actual = 0;
+        if (cpu_src != nullptr) {
+            std::memcpy(dst_words.data(), cpu_src, copy_bytes);
+            actual = copy_bytes;
+        } else if (addr != 0 && memory->IsValidGpuMapping(addr, copy_bytes)) {
+            actual = static_cast<u32>(memory->ClampRangeSize(addr, copy_bytes));
+            if (actual >= 4) {
+                memory->CopySparseMemory(addr, reinterpret_cast<u8*>(dst_words.data()), actual);
+            }
+        }
+        return actual / sizeof(u32);
+    }
+    return 0;
+}
+
+void Rasterizer::ObserveFsr3GraphicsStage(const Shader::Info& stage, u32 stage_buf_base) {
+    if (!fsr3_pass_) {
+        return;
+    }
+    const VideoCore::ImageId depth_id =
+        (image_bindings.n > 0) ? image_bindings.slots[0].image_id : VideoCore::ImageId{};
+    std::array<u32, 128> cb0_dwords{};
+    const u32 dw = ReadStageRoBufferDwords(stage, stage_buf_base, 0, cb0_dwords);
+    fsr3_pass_->ObserveDepthLinearize(depth_id, std::span{cb0_dwords.data(), dw});
+}
+
+bool Rasterizer::TryExecuteFsr3Compute(const ComputePipeline& pipeline, u32 dim_x, u32 dim_y,
+                                       u32 dim_z) {
+    if (!fsr3_pass_) {
+        return false;
+    }
+    const auto& cs = pipeline.GetStage(Shader::SwStage::Compute);
+    if (cs.pgm_hash != Fsr3::kHashTaaApply && cs.pgm_hash != Fsr3::kHashTaaApplyUpsample &&
+        cs.pgm_hash != Fsr3::kHashTaaSharpen) {
+        return false;
+    }
+
+    std::array<Fsr3::BoundImageSlot, 16> img_slots{};
+    u32 img_count = 0;
+    u32 bind_flat_idx = 0;
+    AmdGpu::Image tsharp_scratch{};
+    for (u32 img_i = 0; img_i < cs.images.size(); ++img_i) {
+        const auto& image_desc = cs.images[img_i];
+        if (active_stage_view_) {
+            std::memcpy(&tsharp_scratch, &active_stage_view_->img_slots[img_i].tsharp_raw,
+                        sizeof(tsharp_scratch));
+        }
+        const AmdGpu::Image& tsharp =
+            active_stage_view_ ? tsharp_scratch : image_desc.GetSharpRef(cs, tsharp_scratch);
+        const u32 num_bindings = image_desc.NumBindings(tsharp);
+        if (img_count < img_slots.size() && bind_flat_idx < image_bindings.n &&
+            bind_flat_idx < image_infos.size()) {
+            img_slots[img_count++] = Fsr3::BoundImageSlot{
+                .image_id = image_bindings.slots[bind_flat_idx].image_id,
+                .view = image_infos[bind_flat_idx].imageView,
+                .is_written = image_desc.is_written,
+                .slot_index = img_i,
+            };
+        }
+        bind_flat_idx += num_bindings;
+    }
+
+    std::array<u32, 64> cb0_dwords{};
+    const u32 cb0_count =
+        (cs.pgm_hash == Fsr3::kHashTaaSharpen) ? 0u : ReadStageRoBufferDwords(cs, 0, 0, cb0_dwords);
+
+    const Fsr3::ComputePassInput input{
+        .pgm_hash = cs.pgm_hash,
+        .dim_x = dim_x,
+        .dim_y = dim_y,
+        .dim_z = dim_z,
+        .images = std::span{img_slots.data(), img_count},
+        .cb0_dwords = std::span{cb0_dwords.data(), cb0_count},
+    };
+    return fsr3_pass_->TryExecuteCompute(input, fsr3_config_);
+}
+
+void Rasterizer::TraceTargetComputeDispatch(const ComputePipeline& pipeline, u32 dim_x, u32 dim_y,
+                                            u32 dim_z) {
+    if (!Fsr3Diag::SyncModeEnabled() && !Fsr3Diag::IsEnabled() &&
+        Fsr3Diag::CurrentFsr3Dispatch() == 0) {
+        return;
+    }
+    const auto& cs = pipeline.GetStage(Shader::SwStage::Compute);
+    if (cs.pgm_hash != 0xf1e65a1dULL) {
+        return;
+    }
+    static u64 f1e6_seq = 0;
+    ++f1e6_seq;
+    const bool verbose = Fsr3Diag::IsEnabled();
+    if (verbose) {
+        std::fprintf(stderr,
+                     "[F1E6 #%llu] dim=(%u,%u,%u) fsr3_disp=%llu push_desc=%d plan_hit=%d "
+                     "writes=%u bufs=%zu imgs=%zu pipe=0x%llx\n",
+                     static_cast<unsigned long long>(f1e6_seq), dim_x, dim_y, dim_z,
+                     static_cast<unsigned long long>(Fsr3Diag::CurrentFsr3Dispatch()),
+                     pipeline.UsesPushDescriptors() ? 1 : 0, plan_hit_ ? 1 : 0, bind_write_n_,
+                     cs.buffers.size(), cs.images.size(),
+                     static_cast<unsigned long long>(
+                         reinterpret_cast<uintptr_t>(static_cast<VkPipeline>(pipeline.Handle()))));
+    }
+
+    u32 bind_flat_idx = 0;
+    u64 uid_pair = 0;
+    AmdGpu::Image tsharp_scratch{};
+    for (u32 img_i = 0; img_i < cs.images.size(); ++img_i) {
+        const auto& image_desc = cs.images[img_i];
+        if (active_stage_view_ && img_i < active_stage_view_->num_img_slots) {
+            std::memcpy(&tsharp_scratch, &active_stage_view_->img_slots[img_i].tsharp_raw,
+                        sizeof(tsharp_scratch));
+        }
+        const AmdGpu::Image& tsharp =
+            (active_stage_view_ && img_i < active_stage_view_->num_img_slots)
+                ? tsharp_scratch
+                : image_desc.GetSharpRef(cs, tsharp_scratch);
+        const u32 num_bindings = image_desc.NumBindings(tsharp);
+        VideoCore::ImageId img_id{};
+        vk::ImageView vk_view{};
+        vk::ImageLayout bound_layout{vk::ImageLayout::eUndefined};
+        if (bind_flat_idx < image_bindings.n && bind_flat_idx < image_infos.size()) {
+            img_id = image_bindings.slots[bind_flat_idx].image_id;
+            vk_view = image_infos[bind_flat_idx].imageView;
+            bound_layout = image_infos[bind_flat_idx].imageLayout;
+        }
+        const VideoCore::Image* img = img_id ? &texture_cache.GetImage(img_id) : nullptr;
+        const bool reg = img && True(img->flags & VideoCore::ImageFlagBits::Registered);
+        const auto* backing = img ? img->backing : nullptr;
+        const vk::Image vk_img = backing ? img->GetImage() : vk::Image{};
+        const vk::ImageLayout backing_layout =
+            backing ? backing->state.layout : vk::ImageLayout::eUndefined;
+        if (img_i < 2 && img) {
+            uid_pair |= (static_cast<u64>(img->image_uid & 0xffffu) << (img_i * 16));
+        }
+
+        Fsr3Diag::RecordTrace("F1e6TSharp", tsharp.Address(),
+                              static_cast<u32>(tsharp.width + 1),
+                              static_cast<u32>(tsharp.height + 1),
+                              (static_cast<u32>(tsharp.GetDataFmt()) << 8) |
+                                  static_cast<u32>(tsharp.GetNumberFmt()));
+        Fsr3Diag::RecordTrace("F1e6Img", img ? img->info.guest_address : 0ULL, img_id.index,
+                              static_cast<u32>(backing_layout),
+                              (image_desc.is_written ? 1u : 0u) | (reg ? 2u : 0u));
+        Fsr3Diag::RecordTrace(
+            "F1e6Vk",
+            static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkImageView>(vk_view))),
+            img ? img->info.size.width : 0u, img ? img->info.size.height : 0u,
+            static_cast<u32>(bound_layout));
+
+        if (verbose) {
+            std::fprintf(
+                stderr,
+                "  img[%u] wr=%d flat=%u cnt=%u t#=0x%llx (%ux%u pitch=%u df=%u nf=%u) "
+                "id=%u reg=%d uid=%llu img=0x%llx view=0x%llx size=%ux%u fmt=%d "
+                "b_layout=%d bound_layout=%d\n",
+                img_i, image_desc.is_written ? 1 : 0, bind_flat_idx, num_bindings,
+                static_cast<unsigned long long>(tsharp.Address()),
+                static_cast<u32>(tsharp.width + 1), static_cast<u32>(tsharp.height + 1),
+                tsharp.Pitch(), static_cast<u32>(tsharp.GetDataFmt()),
+                static_cast<u32>(tsharp.GetNumberFmt()), img_id.index, reg ? 1 : 0,
+                static_cast<unsigned long long>(img ? img->image_uid : 0ULL),
+                static_cast<unsigned long long>(
+                    reinterpret_cast<uintptr_t>(static_cast<VkImage>(vk_img))),
+                static_cast<unsigned long long>(
+                    reinterpret_cast<uintptr_t>(static_cast<VkImageView>(vk_view))),
+                img ? img->info.size.width : 0u, img ? img->info.size.height : 0u,
+                img ? static_cast<int>(img->info.pixel_format) : -1,
+                static_cast<int>(backing_layout), static_cast<int>(bound_layout));
+        }
+        bind_flat_idx += num_bindings;
+    }
+    Fsr3Diag::RecordTrace(
+        "F1e6Meta",
+        static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkPipeline>(pipeline.Handle()))),
+        static_cast<u32>(f1e6_seq),
+        (pipeline.UsesPushDescriptors() ? 1u : 0u) | (plan_hit_ ? 2u : 0u) | (bind_write_n_ << 8),
+        static_cast<u32>(uid_pair));
+    if (Fsr3Diag::ShouldPostFsr3Sync()) {
+        scheduler.Finish();
+        Fsr3Diag::RecordTrace("F1e6PreSyncOk", cs.pgm_hash, static_cast<u32>(f1e6_seq), dim_x,
+                              dim_y);
+    }
+    if (verbose) {
+        std::fflush(stderr);
+    }
+}
+
+void Rasterizer::InspectFsr3Stage(const Shader::Info& stage, const Shader::PushData& push_data,
+                                  u32 stage_buf_base, u32 stage_img_base, u32 push_buf_base) {
+    Fsr3Diag::StageSnapshot snap{};
+    snap.frame_num = DebugState.GetFrameNum();
+    snap.pgm_hash = stage.pgm_hash;
+    snap.is_compute = stage.sw_stage == Shader::SwStage::Compute;
+    if (snap.is_compute) {
+        const auto& cs_pgm = ActiveCsRegs();
+        snap.dim_x = cs_pgm.dim_x;
+        snap.dim_y = cs_pgm.dim_y;
+        snap.dim_z = cs_pgm.dim_z;
+        snap.threads_x = cs_pgm.num_thread_x.full;
+        snap.threads_y = cs_pgm.num_thread_y.full;
+        snap.threads_z = cs_pgm.num_thread_z.full;
+    }
+
+    const auto fill_img = [&](VideoCore::ImageId id, Fsr3Diag::ImageSlotReport& out) {
+        if (!id) {
+            return;
+        }
+        const auto& img = texture_cache.GetImage(id);
+        out.valid = true;
+        out.is_depth = img.info.props.is_depth != 0;
+        out.guest_address = img.info.guest_address;
+        out.vk_format = img.info.pixel_format;
+        out.width = img.info.size.width;
+        out.height = img.info.size.height;
+        out.samples = img.info.num_samples;
+        if (img.backing) {
+            out.layout = img.backing->state.layout;
+            out.vk_image = reinterpret_cast<uintptr_t>(static_cast<VkImage>(img.GetImage()));
+        }
+    };
+
+    if (!snap.is_compute) {
+        if (cb_descs[0].image_id) {
+            snap.rt0.slot_index = 0;
+            fill_img(cb_descs[0].image_id, snap.rt0);
+        }
+        if (cb_descs[1].image_id) {
+            snap.rt1.slot_index = 1;
+            fill_img(cb_descs[1].image_id, snap.rt1);
+        }
+        if (db_desc.image_id) {
+            snap.db.slot_index = 0;
+            fill_img(db_desc.image_id, snap.db);
+        }
+    }
+
+    u32 bind_flat_idx = 0;
+    AmdGpu::Image tsharp_scratch{};
+    for (u32 img_i = 0; img_i < stage.images.size(); ++img_i) {
+        const auto& image_desc = stage.images[img_i];
+        if (active_stage_view_) {
+            std::memcpy(&tsharp_scratch,
+                        &active_stage_view_->img_slots[stage_img_base + img_i].tsharp_raw,
+                        sizeof(tsharp_scratch));
+        }
+        const AmdGpu::Image& tsharp =
+            active_stage_view_ ? tsharp_scratch : image_desc.GetSharpRef(stage, tsharp_scratch);
+        const u32 num_bindings = image_desc.NumBindings(tsharp);
+        if (snap.num_images < snap.images.size() && bind_flat_idx < image_bindings.n) {
+            const auto& slot = image_bindings.slots[bind_flat_idx];
+            auto& out = snap.images[snap.num_images++];
+            out.slot_index = img_i;
+            out.is_storage = image_desc.is_written ||
+                             (slot.desc.type == VideoCore::TextureCache::BindingType::Storage);
+            out.is_written = image_desc.is_written;
+            out.tsharp_w = static_cast<u32>(tsharp.width) + 1u;
+            out.tsharp_h = static_cast<u32>(tsharp.height) + 1u;
+            out.tsharp_df = static_cast<u32>(tsharp.GetDataFmt());
+            out.tsharp_nf = static_cast<u32>(tsharp.GetNumberFmt());
+            fill_img(slot.image_id, out);
+        }
+        bind_flat_idx += num_bindings;
+    }
+
+    u32 ro_buf_idx = 0;
+    const auto capture_cb = [&](const Fsr3Diag::BufferSlotReport& brep, const u8* cpu_src,
+                                u32* dst_words, size_t max_dwords, u32& out_dwords, VAddr& out_addr,
+                                u32& out_size) {
+        const u32 copy_bytes = std::min<u32>(brep.size, static_cast<u32>(max_dwords * sizeof(u32)));
+        u32 actual = 0;
+        if (cpu_src != nullptr) {
+            std::memcpy(dst_words, cpu_src, copy_bytes);
+            actual = copy_bytes;
+        } else if (brep.address != 0 && memory->IsValidGpuMapping(brep.address, copy_bytes)) {
+            actual = static_cast<u32>(memory->ClampRangeSize(brep.address, copy_bytes));
+            if (actual >= 4) {
+                memory->CopySparseMemory(brep.address, reinterpret_cast<u8*>(dst_words), actual);
+            }
+        }
+        if (actual >= 4) {
+            out_dwords = actual / sizeof(u32);
+            out_addr = brep.address;
+            out_size = brep.size;
+        }
+    };
+
+    for (u32 bi = 0; bi < stage.buffers.size(); ++bi) {
+        const auto& bdesc = stage.buffers[bi];
+        Fsr3Diag::BufferSlotReport brep{};
+        brep.slot_index = bi;
+        brep.special_type = static_cast<u8>(bdesc.buffer_type);
+        brep.is_written = bdesc.is_written;
+        if (push_buf_base + bi < push_data.buf_offsets.size()) {
+            brep.push_offset = push_data.buf_offsets[push_buf_base + bi];
+        }
+
+        const u8* cpu_src = nullptr;
+        if (active_stage_view_) {
+            const auto& pre = active_stage_view_->buf_slots[stage_buf_base + bi];
+            brep.pre_kind = static_cast<u8>(pre.kind);
+            brep.address = pre.address;
+            brep.size = pre.size;
+            brep.stride = pre.stride;
+            if (!bdesc.IsSpecial() && !bdesc.is_written &&
+                pre.kind == CpPreBufferSlot::Kind::PreCopied && front_stream_buffer_ &&
+                !buffer_cache.IsRegionGpuModified(pre.address, pre.size)) {
+                cpu_src = front_stream_buffer_->mapped_data.data() + pre.front_offset;
+            }
+        } else if (!bdesc.IsSpecial()) {
+            const auto vsharp = bdesc.GetSharp(stage);
+            brep.address = vsharp.base_address;
+            brep.size = static_cast<u32>(std::min<u64>(vsharp.GetSize(), UINT32_MAX));
+            brep.stride = vsharp.GetStride();
+        }
+
+        if (snap.num_buffers < snap.buffers.size()) {
+            snap.buffers[snap.num_buffers++] = brep;
+        }
+
+        if (!bdesc.IsSpecial() && !bdesc.is_written && brep.size >= 4) {
+            if (ro_buf_idx == 0) {
+                capture_cb(brep, cpu_src, snap.cb0_dwords.data(), snap.cb0_dwords.size(),
+                           snap.cb0_dword_count, snap.cb0_address, snap.cb0_size);
+            } else if (ro_buf_idx == 1) {
+                capture_cb(brep, cpu_src, snap.cb1_dwords.data(), snap.cb1_dwords.size(),
+                           snap.cb1_dword_count, snap.cb1_address, snap.cb1_size);
+            }
+            ++ro_buf_idx;
+        }
+    }
+
+    Fsr3Diag::RecordStage(snap);
+}
+
 void Rasterizer::SyncFrontRtRegs() {
     const auto& regs = liverpool->regs;
     const u64 cur_gfx = liverpool->GetGfxStateStamp();
@@ -7376,6 +7821,8 @@ void Rasterizer::ExecCacheDraw(const CpDrawPayload& p, const u8* trailing) {
     cp_take(cp_prof_cur_.dyn_draw_ticks);
 
     ResetBindings(false);
+    TraceGpuOpAfterReset(scheduler, p.is_indexed ? "CacheDrawIdx" : "CacheDraw",
+                         RenderPassTagHash(pipeline), p.num_indices, p.num_instances, p.first_index);
     const u64 tfl = cp_prof ? Common::FencedRDTSC() : 0;
     if (front_stream_buffer_ && front_stream_buffer_->ShouldFlushForWaiter()) {
         scheduler.Flush(Scheduler::FlushReason::Drain);
@@ -7489,6 +7936,9 @@ void Rasterizer::ExecCacheDrawIndirect(const CpDrawIndirectPayload& p, const u8*
     DebugState.IncDrawCall();
 
     ResetBindings(false);
+    TraceGpuOpAfterReset(scheduler, p.is_indexed ? "CacheIndIdx" : "CacheInd",
+                         RenderPassTagHash(pipeline), p.max_count, p.stride,
+                         p.count_address != 0 ? 1u : 0u);
     if (front_stream_buffer_ && front_stream_buffer_->ShouldFlushForWaiter()) {
         scheduler.Flush(Scheduler::FlushReason::Drain);
     }
@@ -7761,6 +8211,19 @@ void Rasterizer::ExecCacheDispatch(const CpDispatchPayload& p, const u8* trailin
     }
 
     scheduler.EndRendering();
+    if (TryExecuteFsr3Compute(*pipeline, p.cs_program.dim_x, p.cs_program.dim_y,
+                              p.cs_program.dim_z)) {
+        last_bound_pipeline_ = {};
+        DebugState.IncDispatch();
+        ResetBindings(true);
+        FlushAfterComputeDispatch(true);
+        if (cp_prof) [[unlikely]] {
+            cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
+        }
+        return;
+    }
+    TraceTargetComputeDispatch(*pipeline, p.cs_program.dim_x, p.cs_program.dim_y,
+                               p.cs_program.dim_z);
     pipeline->BindResources({bind_writes_, bind_write_n_}, push_data, bind_buffer_n_,
                             bind_image_n_);
     scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
@@ -7774,6 +8237,8 @@ void Rasterizer::ExecCacheDispatch(const CpDispatchPayload& p, const u8* trailin
     DebugState.IncDispatch();
 
     ResetBindings(true);
+    TraceGpuOpAfterReset(scheduler, "CsDispCache", cs.pgm_hash, p.cs_program.dim_x,
+                         p.cs_program.dim_y, p.cs_program.dim_z);
     FlushAfterComputeDispatch(true);
     if (is_dedup_candidate) {
         buffer_cache.RecordC52fDedup(dedup_match.src->address, dedup_match.dst->address,
@@ -7848,6 +8313,7 @@ void Rasterizer::ExecCacheDispatchIndirect(const CpDispatchIndirectPayload& p, c
     DebugState.IncDispatch();
 
     ResetBindings(true);
+    TraceGpuOpAfterReset(scheduler, "CsIndDir", cs.pgm_hash, 0u, 0u, 0u);
     FlushAfterComputeDispatch(false);
     if (cp_prof) [[unlikely]] {
         cp_prof_cur_.comp_ticks += Common::FencedRDTSC() - cp_t0;
@@ -7985,6 +8451,7 @@ void Rasterizer::ExecuteCpStagePacket(const CpStageHeader& hdr, const u8* payloa
         break;
     }
     case CpStageOp::TickFrame: {
+        Fsr3Diag::OnFrameBoundary(DebugState.GetFrameNum());
         Skipcache::Framework::Instance().OnSubmit(DebugState.GetFrameNum(),
                                                   DebugState.IsGuestThreadsPaused());
         buffer_cache.TickFrame();
@@ -8039,12 +8506,20 @@ static void StageScopeMarkerPacket(CpStageStream& stream, u8 kind, bool from_gue
 }
 
 void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) {
-    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
+    const bool diag_guest = from_guest && Fsr3Diag::IsEnabled();
+    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled() && !diag_guest) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
         StageScopeMarkerPacket(*cp_stage_stream_, 0, from_guest, 0, str);
+        return;
+    }
+    if (diag_guest) {
+        Fsr3Diag::OnGuestMarker(Fsr3Diag::MarkerKind::Push, str);
+    }
+    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
+        (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
     const auto cmdbuf = scheduler.CommandBuffer();
@@ -8054,7 +8529,8 @@ void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) 
 }
 
 void Rasterizer::ScopeMarkerEnd(bool from_guest) {
-    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
+    const bool diag_guest = from_guest && Fsr3Diag::IsEnabled();
+    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled() && !diag_guest) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
@@ -8062,17 +8538,32 @@ void Rasterizer::ScopeMarkerEnd(bool from_guest) {
         StageScopeMarkerPacket(*cp_stage_stream_, 1, from_guest, 0, {});
         return;
     }
+    if (diag_guest) {
+        Fsr3Diag::OnGuestMarker(Fsr3Diag::MarkerKind::Pop, {});
+    }
+    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
+        (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
+        return;
+    }
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.endDebugUtilsLabelEXT();
 }
 
 void Rasterizer::ScopedMarkerInsert(const std::string_view& str, bool from_guest) {
-    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
+    const bool diag_guest = from_guest && Fsr3Diag::IsEnabled();
+    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled() && !diag_guest) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
         StageScopeMarkerPacket(*cp_stage_stream_, 2, from_guest, 0, str);
+        return;
+    }
+    if (diag_guest) {
+        Fsr3Diag::OnGuestMarker(Fsr3Diag::MarkerKind::Set, str);
+    }
+    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
+        (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
     const auto cmdbuf = scheduler.CommandBuffer();
@@ -8083,12 +8574,20 @@ void Rasterizer::ScopedMarkerInsert(const std::string_view& str, bool from_guest
 
 void Rasterizer::ScopedMarkerInsertColor(const std::string_view& str, const u32 color,
                                          bool from_guest) {
-    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
+    const bool diag_guest = from_guest && Fsr3Diag::IsEnabled();
+    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled() && !diag_guest) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
         StageScopeMarkerPacket(*cp_stage_stream_, 3, from_guest, color, str);
+        return;
+    }
+    if (diag_guest) {
+        Fsr3Diag::OnGuestMarker(Fsr3Diag::MarkerKind::Push, str);
+    }
+    if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
+        (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
     const auto cmdbuf = scheduler.CommandBuffer();

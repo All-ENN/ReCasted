@@ -14,6 +14,7 @@
 #include "video_core/perf_stats.h"
 #include "video_core/precompile/precompile_splash.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vk_fsr3_diag.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -148,7 +149,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     }
 
     fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
-    fsr_settings.use_rcas = EmulatorSettings.IsRcasEnabled();
+    const bool has_explicit_rcas = std::getenv("RC_RCAS") || std::getenv("BB_RCAS");
+    fsr_settings.use_rcas = (EmulatorSettings.IsFsr3Enabled() && !has_explicit_rcas)
+                                ? false
+                                : EmulatorSettings.IsRcasEnabled();
     fsr_settings.rcas_attenuation =
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 
@@ -444,6 +448,9 @@ Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGro
                     vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
 
+    Fsr3Diag::RecordTrace("PresentBeg", DebugState.GetFrameNum(), image_size.width,
+                          image_size.height,
+                          (fsr_settings.enable ? 1u : 0u) | (fsr_settings.use_rcas ? 2u : 0u));
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                  fsr_settings, frame->is_hdr);
 
@@ -729,7 +736,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         VideoCore::g_perf_stats.pres_lock_ticks.fetch_add(Common::FencedRDTSC() - lock_t0,
                                                           std::memory_order_relaxed);
         const u64 khr_t0 = Common::FencedRDTSC();
+        if (Fsr3Diag::ShouldPostFsr3Sync()) [[unlikely]] {
+            Fsr3Diag::RecordTrace("PresentKhrBeg", DebugState.GetFrameNum());
+        }
         const bool ok = swapchain.Present();
+        if (Fsr3Diag::ShouldPostFsr3Sync()) [[unlikely]] {
+            Fsr3Diag::RecordTrace("PresentKhrEnd", DebugState.GetFrameNum(), ok ? 1u : 0u);
+        }
         VideoCore::g_perf_stats.pres_khr_ticks.fetch_add(Common::FencedRDTSC() - khr_t0,
                                                          std::memory_order_relaxed);
         if (!ok) {
