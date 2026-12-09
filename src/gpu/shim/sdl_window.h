@@ -25,7 +25,7 @@ public:
     s32 GetHeight() const { return height.load(std::memory_order_relaxed); }
     SDL_Window* GetSDLWindow() const { return window; }
     WindowSystemInfo GetWindowInfo() const { return window_info; }
-    bool IsOpen() const { return is_open.load(std::memory_order_relaxed); }
+    bool IsOpen() const { return is_open.load(std::memory_order_acquire); }
     bool PollEvents();
     void BeginTextInput(const std::string& initial, const std::string& prompt);
     int PollTextInput(std::string& text);

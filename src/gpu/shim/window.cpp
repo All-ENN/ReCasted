@@ -44,6 +44,9 @@ SDL_DisplayID ChooseDisplay() {
 } // namespace
 
 WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}, height{height_} {
+#ifdef SDL_HINT_WINDOWS_CLOSE_ON_ALT_F4
+    SDL_SetHint(SDL_HINT_WINDOWS_CLOSE_ON_ALT_F4, "1");
+#endif
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         UNREACHABLE_MSG("Failed to initialize SDL video: {}", SDL_GetError());
     }
@@ -172,7 +175,20 @@ bool WindowSDL::PollEvents() {
     }
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
-        ImGui::Core::ProcessEvent(&event);
+        const bool is_alt_f4 =
+            (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+             event.key.key == SDLK_F4 && (event.key.mod & SDL_KMOD_ALT) != 0 &&
+             (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_SHIFT)) == 0);
+        if (event.type == SDL_EVENT_QUIT ||
+            event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+            is_alt_f4) {
+            is_open.store(false, std::memory_order_release);
+            CaptureMouse(false);
+            return false;
+        }
+        if (precompile_active.load(std::memory_order_relaxed)) {
+            ImGui::Core::ProcessEvent(&event);
+        }
         if (event.type == SDL_EVENT_MOUSE_MOTION) {
             last_mouse_motion_ms = SDL_GetTicks();
             if (mouse_captured.load(std::memory_order_relaxed)) {
@@ -225,9 +241,6 @@ bool WindowSDL::PollEvents() {
             height = event.window.data2;
         } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
             CaptureMouse(false);
-        } else if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-            is_open.store(false, std::memory_order_relaxed);
-            return false;
         }
     }
     UpdateCursor();

@@ -574,8 +574,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
     };
 
-    // bbport: nothing to present to while the window is minimised (a 0x0 surface, issue #31).
-    if (window.GetWidth() == 0 || window.GetHeight() == 0) {
+    // bbport: nothing to present to while the window is closing or minimised (a 0x0 surface, issue #31).
+    if (!window.IsOpen() || window.GetWidth() == 0 || window.GetHeight() == 0) {
         free_frame();
         return;
     }

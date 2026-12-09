@@ -15,6 +15,12 @@
 #include <boost/asio/io_context.hpp>
 #include <SDL3/SDL.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+extern "C" int XInitThreads(void);
+#endif
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/rdtsc.h"
@@ -487,6 +493,9 @@ int* PS4_SYSV_ABI __Error() {
 extern "C" {
 
 int rcgpu_init(const RcGpuConfig* config) {
+#ifndef _WIN32
+    XInitThreads();
+#endif
     g_sdk_version = config->sdk_version;
 #ifdef _WIN32
     if (config->user_dir) _putenv_s("RC_GPU_USER_DIR", config->user_dir);
@@ -514,7 +523,12 @@ int rcgpu_init(const RcGpuConfig* config) {
         }
         LOG_INFO(Frontend, "Window closed by user");
         std::fflush(stdout);
-        std::_Exit(0);
+        std::fflush(stderr);
+#ifdef _WIN32
+        TerminateProcess(GetCurrentProcess(), 0);
+#else
+        _exit(0);
+#endif
     });
     g_window_thread.detach();
     {

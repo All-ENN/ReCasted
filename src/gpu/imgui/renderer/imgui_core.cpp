@@ -70,8 +70,7 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
 
     CreateContext();
     ImGuiIO& io = GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     io.DisplaySize = ImVec2((float)window.GetWidth(), (float)window.GetHeight());
     PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f); // Makes the window edges rounded
 
@@ -173,8 +172,8 @@ void Shutdown(const vk::Device& device) {
 }
 
 bool ProcessEvent(SDL_Event* event) {
-    std::scoped_lock ctx_lock{imgui_ctx_mutex};
-    if (ImGui::GetCurrentContext() == nullptr) {
+    std::unique_lock ctx_lock{imgui_ctx_mutex, std::try_to_lock};
+    if (!ctx_lock.owns_lock() || ImGui::GetCurrentContext() == nullptr) {
         return false;
     }
     Sdl::ProcessEvent(event);

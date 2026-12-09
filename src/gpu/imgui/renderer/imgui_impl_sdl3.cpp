@@ -74,6 +74,7 @@ static void SetClipboardText(ImGuiContext*, const char* text) {
     SDL_SetClipboardText(text);
 }
 
+#if 0
 static void PlatformSetImeData(ImGuiContext*, ImGuiViewport* viewport, ImGuiPlatformImeData* data) {
     SdlData* bd = GetBackendData();
     auto window_id = (SDL_WindowID)(intptr_t)viewport->PlatformHandle;
@@ -101,6 +102,7 @@ static void PlatformSetImeData(ImGuiContext*, ImGuiViewport* viewport, ImGuiPlat
         bd->ime_window = window;
     }
 }
+#endif
 
 static ImGuiKey KeyEventToImGuiKey(SDL_Keycode keycode, SDL_Scancode scancode) {
     // Keypad doesn't have individual key values in SDL3
@@ -523,13 +525,11 @@ bool Init(SDL_Window* window) {
         return true;
     }
 
-    // Setup backend capabilities flags
+    // Setup backend capabilities flags (ImGui runs on the render thread; keep SDL
+    // window/cursor/gamepad/IME calls on the rc:window thread to avoid cross-thread deadlocks).
     SdlData* bd = IM_NEW(SdlData)();
     io.BackendPlatformUserData = (void*)bd;
     io.BackendPlatformName = "imgui_impl_sdl3_shadps4";
-    io.BackendFlags |= ImGuiBackendFlags_HasMouseCursors; // We can honor GetMouseCursor() values
-    io.BackendFlags |= ImGuiBackendFlags_HasSetMousePos; // We can honor io.WantSetMousePos requests
-                                                         // (optional, rarely used)
 
     bd->window = window;
     bd->window_id = SDL_GetWindowID(window);
@@ -537,25 +537,10 @@ bool Init(SDL_Window* window) {
     ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
     platform_io.Platform_SetClipboardTextFn = SetClipboardText;
     platform_io.Platform_GetClipboardTextFn = GetClipboardText;
-    platform_io.Platform_SetImeDataFn = PlatformSetImeData;
 
-    // Gamepad handling
-    bd->gamepad_mode = ImGui_ImplSDL3_GamepadMode_AutoFirst;
-    bd->want_update_gamepads_list = true;
-
-    // Load mouse cursors
-#define CURSOR(left, right)                                                                        \
-    bd->mouse_cursors[ImGuiMouseCursor_##left] = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_##right)
-    CURSOR(Arrow, DEFAULT);
-    CURSOR(TextInput, TEXT);
-    CURSOR(ResizeAll, MOVE);
-    CURSOR(ResizeNS, NS_RESIZE);
-    CURSOR(ResizeEW, EW_RESIZE);
-    CURSOR(ResizeNESW, NESW_RESIZE);
-    CURSOR(ResizeNWSE, NWSE_RESIZE);
-    CURSOR(Hand, POINTER);
-    CURSOR(NotAllowed, NOT_ALLOWED);
-#undef CURSOR
+    // Gamepad handling is managed exclusively by runtime_pad on SDL3.
+    bd->gamepad_mode = ImGui_ImplSDL3_GamepadMode_Manual;
+    bd->want_update_gamepads_list = false;
 
     // Set platform dependent data in viewport
     // Our mouse update function expect PlatformHandle to be filled for the main viewport
@@ -591,8 +576,11 @@ void Shutdown() {
     if (bd->clipboard_text_data) {
         SDL_free((void*)bd->clipboard_text_data);
     }
-    for (ImGuiMouseCursor cursor_n = 0; cursor_n < ImGuiMouseCursor_COUNT; cursor_n++)
-        SDL_DestroyCursor(bd->mouse_cursors[cursor_n]);
+    for (ImGuiMouseCursor cursor_n = 0; cursor_n < ImGuiMouseCursor_COUNT; cursor_n++) {
+        if (bd->mouse_cursors[cursor_n]) {
+            SDL_DestroyCursor(bd->mouse_cursors[cursor_n]);
+        }
+    }
     CloseGamepads();
 
     io.BackendPlatformName = nullptr;
@@ -602,6 +590,7 @@ void Shutdown() {
     IM_DELETE(bd);
 }
 
+#if 0
 static void UpdateMouseData() {
     SdlData* bd = GetBackendData();
     ImGuiIO& io = ImGui::GetIO();
@@ -667,6 +656,7 @@ static void UpdateMouseCursor() {
         SDL_ShowCursor();
     }
 }
+#endif
 
 static void CloseGamepads() {
     SdlData* bd = GetBackendData();
@@ -691,6 +681,7 @@ void SetGamepadMode(GamepadMode mode, SDL_Gamepad** manual_gamepads_array,
     bd->gamepad_mode = mode;
 }
 
+#if 0
 static void UpdateGamepadButton(SdlData* bd, ImGuiIO& io, ImGuiKey key,
                                 SDL_GamepadButton button_no) {
     bool merged_value = false;
@@ -778,6 +769,7 @@ static void UpdateGamepads() {
     UpdateGamepadAnalog(bd, io, ImGuiKey_GamepadRStickDown, SDL_GAMEPAD_AXIS_RIGHTY,
                         +thumb_dead_zone, +32767);
 }
+#endif
 
 void NewFrame(bool is_reusing_frame) {
     SdlData* bd = GetBackendData();
@@ -807,12 +799,6 @@ void NewFrame(bool is_reusing_frame) {
         bd->mouse_pending_leave_frame = 0;
         io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
     }
-
-    UpdateMouseData();
-    UpdateMouseCursor();
-
-    // Update game controllers (if enabled and available)
-    UpdateGamepads();
 }
 
 void OnResize() {
