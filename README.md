@@ -66,7 +66,7 @@ By bridging Sony Orbis OS system calls and the Liverpool GNM graphics pipeline d
 
 > [!TIP]
 > **Steam & Steam Deck Integration (`--playnow`)**  
-> You can add `recasted-launcher` directly as a non-Steam game. Set the launch options to `--playnow` to skip the launcher UI and boot straight into the game with your saved preset and display settings!
+> You can add `recasted-launcher` directly as a non-Steam game. Set the launch options to `--playnow` (optionally with `--close-on-exit`, or enable **Close Launcher on Game Exit** in **Settings**) to skip the launcher UI, boot straight into the game with your saved preset and display settings, and automatically close the launcher when the game exits!
 
 ### Command-Line & Headless Execution (Optional)
 If you prefer running via terminal or batch scripts:

@@ -1106,10 +1106,27 @@ bool LauncherUI::LaunchGame() {
             config_.graphics.rebuild_shader_cache_once = false;
             UpdateManualCommandFromConfig();
         }
+        game_launched_in_session_ = true;
+        stopped_by_user_ = false;
         process_manager_.AppendLog("[" + t + "] Process spawned successfully.");
         process_manager_.AppendLog("[" + t + "] Game core running in background.");
         return true;
     }
+}
+
+bool LauncherUI::ShouldCloseAfterGameExit() {
+    if (!game_launched_in_session_) {
+        return false;
+    }
+    if (process_manager_.IsRunning()) {
+        return false;
+    }
+    game_launched_in_session_ = false;
+    if (stopped_by_user_) {
+        stopped_by_user_ = false;
+        return false;
+    }
+    return config_.launcher.close_on_game_exit || force_close_on_exit_;
 }
 
 // =============================================================================
@@ -1286,6 +1303,7 @@ void LauncherUI::RenderPlayTab() {
 
         if (LauncherFonts::Button) ImGui::PushFont(LauncherFonts::Button);
         if (ImGui::Button("STOP GAME", action_sz)) {
+            stopped_by_user_ = true;
             process_manager_.Terminate();
         }
         if (LauncherFonts::Button) ImGui::PopFont();
@@ -1910,7 +1928,28 @@ void LauncherUI::RenderSettingsTab() {
 
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
 
-    // 5. EXPERIMENTAL Panel
+    // 5. LAUNCHER Panel
+    BeginSectionPanel("LauncherBehaviorPanel", "LAUNCHER", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("LauncherBehaviorGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableNextRow(0, 0.0f);
+
+        ImGui::TableSetColumnIndex(0);
+        RenderSettingRowCheckbox("Close Launcher on Game Exit",
+                                 "Automatically closes the launcher when the game exits (useful with --playnow, or pass --close-on-exit)",
+                                 "##CloseOnGameExit", &config_.launcher.close_on_game_exit, nullptr, &changed);
+
+        ImGui::TableSetColumnIndex(1);
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+    EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 6. EXPERIMENTAL Panel
     BeginSectionPanel("ExperimentalPanel", "EXPERIMENTAL", nullptr);
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("ExperimentalGrid", 2, ImGuiTableFlags_SizingStretchSame)) {

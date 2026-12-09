@@ -47,12 +47,15 @@ int main(int argc, char* argv[]) {
     float forced_scale = 0.0f;
     float initial_scroll = 0.0f;
     bool play_now = false;
+    bool close_on_exit = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--dump-screenshot" && i + 1 < argc) {
             dump_screenshot_path = argv[++i];
         } else if (std::string(argv[i]) == "--playnow") {
             play_now = true;
+        } else if (std::string(argv[i]) == "--close-on-exit" || std::string(argv[i]) == "--exit-on-close") {
+            close_on_exit = true;
         } else if (std::string(argv[i]) == "--scroll" && i + 1 < argc) {
             initial_scroll = std::stof(argv[++i]);
         } else if (std::string(argv[i]) == "--tab" && i + 1 < argc) {
@@ -146,6 +149,9 @@ int main(int argc, char* argv[]) {
     if (play_now) {
         launcher.SetAutoLaunch(true);
     }
+    if (close_on_exit) {
+        launcher.SetForceCloseOnExit(true);
+    }
 
     bool running = true;
     int frame_count = 0;
@@ -193,6 +199,10 @@ int main(int argc, char* argv[]) {
 
         const SDL_WindowFlags win_flags = SDL_GetWindowFlags(window);
         const bool proc_running = launcher.IsProcessRunning();
+        if (!proc_running && launcher.ShouldCloseAfterGameExit()) {
+            running = false;
+            break;
+        }
         const bool proc_state_changed = (proc_running != prev_proc_running);
         const bool hidden_or_occluded =
             (win_flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) != 0;

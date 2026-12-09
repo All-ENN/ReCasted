@@ -96,8 +96,10 @@ public:
     void QueueNewGamePath(const std::string& path);
     void SetGamePath(const std::string& path);
     void SetAutoLaunch(bool val) { auto_launch_pending_ = val; }
+    void SetForceCloseOnExit(bool val) { force_close_on_exit_ = val; }
     bool LaunchGame();
     bool IsProcessRunning() { return process_manager_.IsRunning(); }
+    bool ShouldCloseAfterGameExit();
 
     std::vector<std::string> DetectGameInstallations();
     GameIntegrityInfo CheckGameIntegrity(const std::filesystem::path& path, bool force_refresh = false);
@@ -121,6 +123,9 @@ private:
     bool should_scroll_bottom_{true};
     bool is_preparing_{false};
     bool auto_launch_pending_{false};
+    bool force_close_on_exit_{false};
+    bool game_launched_in_session_{false};
+    bool stopped_by_user_{false};
     std::string prep_log_;
     float copy_feedback_timer_{0.0f};
 

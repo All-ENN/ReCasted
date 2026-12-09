@@ -298,6 +298,13 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (m.contains("enabled")) cfg.manual_override.enabled = m["enabled"].get<bool>();
             if (m.contains("custom_command")) cfg.manual_override.custom_command = m["custom_command"].get<std::string>();
         }
+
+        if (j.contains("launcher") && j["launcher"].is_object()) {
+            const auto& l = j["launcher"];
+            if (l.contains("close_on_game_exit") && l["close_on_game_exit"].is_boolean()) {
+                cfg.launcher.close_on_game_exit = l["close_on_game_exit"].get<bool>();
+            }
+        }
     } catch (const std::exception& e) {
         std::cerr << "[LauncherConfig] Failed to parse config JSON: " << e.what() << ", using defaults\n";
     }
@@ -370,6 +377,10 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
         j["manual_override"] = {
             {"enabled", manual_override.enabled},
             {"custom_command", manual_override.custom_command}
+        };
+
+        j["launcher"] = {
+            {"close_on_game_exit", launcher.close_on_game_exit}
         };
 
         std::ofstream file(path);

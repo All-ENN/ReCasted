@@ -239,14 +239,30 @@ bool ProcessManager::CheckProcessExitedLocked() {
     if (process_handle_ == nullptr) {
         return true;
     }
-    return WaitForSingleObject((HANDLE)process_handle_, 0) == WAIT_OBJECT_0;
+    if (WaitForSingleObject((HANDLE)process_handle_, 0) == WAIT_OBJECT_0) {
+        DWORD code = 0;
+        if (GetExitCodeProcess((HANDLE)process_handle_, &code)) {
+            last_exit_code_.store(static_cast<int>(code));
+        }
+        return true;
+    }
+    return false;
 #else
     if (child_pid_ <= 0) {
         return true;
     }
     int status = 0;
     pid_t res = waitpid(child_pid_, &status, WNOHANG);
-    if (res == child_pid_ || (res == -1 && errno == ECHILD)) {
+    if (res == child_pid_) {
+        if (WIFEXITED(status)) {
+            last_exit_code_.store(WEXITSTATUS(status));
+        } else if (WIFSIGNALED(status)) {
+            last_exit_code_.store(128 + WTERMSIG(status));
+        }
+        child_pid_ = -1;
+        return true;
+    }
+    if (res == -1 && errno == ECHILD) {
         child_pid_ = -1;
         return true;
     }
@@ -495,6 +511,7 @@ bool ProcessManager::Launch(
     }
     CleanupHandlesLocked();
     is_running_.store(false);
+    last_exit_code_.store(0);
 
     // Ensure portable 'user' directory exists to prevent shadPS4 fallback to %APPDATA%
     // which can fail on systems with non-ASCII / localized username paths.

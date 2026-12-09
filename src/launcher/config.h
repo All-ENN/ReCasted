@@ -76,6 +76,10 @@ struct ManualOverrideConfig {
     std::string custom_command = "";
 };
 
+struct LauncherBehaviorConfig {
+    bool close_on_game_exit = false;
+};
+
 struct LauncherConfig {
     int version = 1;
     std::string game_path = "game/CUSA01073";
@@ -87,6 +91,7 @@ struct LauncherConfig {
     int language = 1;                            // RC_LANGUAGE (1=English US, 8=Russian, 7=Portuguese, 17=Portuguese BR, 19=Turkish, 20=Spanish LA, 22=French CA, etc.)
     std::string user_dir;                        // Custom user dir for saves/trophies (empty = auto)
     ManualOverrideConfig manual_override;
+    LauncherBehaviorConfig launcher;
 
     LauncherConfig();
     static LauncherConfig LoadFromFile(const std::filesystem::path& path);

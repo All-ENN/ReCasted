@@ -25,6 +25,7 @@ public:
     // Launch game with current config
     bool Launch(const LauncherConfig& config, const std::filesystem::path& base_dir, std::string* error_msg = nullptr);
     bool IsRunning();
+    int GetLastExitCode() const { return last_exit_code_.load(); }
     void Terminate();
 
     // Thread-safe log retrieval
@@ -42,6 +43,7 @@ public:
 private:
     std::atomic<bool> is_running_{false};
     std::atomic<bool> stop_reader_{false};
+    std::atomic<int> last_exit_code_{0};
     std::mutex proc_mutex_;
     std::mutex log_mutex_;
     std::vector<std::string> logs_;
