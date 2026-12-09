@@ -3426,4 +3426,10 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
                  Func_BADE7B4C199140DD);
 };
 
+void DisableAsyncLinearReadbacks() {
+    if (::presenter) {
+        ::presenter->GetTextureCache().DisableAsyncLinearReadbacks();
+    }
+}
+
 } // namespace Libraries::GnmDriver

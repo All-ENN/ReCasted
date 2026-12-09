@@ -61,7 +61,10 @@ void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, Ru
 
 Frontend::WindowSDL* g_window = nullptr;
 
-namespace Libraries::GnmDriver { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
+namespace Libraries::GnmDriver {
+void RegisterLib(Core::Loader::SymbolsResolver* sym);
+void DisableAsyncLinearReadbacks();
+}
 namespace Libraries::VideoOut { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
 namespace Libraries::Kernel { void RegisterEventQueue(Core::Loader::SymbolsResolver* sym); }
 
@@ -286,6 +289,11 @@ extern "C" void rcgpu_wait_idle() {
     if (::liverpool && !::liverpool->OnGpuThread()) {
         ::liverpool->WaitGpuIdle();
     }
+}
+
+extern "C" void rcgpu_disable_async_linear_readbacks() {
+    EmulatorSettings.DisableReadbackLinearImagesAsync();
+    Libraries::GnmDriver::DisableAsyncLinearReadbacks();
 }
 
 void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {

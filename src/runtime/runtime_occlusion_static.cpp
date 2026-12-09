@@ -2,12 +2,14 @@
 
 #include "runtime_occlusion_static.h"
 #include "runtime.h"
+#include "gpu/rcgpu.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <atomic>
 #include <mutex>
 #include <algorithm>
 
@@ -34,6 +36,23 @@ XMemFree_Fn      g_xmem_free   = nullptr;
 constexpr size_t kArenaSize = 4 * 1024 * 1024;
 uint8_t* g_occlusion_arena = nullptr;
 std::mutex g_occl_mutex;
+std::atomic<bool> g_sync_fallback_applied{false};
+
+static void fallback_to_sync_readbacks(const char* reason) {
+    if (g_sync_fallback_applied.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    fprintf(stderr,
+            "[OcclStatic] %s — switching linear texture readbacks to synchronous mode.\n",
+            reason);
+    fflush(stderr);
+#ifdef _WIN32
+    _putenv_s("RC_READBACK_LINEAR_ASYNC", "0");
+#else
+    setenv("RC_READBACK_LINEAR_ASYNC", "0", 1);
+#endif
+    rcgpu_disable_async_linear_readbacks();
+}
 
 // 3 Dedicated static slots:
 // Slot 0: Occlusion Depth Readback Texture tex0 (+0x2e0, mapped CPU ptr at +0x2e8)
@@ -70,6 +89,7 @@ static bool init_arena_if_needed() {
 
 static void ABI Hook_OcclusionBuffer_Init(void* self, int width, int height, void* p4, void* p5, int p6) {
     if (!init_arena_if_needed()) {
+        fallback_to_sync_readbacks("Failed to allocate static occlusion arena");
         orig_OcclInit(self, width, height, p4, p5, p6);
         return;
     }
@@ -77,7 +97,10 @@ static void ABI Hook_OcclusionBuffer_Init(void* self, int width, int height, voi
     // Call original OcclusionBuffer::Init to initialize textures and engine descriptors
     orig_OcclInit(self, width, height, p4, p5, p6);
 
-    if (!self) return;
+    if (!self) {
+        fallback_to_sync_readbacks("OcclusionBuffer::Init called with null instance");
+        return;
+    }
 
     uint8_t* base = (uint8_t*)self;
     void** ptrs = (void**)self;
@@ -98,6 +121,7 @@ static void ABI Hook_OcclusionBuffer_Init(void* self, int width, int height, voi
     if (!tex0 || !tex1 || !tex2) {
         fprintf(stderr, "[OcclStatic] Warning: OcclusionBuffer textures not fully populated (tex0=%p, tex1=%p, tex2=%p)\n",
                 tex0, tex1, tex2);
+        fallback_to_sync_readbacks("OcclusionBuffer textures not populated");
         return;
     }
 
@@ -288,11 +312,20 @@ extern "C" {
 void runtime_occlusion_static_init(void) {}
 
 void runtime_occlusion_static_install(unsigned char* image, size_t size, void* tramp_buf, size_t tramp_cap) {
-    if (!image || !tramp_buf) return;
-
     const char* env_disabled = getenv("RC_ISOLATE_OCCLUSION_STATIC");
     if (env_disabled && env_disabled[0] == '0') {
         printf("[OcclStatic] RC_ISOLATE_OCCLUSION_STATIC=0: Hi-Z static occlusion isolation disabled.\n");
+        return;
+    }
+
+    if (!image || !tramp_buf) {
+        fallback_to_sync_readbacks("Missing guest image or trampoline buffer");
+        return;
+    }
+
+    if (size < kOffset_OcclInit + sizeof(kExpected_OcclInit) || size <= kOffset_XMemFree) {
+        fprintf(stderr, "[OcclStatic] Image size (0x%zx) is too small for OcclusionBuffer::Init hook\n", size);
+        fallback_to_sync_readbacks("Guest image too small for OcclusionBuffer::Init hook");
         return;
     }
 
@@ -307,6 +340,7 @@ void runtime_occlusion_static_install(unsigned char* image, size_t size, void* t
                      (void*)Hook_OcclusionBuffer_Init, (void**)&orig_OcclInit,
                      tramp_bytes, &tramp_used, tramp_cap)) {
         fprintf(stderr, "[OcclStatic] Failed to hook OcclusionBuffer::Init (0x%zx)\n", kOffset_OcclInit);
+        fallback_to_sync_readbacks("Failed to hook OcclusionBuffer::Init");
         return;
     }
 

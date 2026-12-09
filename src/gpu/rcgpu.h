@@ -45,6 +45,9 @@ unsigned rcgpu_symbol_count(void);
 /* Waits for all queued GPU commands and submits to complete and drains Vulkan execution. */
 void rcgpu_wait_idle(void);
 
+/* Switches linear texture readbacks to synchronous mode (fallback when Hi-Z occlusion isolation fails). */
+void rcgpu_disable_async_linear_readbacks(void);
+
 /* Triggers in-game trophy toast overlay notification. */
 void rcgpu_trophy_unlock(int trophy_id);
 

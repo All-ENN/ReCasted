@@ -173,6 +173,16 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
 
 TextureCache::~TextureCache() = default;
 
+void TextureCache::DisableAsyncLinearReadbacks() {
+    std::unique_lock lk{download_images_mutex};
+    if (readback_linear_images_async) {
+        readback_linear_images_async = false;
+        LOG_WARNING(
+            Render_Vulkan,
+            "Disabled asynchronous linear texture readbacks; falling back to synchronous mode");
+    }
+}
+
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
     if (readback_linear_images_async) {

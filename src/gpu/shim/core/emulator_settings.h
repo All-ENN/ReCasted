@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
@@ -141,7 +142,14 @@ public:
     }
     bool IsRcasEnabled() { static const auto value = Flag("RC_RCAS", "BB_RCAS", true); return value; }
     bool IsReadbackLinearImagesEnabled() { static const auto value = Flag("RC_READBACK_LINEAR", "BB_READBACK_LINEAR", true); return value; }
-    bool IsReadbackLinearImagesAsync() { static const auto value = Flag("RC_READBACK_LINEAR_ASYNC", "BB_READBACK_LINEAR_ASYNC", true); return value; }
+    bool IsReadbackLinearImagesAsync() {
+        static const auto default_async =
+            Flag("RC_READBACK_LINEAR_ASYNC", "BB_READBACK_LINEAR_ASYNC", true);
+        return default_async && readback_linear_async_override_.load(std::memory_order_acquire);
+    }
+    void DisableReadbackLinearImagesAsync() {
+        readback_linear_async_override_.store(false, std::memory_order_release);
+    }
     bool IsRenderdocEnabled() { static const auto value = Flag("RC_RENDERDOC", "BB_RENDERDOC", false); return value; }
     bool IsShaderCollect() { return false; }
     bool IsUserfaultfdTracking() { return false; }
@@ -305,6 +313,9 @@ public:
     bool IsTrophyPopupDisabled() { return false; }
     int GetVolumeSlider() { return 100; }
     int GetAudioBackend() { return 0; } // 0 = SDL
+
+private:
+    std::atomic<bool> readback_linear_async_override_{true};
 };
 
 #define EmulatorSettings (*EmulatorSettingsImpl::GetInstance())

@@ -70,6 +70,10 @@ public:
         return *rasterizer.get();
     }
 
+    VideoCore::TextureCache& GetTextureCache() const {
+        return texture_cache;
+    }
+
     bool IsHDRSupported() const {
         return swapchain.HasHDR();
     }
