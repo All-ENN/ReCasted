@@ -1,8 +1,11 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <cmath>
+#include <cstdlib>
+#include <algorithm>
 #include <iostream>
 #include <filesystem>
+#include <string_view>
 #include "../../libs/imgui/imgui.h"
 #include "../../libs/imgui/backends/imgui_impl_sdl3.h"
 #include "../../libs/imgui/backends/imgui_impl_sdlrenderer3.h"
@@ -115,14 +118,28 @@ int main(int argc, char* argv[]) {
 
     SDL_SetWindowMinimumSize(window, (int)(1024 * ui_scale), (int)(600 * ui_scale));
 
-    SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
+    // Use SDL's CPU software renderer by default so GPU drivers, DWM, and VRR
+    // (G-Sync / FreeSync / Adaptive Sync) never classify the launcher as a 3D/game window
+    // and lock the display refresh rate to 60 Hz.
+    const char* render_driver_env = std::getenv("SDL_RENDER_DRIVER");
+    const char* requested_driver =
+        (render_driver_env && render_driver_env[0] != '\0') ? nullptr : SDL_SOFTWARE_RENDERER;
+    SDL_Renderer* renderer = SDL_CreateRenderer(window, requested_driver);
+    if (!renderer && requested_driver != nullptr) {
+        renderer = SDL_CreateRenderer(window, nullptr);
+    }
     if (!renderer) {
         std::cerr << "[Launcher] SDL_CreateRenderer failed: " << SDL_GetError() << "\n";
         SDL_DestroyWindow(window);
         SDL_Quit();
         return 1;
     }
-    SDL_SetRenderVSync(renderer, 1);
+    const char* renderer_name = SDL_GetRendererName(renderer);
+    const bool is_software_renderer =
+        renderer_name && std::string_view(renderer_name) == SDL_SOFTWARE_RENDERER;
+    if (!is_software_renderer) {
+        SDL_SetRenderVSync(renderer, 1);
+    }
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 
     // Setup ImGui
@@ -155,9 +172,13 @@ int main(int argc, char* argv[]) {
 
     bool running = true;
     int frame_count = 0;
+    int frames_to_render = 4;
     bool rendered_once = false;
     bool prev_proc_running = false;
     auto handle_event = [&](const SDL_Event& event) {
+        if (event.type != SDL_EVENT_POLL_SENTINEL) {
+            frames_to_render = std::max(frames_to_render, 4);
+        }
         ImGui_ImplSDL3_ProcessEvent(&event);
         if (event.type == SDL_EVENT_QUIT) {
             running = false;
@@ -209,20 +230,42 @@ int main(int argc, char* argv[]) {
         const bool unfocused_while_playing =
             proc_running && ((win_flags & SDL_WINDOW_INPUT_FOCUS) == 0);
 
-        if (rendered_once && dump_screenshot_path.empty() && !proc_state_changed &&
-            (hidden_or_occluded || unfocused_while_playing)) {
-            // Suspend background D3D11/Vulkan UI rendering and SDL_RenderPresent while the game
-            // is focused (or launcher is minimized/occluded) to avoid GPU/DWM flip-queue contention.
-            if (SDL_WaitEventTimeout(&event, 200)) {
-                handle_event(event);
+        if (rendered_once && dump_screenshot_path.empty() && !proc_state_changed) {
+            if (hidden_or_occluded || unfocused_while_playing) {
+                // Suspend UI rendering and SDL_RenderPresent while the game is focused
+                // (or launcher is minimized/occluded).
+                if (SDL_WaitEventTimeout(&event, 200)) {
+                    handle_event(event);
+                }
+                continue;
             }
-            continue;
+            const bool continuous_ui =
+                launcher.NeedsContinuousRender() || ImGui::IsAnyMouseDown();
+            if (frames_to_render <= 0 && !continuous_ui) {
+                const int wait_ms =
+                    (proc_running || launcher.IsPreparing()) ? 100 : (io.WantTextInput ? 400 : 500);
+                if (SDL_WaitEventTimeout(&event, wait_ms)) {
+                    handle_event(event);
+                    while (SDL_PollEvent(&event)) {
+                        handle_event(event);
+                    }
+                    if (!running) {
+                        break;
+                    }
+                } else {
+                    if (io.WantTextInput || launcher.PollIdleUpdates()) {
+                        frames_to_render = std::max(frames_to_render, 2);
+                    }
+                    continue;
+                }
+            }
         }
         prev_proc_running = proc_running;
 
         // Frame start
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        io.DeltaTime = std::min(io.DeltaTime, 0.25f);
 
         SDL_Texture* target_tex = nullptr;
         if (!dump_screenshot_path.empty() && explicit_size) {
@@ -244,8 +287,21 @@ int main(int argc, char* argv[]) {
         if (io.DisplayFramebufferScale.x > 0.0f && io.DisplayFramebufferScale.y > 0.0f) {
             SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
         }
-        SDL_SetRenderDrawColorFloat(renderer, 0.094f, 0.094f, 0.094f, 1.0f);
+        const ImVec4 bg_content = rc::UITheme::BgContent();
+        const ImVec4 bg_sidebar = rc::UITheme::BgSidebar();
+        SDL_SetRenderDrawColorFloat(renderer, bg_content.x, bg_content.y, bg_content.z, 1.0f);
         SDL_RenderClear(renderer);
+
+        const float header_h = 56.0f * ui_scale;
+        const float sidebar_w = 220.0f * ui_scale;
+        SDL_SetRenderDrawColorFloat(renderer, bg_sidebar.x, bg_sidebar.y, bg_sidebar.z, 1.0f);
+        const SDL_FRect header_rect = {0.0f, 0.0f, io.DisplaySize.x, header_h};
+        SDL_RenderFillRect(renderer, &header_rect);
+        if (io.DisplaySize.y > header_h) {
+            const SDL_FRect sidebar_rect = {0.0f, header_h, sidebar_w, io.DisplaySize.y - header_h};
+            SDL_RenderFillRect(renderer, &sidebar_rect);
+        }
+
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
 
         if (!dump_screenshot_path.empty()) {
@@ -271,8 +327,11 @@ int main(int argc, char* argv[]) {
 
         SDL_RenderPresent(renderer);
         rendered_once = true;
+        if (frames_to_render > 0) {
+            --frames_to_render;
+        }
 
-        // Throttle launcher UI while active in menu or focused on a secondary display.
+        // Throttle active frames while interacting or polling running game logs.
         Uint64 frame_elapsed = SDL_GetTicks() - frame_start;
         Uint32 target_frame_ms = proc_running ? 33 : 16;
         if (frame_elapsed < target_frame_ms) {

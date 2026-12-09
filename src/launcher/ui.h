@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include "config.h"
 #include "launcher_process.h"
 #include "file_patcher.h"
@@ -99,6 +100,9 @@ public:
     void SetForceCloseOnExit(bool val) { force_close_on_exit_ = val; }
     bool LaunchGame();
     bool IsProcessRunning() { return process_manager_.IsRunning(); }
+    bool IsPreparing() const { return is_preparing_.load(); }
+    bool NeedsContinuousRender() const { return copy_feedback_timer_ > 0.0f || !rebinding_action_.empty(); }
+    bool PollIdleUpdates();
     bool ShouldCloseAfterGameExit();
 
     std::vector<std::string> DetectGameInstallations();
@@ -121,7 +125,9 @@ private:
     std::string flat_log_text_;
     size_t last_log_count_{0};
     bool should_scroll_bottom_{true};
-    bool is_preparing_{false};
+    std::atomic<bool> is_preparing_{false};
+    bool last_is_preparing_{false};
+    size_t last_prep_log_len_{0};
     bool auto_launch_pending_{false};
     bool force_close_on_exit_{false};
     bool game_launched_in_session_{false};
@@ -134,7 +140,7 @@ private:
     std::string pending_game_path_;
     bool has_pending_game_path_{false};
 
-    void ProcessPendingUpdates();
+    bool ProcessPendingUpdates();
 
     // Layout Sections
     void RenderHeader(float width, float height);
@@ -182,7 +188,7 @@ private:
     // Helper utilities
     void UpdateManualCommandFromConfig();
     bool ValidateGameDirectory(const std::filesystem::path& dir, bool& has_eboot, bool& has_core, bool& has_content);
-    void SyncConfigFromGameFiles(bool force_all, bool throttle, bool log_changes);
+    bool SyncConfigFromGameFiles(bool force_all, bool throttle, bool log_changes);
     bool ApplyGameFilesPatch(bool create_if_missing, std::string* error_msg = nullptr);
 
     // Game config file sync state (detects external edits to pkg_settings.set / commandline.txt)

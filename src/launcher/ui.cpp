@@ -225,7 +225,7 @@ static std::string ReadSmallTextFile(const std::filesystem::path& path) {
     return ss.str();
 }
 
-void LauncherUI::SyncConfigFromGameFiles(bool force_all, bool throttle, bool log_changes) {
+bool LauncherUI::SyncConfigFromGameFiles(bool force_all, bool throttle, bool log_changes) {
     std::error_code ec;
     std::filesystem::path game_dir = app_dir_ / config_.game_path;
 
@@ -239,13 +239,13 @@ void LauncherUI::SyncConfigFromGameFiles(bool force_all, bool throttle, bool log
     auto now = std::chrono::steady_clock::now();
     if (!force_all && throttle && last_file_sync_check_.time_since_epoch().count() != 0) {
         if (now - last_file_sync_check_ < std::chrono::milliseconds(500)) {
-            return;
+            return false;
         }
     }
     last_file_sync_check_ = now;
 
     if (!std::filesystem::exists(game_dir, ec)) {
-        return;
+        return false;
     }
 
     std::vector<std::string> notes;
@@ -291,6 +291,7 @@ void LauncherUI::SyncConfigFromGameFiles(bool force_all, bool throttle, bool log
             process_manager_.AppendLog("[" + GetCurrentTimeString() + "] [Sync] Detected changes in game files: " + summary);
         }
     }
+    return changed;
 }
 
 bool LauncherUI::ApplyGameFilesPatch(bool create_if_missing, std::string* error_msg) {
@@ -501,7 +502,7 @@ void LauncherUI::SetGamePath(const std::string& path) {
     }
 }
 
-void LauncherUI::ProcessPendingUpdates() {
+bool LauncherUI::ProcessPendingUpdates() {
     std::string new_path;
     {
         std::lock_guard<std::mutex> lock(pending_mutex_);
@@ -512,7 +513,42 @@ void LauncherUI::ProcessPendingUpdates() {
     }
     if (!new_path.empty()) {
         SetGamePath(new_path);
+        return true;
     }
+    return false;
+}
+
+bool LauncherUI::PollIdleUpdates() {
+    bool updated = ProcessPendingUpdates();
+    if (SyncConfigFromGameFiles(false, true, true)) {
+        updated = true;
+    }
+    if (current_tab_ == LauncherTab::Play) {
+        process_manager_.LockLogs([&](const std::vector<std::string>& logs) {
+            if (logs.size() != last_log_count_) {
+                updated = true;
+            }
+        });
+    }
+    if (current_tab_ == LauncherTab::GameSetup) {
+        const bool prep_now = is_preparing_.load();
+        size_t prep_len = 0;
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            prep_len = prep_log_.size();
+        }
+        if (prep_now != last_is_preparing_ || prep_len != last_prep_log_len_) {
+            updated = true;
+        }
+    }
+    if (current_tab_ == LauncherTab::Trophies) {
+        int prev_unlocked = unlocked_count_;
+        CheckTrophiesRefresh();
+        if (unlocked_count_ != prev_unlocked) {
+            updated = true;
+        }
+    }
+    return updated;
 }
 
 // =============================================================================
@@ -852,7 +888,8 @@ void LauncherUI::Render() {
                                     ImGuiWindowFlags_NoMove |
                                     ImGuiWindowFlags_NoResize |
                                     ImGuiWindowFlags_NoSavedSettings |
-                                    ImGuiWindowFlags_NoBringToFrontOnFocus;
+                                    ImGuiWindowFlags_NoBringToFrontOnFocus |
+                                    ImGuiWindowFlags_NoBackground;
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::Begin("LauncherRootWindow", nullptr, window_flags);
@@ -881,7 +918,7 @@ void LauncherUI::Render() {
 // Header (Pure minimalist brand block: "ReCasted" in white, no subtitles)
 // =============================================================================
 void LauncherUI::RenderHeader(float width, float height) {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgSidebar());
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * scale_, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
@@ -912,7 +949,7 @@ void LauncherUI::RenderHeader(float width, float height) {
 // Sidebar Navigation (matching .sidebar & .nav-tab-btn from style.css)
 // =============================================================================
 void LauncherUI::RenderSidebar(float width, float height) {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgSidebar());
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 12.0f * scale_));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
@@ -975,7 +1012,7 @@ void LauncherUI::RenderSidebar(float width, float height) {
 // Content Area Container
 // =============================================================================
 void LauncherUI::RenderContentArea(float width, float height) {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgContent());
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f * scale_, 16.0f * scale_));
 
     ImGui::BeginChild("LauncherContentArea", ImVec2(width, height), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_None);
@@ -4143,7 +4180,16 @@ void LauncherUI::RenderGameSetupTab() {
         ImGui::EndTable();
     }
 
-    if (is_preparing_ || !prep_log_.empty()) {
+    std::string prep_log_copy;
+    const bool prep_active = is_preparing_.load();
+    {
+        std::lock_guard<std::mutex> lk(pending_mutex_);
+        prep_log_copy = prep_log_;
+    }
+    last_is_preparing_ = prep_active;
+    last_prep_log_len_ = prep_log_copy.size();
+
+    if (prep_active || !prep_log_copy.empty()) {
         ImGui::Dummy(ImVec2(0, 8));
 
         float prep_log_h = 130.0f;
@@ -4151,7 +4197,7 @@ void LauncherUI::RenderGameSetupTab() {
         ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
         ImGui::BeginChild("PrepLogChild", ImVec2(0.0f, prep_log_h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
         if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
-        ImGui::TextUnformatted(prep_log_.c_str());
+        ImGui::TextUnformatted(prep_log_copy.c_str());
         if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 32.0f) {
             ImGui::SetScrollHereY(1.0f);
         }
