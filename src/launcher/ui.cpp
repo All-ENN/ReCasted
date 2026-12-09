@@ -1994,6 +1994,8 @@ bool LauncherUI::IsSettingActive(const std::string& key) const {
     if (key == "1080p") return config_.graphics.resolution_mode == "1080p";
     if (key == "900p") return config_.graphics.resolution_mode == "900p";
     if (key == "720p") return config_.graphics.resolution_mode == "720p";
+    if (key == "480p") return config_.graphics.resolution_mode == "480p";
+    if (key == "240p") return config_.graphics.resolution_mode == "240p";
     if (key == "force_60fps") return config_.graphics.force_60fps;
     if (key == "motion_blur") return config_.graphics.motion_blur;
     if (key == "disable_bloom") return config_.graphics.disable_bloom;
@@ -2020,6 +2022,8 @@ std::string LauncherUI::GetSettingDisplayName(const std::string& key) const {
     if (key == "1080p") return "1080p Resolution Mode";
     if (key == "900p") return "900p Performance Mode";
     if (key == "720p") return "720p Performance Mode";
+    if (key == "480p") return "480p Performance Mode";
+    if (key == "240p") return "240p Performance Mode";
     if (key == "force_60fps") return "Force 60 FPS Target";
     if (key == "motion_blur") return "Motion Blur";
     if (key == "disable_bloom") return "Disable Bloom";

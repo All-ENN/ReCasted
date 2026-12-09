@@ -5,7 +5,7 @@ description = "Overrides internal swapchain resolution for 1440p and 4K displays
 version = "1.0.0"
 builds = ["CUSA01073", "CUSA01047"]
 requires = ["unlock_alloc_limits"]
-incompatible = ["ultrawide.toml", "neo_mode"]
+incompatible = ["ultrawide.toml", "aspect_16_10.toml", "neo_mode"]
 
 [param.resolution]
 type = "preset"
