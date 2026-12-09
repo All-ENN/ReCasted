@@ -1706,6 +1706,60 @@ bool Backend::DispatchLunaReactiveMask(ExternalImageResource& post_alpha_srv,
     return true;
 }
 
+bool Backend::SnapshotExternalImage(ExternalImageResource& src, ManagedImage& dst,
+                                    FfxSurfaceFormat format, u32 width, u32 height,
+                                    const wchar_t* name) {
+    if (!impl_ || !src.image || width == 0 || height == 0) {
+        return false;
+    }
+
+    FfxCreateResourceDescription desc{};
+    desc.heapType = FFX_HEAP_TYPE_DEFAULT;
+    desc.resourceDescription.type = FFX_RESOURCE_TYPE_TEXTURE2D;
+    desc.resourceDescription.format = format;
+    desc.resourceDescription.width = width;
+    desc.resourceDescription.height = height;
+    desc.resourceDescription.depth = 1u;
+    desc.resourceDescription.mipCount = 1u;
+    desc.resourceDescription.usage = FFX_RESOURCE_USAGE_READ_ONLY;
+    desc.initialState = FFX_RESOURCE_STATE_COMPUTE_READ;
+    desc.name = name;
+    if (!EnsureManagedImage(dst, desc)) {
+        return false;
+    }
+
+    const vk::ImageLayout restore_layout =
+        (src.layout == vk::ImageLayout::eUndefined ||
+         src.layout == vk::ImageLayout::ePreinitialized)
+            ? vk::ImageLayout::eShaderReadOnlyOptimal
+            : src.layout;
+
+    Impl::TransitionExternal(impl_->scheduler, src, vk::ImageLayout::eTransferSrcOptimal,
+                             vk::PipelineStageFlagBits2::eTransfer,
+                             vk::AccessFlagBits2::eTransferRead);
+    Impl::TransitionExternal(impl_->scheduler, dst.res, vk::ImageLayout::eTransferDstOptimal,
+                             vk::PipelineStageFlagBits2::eTransfer,
+                             vk::AccessFlagBits2::eTransferWrite);
+
+    const vk::ImageCopy region{
+        .srcSubresource = {.aspectMask = src.aspect, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1},
+        .srcOffset = {0, 0, 0},
+        .dstSubresource = {.aspectMask = dst.res.aspect, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1},
+        .dstOffset = {0, 0, 0},
+        .extent = {width, height, 1u},
+    };
+    impl_->scheduler.CopyImage(src.image, vk::ImageLayout::eTransferSrcOptimal, dst.res.image,
+                               vk::ImageLayout::eTransferDstOptimal, std::span{&region, 1});
+
+    Impl::TransitionExternal(impl_->scheduler, src, restore_layout,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderRead);
+    Impl::TransitionExternal(impl_->scheduler, dst.res, vk::ImageLayout::eShaderReadOnlyOptimal,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderRead);
+    return true;
+}
+
 bool Backend::DispatchStandaloneRcas(ExternalImageResource& input_srv,
                                      ExternalImageResource& output_uav, u32 width, u32 height,
                                      float sharpness) {

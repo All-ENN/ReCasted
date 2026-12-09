@@ -6218,7 +6218,7 @@ bool Rasterizer::TryExecuteFsr3Compute(const ComputePipeline& pipeline, u32 dim_
     }
     const auto& cs = pipeline.GetStage(Shader::SwStage::Compute);
     if (cs.pgm_hash != Fsr3::kHashTaaApply && cs.pgm_hash != Fsr3::kHashTaaApplyUpsample &&
-        cs.pgm_hash != Fsr3::kHashTaaSharpen) {
+        cs.pgm_hash != Fsr3::kHashTaaSharpen && cs.pgm_hash != Fsr3::kHashMbDownsampleHalf) {
         return false;
     }
 
@@ -6248,8 +6248,9 @@ bool Rasterizer::TryExecuteFsr3Compute(const ComputePipeline& pipeline, u32 dim_
     }
 
     std::array<u32, 64> cb0_dwords{};
-    const u32 cb0_count =
-        (cs.pgm_hash == Fsr3::kHashTaaSharpen) ? 0u : ReadStageRoBufferDwords(cs, 0, 0, cb0_dwords);
+    const bool needs_cb0 =
+        cs.pgm_hash == Fsr3::kHashTaaApply || cs.pgm_hash == Fsr3::kHashTaaApplyUpsample;
+    const u32 cb0_count = needs_cb0 ? ReadStageRoBufferDwords(cs, 0, 0, cb0_dwords) : 0u;
 
     const Fsr3::ComputePassInput input{
         .pgm_hash = cs.pgm_hash,

@@ -134,10 +134,14 @@ void Fsr3Pass::Shutdown() {
 void Fsr3Pass::DestroyContext() {
     if (backend_) {
         backend_->DestroyManagedImage(reactive_mask_tex_);
+        backend_->DestroyManagedImage(pre_mb_color_tex_);
         backend_->DestroyManagedImage(dilated_depth_tex_);
         backend_->DestroyManagedImage(dilated_mv_tex_);
         backend_->DestroyManagedImage(reconstructed_depth_tex_);
     }
+    has_pre_mb_color_ = false;
+    pre_mb_color_w_ = 0;
+    pre_mb_color_h_ = 0;
     if (ctx_created_) {
         ffxFsr3UpscalerContextDestroy(&fsr_ctx_);
         ctx_created_ = false;
@@ -259,6 +263,40 @@ void Fsr3Pass::ObserveDepthLinearize(VideoCore::ImageId depth_id,
     }
 }
 
+void Fsr3Pass::ObserveMbDownsampleHalf(const ComputePassInput& input) {
+    if (!backend_) {
+        return;
+    }
+    auto resolve_img = [this](VideoCore::ImageId id) -> VideoCore::Image* {
+        return id ? &texture_cache_.GetImage(id) : nullptr;
+    };
+    const BoundImageSlot* color_slot = FindByFormat(
+        input.images, texture_cache_, resolve_img, false, vk::Format::eB10G11R11UfloatPack32, 2);
+    VideoCore::Image* color_img = color_slot ? resolve_img(color_slot->image_id) : nullptr;
+    if (!color_img || !color_img->backing || !color_slot || !color_slot->view ||
+        color_img->info.size.width < 64 || color_img->info.size.height < 64) {
+        return;
+    }
+
+    ExternalImageResource ext_color{};
+    InitExternalFromImage(*color_img, color_slot->view, {}, ext_color);
+    const u32 w = color_img->info.size.width;
+    const u32 h = color_img->info.size.height;
+    const bool ok = backend_->SnapshotExternalImage(
+        ext_color, pre_mb_color_tex_, FFX_SURFACE_FORMAT_R11G11B10_FLOAT, w, h,
+        L"FSR3_PreMbForward");
+    SyncImageState(*color_img, ext_color);
+    if (ok) {
+        pre_mb_color_w_ = w;
+        pre_mb_color_h_ = h;
+        has_pre_mb_color_ = true;
+        if (!first_pre_mb_logged_) {
+            first_pre_mb_logged_ = true;
+            LOG_INFO(Render_Vulkan, "FSR3 captured Pre-MB Forward snapshot: {}x{}", w, h);
+        }
+    }
+}
+
 bool Fsr3Pass::TryExecuteCompute(const ComputePassInput& input, const PassConfig& cfg) {
     if (!cfg.enabled) {
         if (ctx_created_) {
@@ -267,10 +305,11 @@ bool Fsr3Pass::TryExecuteCompute(const ComputePassInput& input, const PassConfig
         return false;
     }
 
+    const bool is_mb_downsample = input.pgm_hash == kHashMbDownsampleHalf;
     const bool is_taa_apply =
         input.pgm_hash == kHashTaaApply || input.pgm_hash == kHashTaaApplyUpsample;
     const bool is_taa_sharpen = input.pgm_hash == kHashTaaSharpen;
-    if (!is_taa_apply && !is_taa_sharpen) {
+    if (!is_mb_downsample && !is_taa_apply && !is_taa_sharpen) {
         return false;
     }
 
@@ -295,6 +334,13 @@ bool Fsr3Pass::TryExecuteCompute(const ComputePassInput& input, const PassConfig
         if (!unsupported_logged_) {
             unsupported_logged_ = true;
             LOG_WARNING(Render_Vulkan, "FSR3 disabled (falling back to native TAA): {}", reason);
+        }
+        return false;
+    }
+
+    if (is_mb_downsample) {
+        if (bypass_mode != 1 && cfg.reactive_mode != ReactiveMode::Off) {
+            ObserveMbDownsampleHalf(input);
         }
         return false;
     }
@@ -434,17 +480,25 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
     ExternalImageResource ext_mask{};
     bool has_reactive = false;
 
+    const bool use_pre_mb =
+        has_pre_mb_color_ && pre_mb_color_tex_.res.image && pre_mb_color_tex_.res.srv_view &&
+        pre_mb_color_w_ == color_img->info.size.width &&
+        pre_mb_color_h_ == color_img->info.size.height;
+    has_pre_mb_color_ = false;
+    ExternalImageResource& reactive_color = use_pre_mb ? pre_mb_color_tex_.res : ext_color;
+
     if (cfg.reactive_mode == ReactiveMode::Luna && opaque_img && opaque_slot && opaque_slot->view) {
         InitExternalFromImage(*opaque_img, opaque_slot->view, {}, ext_opaque);
-        const bool use_taa_mask = mask_img && mask_slot && mask_slot->view &&
-                                  mask_img->info.size.width > 4 &&
-                                  mask_img->info.size.height > 4;
-        if (use_taa_mask) {
-            InitExternalFromImage(*mask_img, mask_slot->view, {}, ext_mask);
-        }
-        has_reactive = backend_->DispatchLunaReactiveMask(ext_color, ext_opaque, ext_mask,
+        // Temporal Aa Mask Target (eR8Unorm, half-res) is only bound when Motion Blur runs and
+        // holds MB's smooth [0..1] blur coverage mask (weighted by 0.4 in Luna's TAA), not
+        // transparency reactivity; feeding it into FSR3 saturates d.reactive during camera motion
+        // and drops temporal history. When Motion Blur runs, compare Pre-MB Forward Target against
+        // Post Opaque Target so MB-smeared opaque edges don't trigger false reactivity.
+        (void)mask_slot;
+        (void)mask_img;
+        has_reactive = backend_->DispatchLunaReactiveMask(reactive_color, ext_opaque, ext_mask,
                                                           reactive_mask_tex_.res, clamped_render_w,
-                                                          clamped_render_h, use_taa_mask);
+                                                          clamped_render_h, false);
     } else if (cfg.reactive_mode == ReactiveMode::Auto && opaque_img && opaque_slot &&
                opaque_slot->view) {
         InitExternalFromImage(*opaque_img, opaque_slot->view, {}, ext_opaque);
@@ -455,7 +509,8 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
                                                         opaque_img->info.size.height,
                                                         FFX_RESOURCE_USAGE_READ_ONLY,
                                                         L"LunaPostOpaque");
-        rdesc.colorPreUpscale = MakeExternalFfxResource(&ext_color, FFX_SURFACE_FORMAT_R11G11B10_FLOAT,
+        rdesc.colorPreUpscale = MakeExternalFfxResource(&reactive_color,
+                                                        FFX_SURFACE_FORMAT_R11G11B10_FLOAT,
                                                         color_img->info.size.width,
                                                         color_img->info.size.height,
                                                         FFX_RESOURCE_USAGE_READ_ONLY,

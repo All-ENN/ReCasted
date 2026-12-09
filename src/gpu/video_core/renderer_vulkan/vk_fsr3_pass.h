@@ -28,6 +28,7 @@ namespace Vulkan::Fsr3 {
 
 inline constexpr u64 kHashDepthLinearize = 0x000000000dac375bULL;
 inline constexpr u64 kHashGenLinFloatDepth = 0x000000006809cccbULL;
+inline constexpr u64 kHashMbDownsampleHalf = 0x000000002655cbd4ULL;
 inline constexpr u64 kHashTaaApply = 0x000000004595ddd5ULL;
 inline constexpr u64 kHashTaaApplyUpsample = 0x00000000282474e9ULL;
 inline constexpr u64 kHashTaaSharpen = 0x0000000017f7e64aULL;
@@ -87,6 +88,7 @@ private:
     bool EnsureContext(u32 max_render_w, u32 max_render_h, u32 max_upscale_w, u32 max_upscale_h,
                        bool allow_fp16);
     void DestroyContext();
+    void ObserveMbDownsampleHalf(const ComputePassInput& input);
     bool HandleTaaApply(const ComputePassInput& input, const PassConfig& cfg);
     bool HandleTaaSharpen(const ComputePassInput& input, const PassConfig& cfg);
 
@@ -106,9 +108,13 @@ private:
     u32 ctx_max_upscale_h_{0};
 
     ManagedImage reactive_mask_tex_{};
+    ManagedImage pre_mb_color_tex_{};
     ManagedImage dilated_depth_tex_{};
     ManagedImage dilated_mv_tex_{};
     ManagedImage reconstructed_depth_tex_{};
+    bool has_pre_mb_color_{false};
+    u32 pre_mb_color_w_{0};
+    u32 pre_mb_color_h_{0};
 
     VideoCore::ImageId cached_depth_id_{};
     u64 cached_depth_uid_{0};
@@ -124,6 +130,7 @@ private:
     bool depth_miss_logged_{false};
     bool first_apply_logged_{false};
     bool first_sharpen_logged_{false};
+    bool first_pre_mb_logged_{false};
 };
 
 } // namespace Vulkan::Fsr3

@@ -85,6 +85,12 @@ public:
                                 ExternalImageResource& output_uav, u32 width, u32 height,
                                 float sharpness);
 
+    /// Copies @p src into @p dst before in-place post-processing (e.g. Motion Blur) mutates @p src,
+    /// then restores @p src to its original layout for the immediately following guest dispatch.
+    bool SnapshotExternalImage(ExternalImageResource& src, ManagedImage& dst,
+                               FfxSurfaceFormat format, u32 width, u32 height,
+                               const wchar_t* name);
+
     /// Waits for GPU idle and releases any remaining backend objects (for clean shutdown).
     void Shutdown();
 
