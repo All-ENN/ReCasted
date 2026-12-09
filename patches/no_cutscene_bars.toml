@@ -1,0 +1,30 @@
+[meta]
+title = "Disable Cutscene Black Bars"
+author = "ALR Labs"
+description = "Removes horizontal cinema black bars in real-time cutscenes and scripted letterboxed gameplay moments across all aspect ratios (16:9, 16:10, 21:9/32:9), while preserving full target resolution instead of downgrading to 1920x800."
+version = "1.0.0"
+builds = ["CUSA01073", "CUSA01047"]
+
+[[patch]]
+name = "cinema_bars_trigger_disable"
+# Matches the cinema bars condition in the render-mode selector (FUN_0282d3f0, at 0x0282d5d1..0x0282d5f0).
+# Offset +30 (0x0282d5ef) targets 'JE 0x0282d644' (74 53) after 'TEST BYTE PTR [RCX+0x30], 0x4'
+# and forces 'JMP 0x0282d644' (EB 53). This bypasses setting DAT_0574f4ac=6 (1920x800), DAT_0574f4b0=3,
+# DAT_0574d074=1 on SDR/base setups as well as DAT_05b9dffb=1 on Neo/16:10 setups.
+# Strictly disjoint from aspect_16_10.toml (which starts scanning at 0x0282d5f1).
+pattern = "48 C1 EA 20 48 C1 EE 20 48 29 F2 75 08 89 FA 44 89 C6 48 29 F2 48 85 D2 75 59 F6 41 30 04 74 53"
+offset = 30
+expect = "74 53"
+write = "EB 53"
+
+[[patch]]
+name = "cinema_bars_draw_disable"
+# Matches the overlay draw guard in HUD/letterbox renderer (FUN_0279b350, at 0x0279b96d..0x0279b986).
+# Offset +6 (0x0279b973) targets 'JE 0x0279ba12' (0F 84 99 00 00 00) after 'CMP BYTE PTR [RCX], 0'
+# and forces 'JMP 0x0279ba12; NOP' (E9 9A 00 00 00 90) so the two black bar quads are never emitted
+# even if another system sets the overlay flag directly.
+# Strictly disjoint from aspect_16_10.toml (which starts scanning at 0x0279b997).
+pattern = "49 89 07 80 39 00 0F 84 99 00 00 00 48 8D 05 ?? ?? ?? ?? 4C 8B B8 70 02 00 00"
+offset = 6
+expect = "0F 84 99 00 00 00"
+write = "E9 9A 00 00 00 90"
