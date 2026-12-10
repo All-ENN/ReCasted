@@ -1,6 +1,7 @@
 #ifndef RC_RUNTIME_MOUSE_CAMERA_H
 #define RC_RUNTIME_MOUSE_CAMERA_H
 
+#include "runtime_hook.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -11,9 +12,12 @@ extern "C" {
 /**
  * Installs AOT inline hooks on Luna Engine's third-person and first-person
  * camera angle integrators when RC_MOUSE_RAW=1 is set.
+ * Resolves all 7 hooks via unique AOB signatures transactionally before patching.
  * Must be called before guest code segments are protected read-only/RX.
  */
-void runtime_mouse_camera_install(unsigned char *image, size_t size, void *tramp_buf, size_t tramp_cap);
+void runtime_mouse_camera_install(unsigned char *image, size_t size,
+                                  const RcRuntimeSegment *segments, uint64_t ns,
+                                  void *tramp_buf, size_t tramp_cap);
 
 /**
  * Feeds raw relative mouse deltas (pixels) and pad look state sampled on the

@@ -1175,9 +1175,9 @@ int main(int argc, char **argv) {
     if (!cpu_only) bbgpu_patch_image(image, size);
     patch_sse4a(image, size, segments, ns, sse4a_trampolines, sse4a_tramp_cap);
     patch_red_zones(image, size, segments, ns, rz_trampolines, rz_tramp_cap);
-    runtime_occlusion_static_install(image, size, occl_trampolines, occl_tramp_cap);
-    runtime_mouse_camera_install(image, size, mouse_trampolines, mouse_tramp_cap);
-    runtime_exit_menu_install(image, size, exit_trampolines, exit_tramp_cap);
+    runtime_occlusion_static_install(image, size, (const RcRuntimeSegment *)segments, ns, occl_trampolines, occl_tramp_cap);
+    runtime_mouse_camera_install(image, size, (const RcRuntimeSegment *)segments, ns, mouse_trampolines, mouse_tramp_cap);
+    runtime_exit_menu_install(image, size, (const RcRuntimeSegment *)segments, ns, exit_trampolines, exit_tramp_cap);
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif

@@ -17,11 +17,24 @@
 
 namespace {
 
-// Targeted function offsets in Ratchet & Clank PS4 v1.09 (eboot.bin)
-// In Ghidra, base is 0x01000000. In loader image, base is 0x0.
-// Offset in image = Ghidra Address - 0x01000000.
-constexpr uintptr_t kOffset_OcclInit = 0x0175cab0;
-constexpr uintptr_t kOffset_XMemFree = 0x0184b560;
+// AOB signatures for OcclusionBuffer::Init and XMemFree (address-independent across 1.09 builds).
+constexpr const char* kAob_OcclInit =
+    "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 e4 e0 48 81 ec ?? ?? ?? ?? "
+    "48 8b 05 ?? ?? ?? ?? 45 89 cc 4d 89 c7 41 89 d5 41 89 f6 48 89 fb "
+    "48 8b 00 48 89 84 24 ?? ?? ?? ?? e8 ?? ?? ?? ?? 48 8d 3d ?? ?? ?? ?? "
+    "48 89 44 24 ?? e8 ?? ?? ?? ?? 48 8d 05 ?? ?? ?? ?? "
+    "be 10 00 00 00 41 b9 10 00 00 00 41 b8 00 01 00 00";
+
+constexpr const char* kAob_XMemFreePrimary =
+    "55 48 89 e5 53 50 48 89 fb 48 8d 3d ?? ?? ?? ?? 48 89 de e8 ?? ?? ?? ?? "
+    "84 c0 74 09 48 8d 3d ?? ?? ?? ?? eb 07 48 8d 3d ?? ?? ?? ?? 48 89 de "
+    "48 83 c4 08 5b 5d e9 ?? ?? ?? ?? 90 90 90 90 90 90 "
+    "55 48 89 e5 41 57 41 56 53 50 48 8d 1d ?? ?? ?? ?? c7 05 ?? ?? ?? ?? ba 6e 90 3e";
+
+constexpr const char* kAob_XMemFreeCore =
+    "55 48 89 e5 53 50 48 89 fb 48 8d 3d ?? ?? ?? ?? 48 89 de e8 ?? ?? ?? ?? "
+    "84 c0 74 09 48 8d 3d ?? ?? ?? ?? eb 07 48 8d 3d ?? ?? ?? ?? 48 89 de "
+    "48 83 c4 08 5b 5d e9 ?? ?? ?? ??";
 
 // Expected 6-byte prologue of OcclusionBuffer::Init (push rbp; mov rbp, rsp; push r15)
 const uint8_t kExpected_OcclInit[6] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
@@ -252,56 +265,47 @@ static void ABI Hook_OcclusionBuffer_Init(void* self, int width, int height, voi
     fflush(stdout);
 }
 
-static bool create_hook(unsigned char* target, const uint8_t* expected_prologue,
-                        void* hook_fn, void** orig_trampoline,
-                        uint8_t* tramp_buf, size_t* tramp_used, size_t tramp_cap) {
-    if (memcmp(target, expected_prologue, 6) != 0) {
-        fprintf(stderr, "[OcclStatic] Warning: prologue mismatch at %p, expected: %02x %02x %02x %02x %02x %02x, got: %02x %02x %02x %02x %02x %02x\n",
-                target, expected_prologue[0], expected_prologue[1], expected_prologue[2],
-                expected_prologue[3], expected_prologue[4], expected_prologue[5],
-                target[0], target[1], target[2], target[3], target[4], target[5]);
+static bool resolve_xmem_free(const unsigned char* image, size_t size,
+                              const RcRuntimeSegment* segments, uint64_t ns,
+                              uint64_t* out_offset) {
+    rc::hook::AobScanResult primary = rc::hook::FindPatternAll(
+        image, size, segments, ns, kAob_XMemFreePrimary, true);
+    if (primary.status == rc::hook::AobStatus::Unique) {
+        *out_offset = primary.offsets[0];
+        return true;
+    }
+
+    // Fallback across builds where neighboring function padding changed: allow multiple
+    // ICF-unmerged clones ONLY if every match resolves identical pool globals and callees.
+    rc::hook::AobScanResult core = rc::hook::FindPatternAll(
+        image, size, segments, ns, kAob_XMemFreeCore, true);
+    if (core.offsets.empty()) {
+        fprintf(stderr, "[OcclStatic] AOB 'XMemFree': 0 matches found.\n");
         return false;
     }
 
-    if (*tramp_used + 48 > tramp_cap) {
-        fprintf(stderr, "[OcclStatic] Error: trampoline buffer exhausted!\n");
-        return false;
+    uint64_t ref_p1a = 0, ref_chk = 0, ref_p1b = 0, ref_p2 = 0, ref_free = 0;
+    for (size_t i = 0; i < core.offsets.size(); ++i) {
+        uint64_t off = core.offsets[i];
+        uint64_t p1a = 0, chk = 0, p1b = 0, p2 = 0, fr = 0;
+        if (!rc::hook::ResolveRel32Target("OcclStatic", "XMemFree.pool1a", image, size, segments, ns, off + 9u, 3u, 7u, &p1a, false) ||
+            !rc::hook::ResolveRel32Target("OcclStatic", "XMemFree.check", image, size, segments, ns, off + 19u, 1u, 5u, &chk, true) ||
+            !rc::hook::ResolveRel32Target("OcclStatic", "XMemFree.pool1b", image, size, segments, ns, off + 28u, 3u, 7u, &p1b, false) ||
+            !rc::hook::ResolveRel32Target("OcclStatic", "XMemFree.pool2", image, size, segments, ns, off + 37u, 3u, 7u, &p2, false) ||
+            !rc::hook::ResolveRel32Target("OcclStatic", "XMemFree.free", image, size, segments, ns, off + 53u, 1u, 5u, &fr, true) ||
+            p1a != p1b) {
+            return false;
+        }
+        if (i == 0) {
+            ref_p1a = p1a; ref_chk = chk; ref_p1b = p1b; ref_p2 = p2; ref_free = fr;
+        } else if (p1a != ref_p1a || chk != ref_chk || p1b != ref_p1b || p2 != ref_p2 || fr != ref_free) {
+            fprintf(stderr, "[OcclStatic] AOB 'XMemFree': ambiguous clones (%zu matches with differing targets).\n",
+                    core.offsets.size());
+            return false;
+        }
     }
 
-    // 1. Near Relay in tramp_buf:
-    //    jmp qword ptr [rip + 0] (FF 25 00 00 00 00)
-    //    <64-bit absolute hook_fn>
-    uint8_t* relay = tramp_buf + *tramp_used;
-    *tramp_used += 16;
-    relay[0] = 0xff; relay[1] = 0x25;
-    relay[2] = 0x00; relay[3] = 0x00; relay[4] = 0x00; relay[5] = 0x00;
-    *(uint64_t*)(relay + 6) = (uint64_t)(uintptr_t)hook_fn;
-
-    // 2. Trampoline for calling original function:
-    //    <saved 6 bytes>
-    //    jmp qword ptr [rip + 0] (FF 25 00 00 00 00)
-    //    <64-bit absolute target + 6>
-    uint8_t* tramp = tramp_buf + *tramp_used;
-    *tramp_used += 24;
-    memcpy(tramp, expected_prologue, 6);
-    tramp[6]  = 0xff; tramp[7]  = 0x25;
-    tramp[8]  = 0x00; tramp[9]  = 0x00; tramp[10] = 0x00; tramp[11] = 0x00;
-    *(uint64_t*)(tramp + 12) = (uint64_t)(uintptr_t)(target + 6);
-    *orig_trampoline = (void*)tramp;
-
-    // 3. Patch target function entry:
-    //    jmp rel32 to relay (E9 rel32) + nop (90)
-    int64_t rel64 = (int64_t)(uintptr_t)relay - (int64_t)(uintptr_t)(target + 5);
-    if (rel64 < -0x7fffffffLL || rel64 > 0x7fffffffLL) {
-        fprintf(stderr, "[OcclStatic] Error: relay out of 32-bit jump range!\n");
-        return false;
-    }
-
-    target[0] = 0xe9;
-    int32_t rel32 = (int32_t)rel64;
-    memcpy(target + 1, &rel32, 4);
-    target[5] = 0x90; // NOP for 6th byte
-
+    *out_offset = core.offsets.back();
     return true;
 }
 
@@ -311,7 +315,9 @@ extern "C" {
 
 void runtime_occlusion_static_init(void) {}
 
-void runtime_occlusion_static_install(unsigned char* image, size_t size, void* tramp_buf, size_t tramp_cap) {
+void runtime_occlusion_static_install(unsigned char* image, size_t size,
+                                      const RcRuntimeSegment* segments, uint64_t ns,
+                                      void* tramp_buf, size_t tramp_cap) {
     const char* env_disabled = getenv("RC_ISOLATE_OCCLUSION_STATIC");
     if (env_disabled && env_disabled[0] == '0') {
         printf("[OcclStatic] RC_ISOLATE_OCCLUSION_STATIC=0: Hi-Z static occlusion isolation disabled.\n");
@@ -323,28 +329,30 @@ void runtime_occlusion_static_install(unsigned char* image, size_t size, void* t
         return;
     }
 
-    if (size < kOffset_OcclInit + sizeof(kExpected_OcclInit) || size <= kOffset_XMemFree) {
-        fprintf(stderr, "[OcclStatic] Image size (0x%zx) is too small for OcclusionBuffer::Init hook\n", size);
-        fallback_to_sync_readbacks("Guest image too small for OcclusionBuffer::Init hook");
+    uint64_t off_occl_init = 0;
+    uint64_t off_xmem_free = 0;
+    if (!rc::hook::FindUniquePattern("OcclStatic", "OcclusionBuffer::Init",
+                                     image, size, segments, ns, kAob_OcclInit, &off_occl_init) ||
+        !resolve_xmem_free(image, size, segments, ns, &off_xmem_free)) {
+        fallback_to_sync_readbacks("Failed to resolve unique AOB signatures for occlusion isolation");
         return;
     }
+
+    rc::hook::HookTransaction tx("OcclStatic", image, size, tramp_buf, tramp_cap);
+    tx.Add("OcclusionBuffer::Init", off_occl_init, kExpected_OcclInit, 6,
+           (void*)Hook_OcclusionBuffer_Init, (void**)&orig_OcclInit);
 
     size_t tramp_used = 0;
-    uint8_t* tramp_bytes = (uint8_t*)tramp_buf;
-
-    g_xmem_free = (XMemFree_Fn)(image + kOffset_XMemFree);
-
-    printf("[OcclStatic] Installing Hi-Z static occlusion texture isolation hooks...\n");
-
-    if (!create_hook(image + kOffset_OcclInit, kExpected_OcclInit,
-                     (void*)Hook_OcclusionBuffer_Init, (void**)&orig_OcclInit,
-                     tramp_bytes, &tramp_used, tramp_cap)) {
-        fprintf(stderr, "[OcclStatic] Failed to hook OcclusionBuffer::Init (0x%zx)\n", kOffset_OcclInit);
-        fallback_to_sync_readbacks("Failed to hook OcclusionBuffer::Init");
+    if (!tx.Commit(&tramp_used)) {
+        fallback_to_sync_readbacks("Failed to commit OcclusionBuffer::Init hook transaction");
         return;
     }
 
-    printf("[OcclStatic] Successfully hooked OcclusionBuffer::Init! (trampoline used: %zu / %zu bytes)\n",
+    g_xmem_free = (XMemFree_Fn)(image + off_xmem_free);
+
+    printf("[OcclStatic] Hooked OcclusionBuffer::Init (+0x%llx) & XMemFree (+0x%llx) via AOB (tramp=%zu/%zu bytes)\n",
+           static_cast<unsigned long long>(off_occl_init),
+           static_cast<unsigned long long>(off_xmem_free),
            tramp_used, tramp_cap);
 }
 

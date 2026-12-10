@@ -58,6 +58,7 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/sync_extra.cpp "$ROOT"/src/runtime/trace_gpu.cpp \
          "$ROOT"/src/common/trophy_db.cpp \
          "$ROOT"/src/loader/redzone_aot.cpp \
+         "$ROOT"/src/runtime/runtime_hook.cpp \
          "$ROOT"/src/runtime/runtime_occlusion_static.cpp \
          "$ROOT"/src/runtime/runtime_mouse_camera.cpp \
          "$ROOT"/src/runtime/runtime_exit_menu.cpp \

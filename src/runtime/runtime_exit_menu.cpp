@@ -1,5 +1,6 @@
 #include "runtime_exit_menu.h"
 #include "runtime.h"
+#include "runtime_hook.h"
 
 #include <algorithm>
 #include <cctype>
@@ -13,15 +14,33 @@
 
 namespace {
 
-// Guest offsets (Ghidra VA - 0x01000000) in eboot.bin (CUSA01073 / CUSA01047 v1.09).
-constexpr size_t kOffset_OpenFile     = 0x017d5ed0; // GFxFileOpener::OpenFile
-constexpr size_t kOffset_EICallback   = 0x017dbe40; // ExternalInterface::Callback
-constexpr size_t kOffset_GetCacheFile = 0x017d6040; // ScaleformMemoryFile constructor around CacheEntry
-constexpr size_t kOffset_GFxRelease   = 0x02320960; // GRefCountBase::Release
-constexpr size_t kOffset_HeapPtr      = 0x04a61bd0; // UI/Scaleform heap allocator singleton
+// AOB signatures for Scaleform file opener, ExternalInterface dispatcher, and helpers.
+// Wildcards ("??") mask sub rsp / stack frame offsets and RIP-relative / CALL rel32 displacements.
+constexpr const char *kAob_OpenFile =
+    "55 48 89 e5 41 57 41 56 53 48 81 ec ?? ?? ?? ?? 4c 8b 3d ?? ?? ?? ?? "
+    "48 8d 0d ?? ?? ?? ?? 48 89 f3 49 8b 07 48 89 45 e0 48 8b 09 48 85 c9 "
+    "74 25 4c 8d b5 ?? ?? ?? ?? 48 8d 15 ?? ?? ?? ?? be 00 02 00 00 31 c0";
+
+constexpr const char *kAob_OpenFileTail =
+    "48 c7 83 d8 00 00 00 00 00 00 00 e8 ?? ?? ?? ?? "
+    "84 c0 75 14 48 89 df e8 ?? ?? ?? ?? 31 db eb 08 e8 ?? ?? ?? ??";
+
+constexpr const char *kAob_MemoryFileClose =
+    "55 48 89 e5 53 50 48 89 fb 48 89 f1 48 8d 35 ?? ?? ?? ?? "
+    "bf 08 00 00 00 8b 53 30 ff ca 89 53 30";
+
+constexpr const char *kAob_MemoryFileCloseHeap =
+    "48 8b 73 28 48 85 f6 74 20 48 8d 05 ?? ?? ?? ?? 8b 53 20 b9 10 00 00 00";
+
+constexpr const char *kAob_EICallback =
+    "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec ?? ?? ?? ?? "
+    "48 8b 05 ?? ?? ?? ?? 48 89 8d ?? ?? ?? ?? 48 8d 0d ?? ?? ?? ?? "
+    "44 89 85 ?? ?? ?? ?? 48 89 d3 48 8b 00 48 89 45 d0 f6 01 10";
 
 constexpr uint8_t kExpected_OpenFile[6]   = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
 constexpr uint8_t kExpected_EICallback[6] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+constexpr uint8_t kExpected_GFxRelease[6] = {0xb8, 0xff, 0xff, 0xff, 0xff, 0xf0};
+constexpr uint8_t kExpected_GetCache[4]   = {0x55, 0x48, 0x89, 0xe5};
 
 constexpr size_t kMaxGfxSize = 16 * 1024 * 1024;
 constexpr const char *kExitCommand = "rcExitToDesktop";
@@ -43,9 +62,12 @@ using GFxSeekFn       = int32_t (ABI *)(void *file, int32_t offset, int32_t orig
 using HeapAllocFn     = void *(ABI *)(void *allocator, size_t size, size_t align);
 using HeapFreeFn      = void (ABI *)(void *allocator, void *ptr, size_t size, size_t align);
 
-unsigned char *g_image = nullptr;
-GFxOpenFileFn  orig_OpenFile   = nullptr;
-EICallbackFn   orig_EICallback = nullptr;
+unsigned char *g_image              = nullptr;
+uint64_t       g_offset_GetCacheFile = 0;
+uint64_t       g_offset_GFxRelease   = 0;
+uint64_t       g_offset_HeapPtr      = 0;
+GFxOpenFileFn  orig_OpenFile         = nullptr;
+EICallbackFn   orig_EICallback       = nullptr;
 
 // ----------------------------------------------------------------------------
 // Safe binary reader / writer helpers
@@ -1085,7 +1107,7 @@ TargetKind classify_gfx_url(const char *url) {
 }
 
 void *wrap_in_scaleform_memory_file(const std::vector<uint8_t> &buf) {
-    void **allocator = *reinterpret_cast<void ***>(g_image + kOffset_HeapPtr);
+    void **allocator = *reinterpret_cast<void ***>(g_image + g_offset_HeapPtr);
     if (!allocator || !*allocator) return nullptr;
 
     void **alloc_vptr = *reinterpret_cast<void ***>(allocator);
@@ -1107,7 +1129,7 @@ void *wrap_in_scaleform_memory_file(const std::vector<uint8_t> &buf) {
         static_cast<uint32_t>(buf.size());
     *reinterpret_cast<void **>(static_cast<uint8_t *>(entry) + 0x28) = mem;
 
-    auto get_cache_file = reinterpret_cast<GetCacheFileFn>(g_image + kOffset_GetCacheFile);
+    auto get_cache_file = reinterpret_cast<GetCacheFileFn>(g_image + g_offset_GetCacheFile);
     void *mem_file = get_cache_file(entry);
     if (!mem_file) {
         free_fn(allocator, mem, buf.size(), 0x10);
@@ -1161,7 +1183,7 @@ void *patch_opened_gfx_file(void *orig_file, const char *url, TargetKind kind) {
         return orig_file;
     }
 
-    auto release_fn = reinterpret_cast<GFxReleaseFn>(g_image + kOffset_GFxRelease);
+    auto release_fn = reinterpret_cast<GFxReleaseFn>(g_image + g_offset_GFxRelease);
     release_fn(orig_file);
 
     printf("[ExitMenu] Patched '%s' in memory (%zu -> %zu bytes)\n",
@@ -1190,93 +1212,87 @@ ABI void Hook_ExternalInterface_Callback(void *self, void *movie_view, const cha
     orig_EICallback(self, movie_view, method_name, args, num_args);
 }
 
-bool create_hook(unsigned char *target, const uint8_t *expected_prologue,
-                 void *hook_fn, void **orig_trampoline,
-                 uint8_t *tramp_buf, size_t *tramp_used, size_t tramp_cap) {
-    if (memcmp(target, expected_prologue, 6) != 0) {
-        fprintf(stderr, "[ExitMenu] Warning: prologue mismatch at %p "
-                "(got %02x %02x %02x %02x %02x %02x)\n",
-                static_cast<void *>(target),
-                target[0], target[1], target[2], target[3], target[4], target[5]);
-        return false;
-    }
-
-    if (*tramp_used + 48 > tramp_cap) {
-        fprintf(stderr, "[ExitMenu] Error: trampoline buffer exhausted!\n");
-        return false;
-    }
-
-    uint8_t *relay = tramp_buf + *tramp_used;
-    *tramp_used += 16;
-    relay[0] = 0xff; relay[1] = 0x25;
-    relay[2] = 0x00; relay[3] = 0x00; relay[4] = 0x00; relay[5] = 0x00;
-    uint64_t hook_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hook_fn));
-    memcpy(relay + 6, &hook_addr, 8);
-
-    uint8_t *tramp = tramp_buf + *tramp_used;
-    *tramp_used += 24;
-    memcpy(tramp, expected_prologue, 6);
-    tramp[6] = 0xff; tramp[7] = 0x25;
-    tramp[8] = 0x00; tramp[9] = 0x00; tramp[10] = 0x00; tramp[11] = 0x00;
-    uint64_t resume_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target + 6));
-    memcpy(tramp + 12, &resume_addr, 8);
-    *orig_trampoline = tramp;
-
-    int64_t rel64 = static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay)) -
-                    static_cast<int64_t>(reinterpret_cast<uintptr_t>(target + 5));
-    if (rel64 < -0x7fffffffLL || rel64 > 0x7fffffffLL) {
-        fprintf(stderr, "[ExitMenu] Error: relay out of 32-bit jump range!\n");
-        return false;
-    }
-
-    target[0] = 0xe9;
-    int32_t rel32 = static_cast<int32_t>(rel64);
-    memcpy(target + 1, &rel32, 4);
-    target[5] = 0x90;
-    return true;
-}
-
 } // namespace
 
 extern "C" {
 
-void runtime_exit_menu_install(unsigned char *image, size_t size, void *tramp_buf, size_t tramp_cap) {
+void runtime_exit_menu_install(unsigned char *image, size_t size,
+                               const RcRuntimeSegment *segments, uint64_t ns,
+                               void *tramp_buf, size_t tramp_cap) {
     if (!image || !tramp_buf) return;
 
-    const char *env = getenv("RC_EXIT_MENU");
-    if (!env || env[0] != '1') {
+    const char *env_disabled = getenv("RC_EXIT_MENU");
+    if (env_disabled && env_disabled[0] == '0') {
+        printf("[ExitMenu] RC_EXIT_MENU=0: Exit to Desktop UI hooks disabled.\n");
         return;
     }
 
-    if (size < kOffset_HeapPtr + sizeof(void *) ||
-        size < kOffset_GFxRelease + 16 ||
-        size < kOffset_GetCacheFile + 16 ||
-        size < kOffset_OpenFile + 16 ||
-        size < kOffset_EICallback + 16) {
-        fprintf(stderr, "[ExitMenu] Guest image too small (0x%zx) for Scaleform hooks.\n", size);
+    uint64_t off_openfile = 0;
+    uint64_t off_tail     = 0;
+    uint64_t off_close    = 0;
+    uint64_t off_heap_ref = 0;
+    uint64_t off_ei_cb    = 0;
+    uint64_t off_release  = 0;
+    uint64_t off_cache    = 0;
+    uint64_t off_heap_ptr = 0;
+
+    if (!rc::hook::FindUniquePattern("ExitMenu", "GFxFileOpener::OpenFile",
+                                     image, size, segments, ns, kAob_OpenFile, &off_openfile) ||
+        !rc::hook::FindUniquePatternInRange("ExitMenu", "GFxFileOpener::OpenFile tail",
+                                            image, size, off_openfile, off_openfile + 0x200u,
+                                            kAob_OpenFileTail, &off_tail) ||
+        !rc::hook::ResolveRel32Target("ExitMenu", "GRefCountBase::Release",
+                                      image, size, segments, ns,
+                                      off_tail + 23u, 1u, 5u, &off_release, true) ||
+        !rc::hook::ResolveRel32Target("ExitMenu", "GetCacheFile",
+                                      image, size, segments, ns,
+                                      off_tail + 32u, 1u, 5u, &off_cache, true) ||
+        !rc::hook::FindUniquePattern("ExitMenu", "ScaleformMemoryFile::Close",
+                                     image, size, segments, ns, kAob_MemoryFileClose, &off_close) ||
+        !rc::hook::FindUniquePatternInRange("ExitMenu", "ScaleformMemoryFile::Close heap",
+                                            image, size, off_close, off_close + 0x90u,
+                                            kAob_MemoryFileCloseHeap, &off_heap_ref) ||
+        !rc::hook::ResolveRel32Target("ExitMenu", "ScaleformHeapPtr",
+                                      image, size, segments, ns,
+                                      off_heap_ref + 9u, 3u, 7u, &off_heap_ptr, false) ||
+        !rc::hook::FindUniquePattern("ExitMenu", "ExternalInterface::Callback",
+                                     image, size, segments, ns, kAob_EICallback, &off_ei_cb)) {
+        fprintf(stderr, "[ExitMenu] Required Scaleform AOB resolution failed — leaving UI untouched.\n");
         return;
     }
 
-    g_image = image;
+    if (memcmp(image + off_release, kExpected_GFxRelease, sizeof(kExpected_GFxRelease)) != 0 ||
+        memcmp(image + off_cache, kExpected_GetCache, sizeof(kExpected_GetCache)) != 0) {
+        fprintf(stderr, "[ExitMenu] Decoded Scaleform helper signature mismatch — leaving UI untouched.\n");
+        return;
+    }
+
+    rc::hook::HookTransaction tx("ExitMenu", image, size, tramp_buf, tramp_cap);
+    tx.Add("GFxFileOpener::OpenFile", off_openfile, kExpected_OpenFile, 6,
+           reinterpret_cast<void *>(Hook_GFxFileOpener_OpenFile),
+           reinterpret_cast<void **>(&orig_OpenFile));
+    tx.Add("ExternalInterface::Callback", off_ei_cb, kExpected_EICallback, 6,
+           reinterpret_cast<void *>(Hook_ExternalInterface_Callback),
+           reinterpret_cast<void **>(&orig_EICallback));
+
     size_t tramp_used = 0;
-    uint8_t *tramp_bytes = static_cast<uint8_t *>(tramp_buf);
-
-    if (!create_hook(image + kOffset_OpenFile, kExpected_OpenFile,
-                     reinterpret_cast<void *>(Hook_GFxFileOpener_OpenFile),
-                     reinterpret_cast<void **>(&orig_OpenFile),
-                     tramp_bytes, &tramp_used, tramp_cap)) {
+    if (!tx.Commit(&tramp_used)) {
+        fprintf(stderr, "[ExitMenu] Transactional hook commit aborted — leaving UI untouched.\n");
         return;
     }
 
-    if (!create_hook(image + kOffset_EICallback, kExpected_EICallback,
-                     reinterpret_cast<void *>(Hook_ExternalInterface_Callback),
-                     reinterpret_cast<void **>(&orig_EICallback),
-                     tramp_bytes, &tramp_used, tramp_cap)) {
-        fprintf(stderr, "[ExitMenu] Warning: ExternalInterface callback hook failed.\n");
-        return;
-    }
+    g_image               = image;
+    g_offset_GetCacheFile = off_cache;
+    g_offset_GFxRelease   = off_release;
+    g_offset_HeapPtr      = off_heap_ptr;
 
-    printf("[ExitMenu] RC_EXIT_MENU=1: Installed Scaleform DoABC + ExternalInterface hooks (tramp=%zu/%zu bytes)\n",
+    printf("[ExitMenu] Installed AOB hooks: OpenFile=+0x%llx EICallback=+0x%llx GetCacheFile=+0x%llx "
+           "Release=+0x%llx HeapPtr=+0x%llx (tramp=%zu/%zu bytes)\n",
+           static_cast<unsigned long long>(off_openfile),
+           static_cast<unsigned long long>(off_ei_cb),
+           static_cast<unsigned long long>(off_cache),
+           static_cast<unsigned long long>(off_release),
+           static_cast<unsigned long long>(off_heap_ptr),
            tramp_used, tramp_cap);
 }
 

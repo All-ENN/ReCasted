@@ -13,15 +13,38 @@
 
 namespace {
 
-// Targeted function offsets in Ratchet & Clank PS4 v1.09 (eboot.bin).
-// Ghidra image base is 0x01000000; loader image base is 0x0.
-constexpr uintptr_t kOffset_Cam3P_Update     = 0x001bcca0; // FUN_011bcca0(float dt, void* cam, void* target)
-constexpr uintptr_t kOffset_Cam3P_Integrate  = 0x001bd4b0; // FUN_011bd4b0(float dt, void* cam)
-constexpr uintptr_t kOffset_Cam3P_AutoFollow = 0x001bd640; // FUN_011bd640(float dt, void* cam, void* target)
-constexpr uintptr_t kOffset_Cam3P_Matrix         = 0x001bf5d0; // FUN_011bf5d0(void* cam)
-constexpr uintptr_t kOffset_Cam3P_FollowModifier = 0x001c44c0; // FUN_011c44c0(void* cam, void* target, float a0, float a1, float dt)
-constexpr uintptr_t kOffset_Cam3P_WallSteer      = 0x001c47a0; // FUN_011c47a0(float dt, void* cam, void* target)
-constexpr uintptr_t kOffset_Cam1P_ReadInput      = 0x001b7f10; // FUN_011b7f10(void* cam)
+// AOB signatures for Luna Engine camera hooks (unique 1-hit signatures across 1.09 builds).
+constexpr const char *kAob_Cam3P_Update =
+    "55 48 89 e5 41 57 41 56 53 48 83 ec ?? 4c 8b 3d ?? ?? ?? ?? "
+    "c5 fa 11 ?? ?? 49 89 f6 48 89 fb 49 8b 07 48 89 ?? ?? e8 ?? ?? ?? ?? "
+    "84 c0 0f 85 ?? ?? ?? ?? 48 89 df e8 ?? ?? ?? ?? c5 fa 10 93 60 02 00 00";
+
+constexpr const char *kAob_Cam3P_Integrate =
+    "55 48 89 e5 53 50 48 89 fb c5 f8 28 d8 c5 e2 59 83 a4 02 00 00 "
+    "c5 fa 58 83 9c 02 00 00";
+
+constexpr const char *kAob_Cam3P_AutoFollow =
+    "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec ?? ?? ?? ?? "
+    "48 89 fb c5 fa 11 45 9c 48 89 75 90 c5 fa 7e 83 5c 02 00 00 c5 f8 54 05 ?? ?? ?? ??";
+
+constexpr const char *kAob_Cam3P_Matrix =
+    "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec ?? ?? ?? ?? "
+    "4c 8b 25 ?? ?? ?? ?? 48 89 fb 4c 8d bd ?? ?? ?? ?? "
+    "48 8d b3 e8 01 00 00 4c 89 ff 4c 8d b3 f4 01 00 00";
+
+constexpr const char *kAob_Cam3P_FollowModifier =
+    "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec ?? ?? ?? ?? "
+    "4c 8b 35 ?? ?? ?? ?? 48 89 f3 49 89 ff c5 fa 11 95 ?? ?? ?? ??";
+
+constexpr const char *kAob_Cam3P_WallSteer =
+    "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec ?? ?? ?? ?? "
+    "48 8b 05 ?? ?? ?? ?? c5 fa 11 85 ?? ?? ?? ?? "
+    "49 89 f6 49 89 ff 48 8d 7d c0 48 8b 00 48 89 45 d0 49 8b 06 ff 50 78";
+
+constexpr const char *kAob_Cam1P_ReadInput =
+    "55 48 89 e5 41 57 41 56 41 54 53 48 83 ec ?? 4c 8b 25 ?? ?? ?? ?? "
+    "48 89 fb 48 8d 3d ?? ?? ?? ?? 49 8b 04 24 48 89 ?? ?? "
+    "8b b3 28 01 00 00 e8 ?? ?? ?? ??";
 
 const uint8_t kExpected_Cam3P_Update[6]         = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57}; // push rbp; mov rbp,rsp; push r15
 const uint8_t kExpected_Cam3P_Integrate[6]      = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50}; // push rbp; mov rbp,rsp; push rbx; push rax
@@ -430,57 +453,13 @@ static void ABI Hook_Cam1P_ReadInput(void *cam) {
     write_f32(cam, kCam1P_VelPitch, 0.0f);
 }
 
-static bool create_hook(unsigned char *target, const uint8_t *expected_prologue,
-                        void *hook_fn, void **orig_trampoline,
-                        uint8_t *tramp_buf, size_t *tramp_used, size_t tramp_cap) {
-    if (memcmp(target, expected_prologue, 6) != 0) {
-        fprintf(stderr,
-                "[MouseCam] Warning: prologue mismatch at %p, expected: %02x %02x %02x %02x %02x %02x, got: %02x %02x %02x %02x %02x %02x\n",
-                target,
-                expected_prologue[0], expected_prologue[1], expected_prologue[2],
-                expected_prologue[3], expected_prologue[4], expected_prologue[5],
-                target[0], target[1], target[2], target[3], target[4], target[5]);
-        return false;
-    }
-
-    if (*tramp_used + 48 > tramp_cap) {
-        fprintf(stderr, "[MouseCam] Error: trampoline buffer exhausted!\n");
-        return false;
-    }
-
-    uint8_t *relay = tramp_buf + *tramp_used;
-    *tramp_used += 16;
-    relay[0] = 0xff; relay[1] = 0x25;
-    relay[2] = 0x00; relay[3] = 0x00; relay[4] = 0x00; relay[5] = 0x00;
-    *(uint64_t *)(relay + 6) = (uint64_t)(uintptr_t)hook_fn;
-
-    uint8_t *tramp = tramp_buf + *tramp_used;
-    *tramp_used += 24;
-    memcpy(tramp, expected_prologue, 6);
-    tramp[6] = 0xff; tramp[7] = 0x25;
-    tramp[8] = 0x00; tramp[9] = 0x00; tramp[10] = 0x00; tramp[11] = 0x00;
-    *(uint64_t *)(tramp + 12) = (uint64_t)(uintptr_t)(target + 6);
-    *orig_trampoline = (void *)tramp;
-
-    int64_t rel64 = (int64_t)(uintptr_t)relay - (int64_t)(uintptr_t)(target + 5);
-    if (rel64 < -0x7fffffffLL || rel64 > 0x7fffffffLL) {
-        fprintf(stderr, "[MouseCam] Error: relay out of 32-bit jump range!\n");
-        return false;
-    }
-
-    target[0] = 0xe9;
-    int32_t rel32 = (int32_t)rel64;
-    memcpy(target + 1, &rel32, 4);
-    target[5] = 0x90;
-
-    return true;
-}
-
 } // namespace
 
 extern "C" {
 
-void runtime_mouse_camera_install(unsigned char *image, size_t size, void *tramp_buf, size_t tramp_cap) {
+void runtime_mouse_camera_install(unsigned char *image, size_t size,
+                                  const RcRuntimeSegment *segments, uint64_t ns,
+                                  void *tramp_buf, size_t tramp_cap) {
     if (!image || !tramp_buf) return;
 
     const char *env_raw = getenv("RC_MOUSE_RAW");
@@ -502,47 +481,45 @@ void runtime_mouse_camera_install(unsigned char *image, size_t size, void *tramp
         }
     }
 
+    uint64_t off_update = 0, off_integrate = 0, off_autofollow = 0;
+    uint64_t off_matrix = 0, off_followmod = 0, off_wallsteer = 0, off_1p_input = 0;
+
+    if (!rc::hook::FindUniquePattern("MouseCam", "Cam3P_Integrate", image, size, segments, ns, kAob_Cam3P_Integrate, &off_integrate) ||
+        !rc::hook::FindUniquePattern("MouseCam", "Cam3P_Update", image, size, segments, ns, kAob_Cam3P_Update, &off_update) ||
+        !rc::hook::FindUniquePattern("MouseCam", "Cam3P_Matrix", image, size, segments, ns, kAob_Cam3P_Matrix, &off_matrix) ||
+        !rc::hook::FindUniquePattern("MouseCam", "Cam3P_AutoFollow", image, size, segments, ns, kAob_Cam3P_AutoFollow, &off_autofollow) ||
+        !rc::hook::FindUniquePattern("MouseCam", "Cam3P_FollowModifier", image, size, segments, ns, kAob_Cam3P_FollowModifier, &off_followmod) ||
+        !rc::hook::FindUniquePattern("MouseCam", "Cam3P_WallSteer", image, size, segments, ns, kAob_Cam3P_WallSteer, &off_wallsteer) ||
+        !rc::hook::FindUniquePattern("MouseCam", "Cam1P_ReadInput", image, size, segments, ns, kAob_Cam1P_ReadInput, &off_1p_input)) {
+        fprintf(stderr, "[MouseCam] Strict AOB verification failed — raw mouse hooks disabled cleanly (falling back to stick emulation).\n");
+        return;
+    }
+
+    rc::hook::HookTransaction tx("MouseCam", image, size, tramp_buf, tramp_cap);
+    tx.Add("Cam3P_Integrate",      off_integrate,  kExpected_Cam3P_Integrate,      6, (void *)Hook_Cam3P_Integrate,      (void **)&orig_Cam3P_Integrate);
+    tx.Add("Cam3P_Update",         off_update,     kExpected_Cam3P_Update,         6, (void *)Hook_Cam3P_Update,         (void **)&orig_Cam3P_Update);
+    tx.Add("Cam3P_Matrix",         off_matrix,     kExpected_Cam3P_Matrix,         6, (void *)Hook_Cam3P_Matrix,         (void **)&orig_Cam3P_Matrix);
+    tx.Add("Cam3P_AutoFollow",     off_autofollow, kExpected_Cam3P_AutoFollow,     6, (void *)Hook_Cam3P_AutoFollow,     (void **)&orig_Cam3P_AutoFollow);
+    tx.Add("Cam3P_FollowModifier", off_followmod,  kExpected_Cam3P_FollowModifier, 6, (void *)Hook_Cam3P_FollowModifier, (void **)&orig_Cam3P_FollowModifier);
+    tx.Add("Cam3P_WallSteer",      off_wallsteer,  kExpected_Cam3P_WallSteer,      6, (void *)Hook_Cam3P_WallSteer,      (void **)&orig_Cam3P_WallSteer);
+    tx.Add("Cam1P_ReadInput",      off_1p_input,   kExpected_Cam1P_ReadInput,      6, (void *)Hook_Cam1P_ReadInput,      (void **)&orig_Cam1P_ReadInput);
+
     size_t tramp_used = 0;
-    uint8_t *tramp_bytes = (uint8_t *)tramp_buf;
-
-    if (kOffset_Cam3P_Update + 16 > size ||
-        kOffset_Cam3P_Integrate + 16 > size ||
-        kOffset_Cam3P_AutoFollow + 16 > size ||
-        kOffset_Cam3P_Matrix + 16 > size ||
-        kOffset_Cam3P_FollowModifier + 16 > size ||
-        kOffset_Cam3P_WallSteer + 16 > size ||
-        kOffset_Cam1P_ReadInput + 16 > size) {
-        fprintf(stderr, "[MouseCam] Image too small for camera offsets.\n");
+    if (!tx.Commit(&tramp_used)) {
+        fprintf(stderr, "[MouseCam] Transactional commit aborted — raw mouse hooks disabled cleanly.\n");
         return;
     }
-
-    if (!create_hook(image + kOffset_Cam3P_Integrate, kExpected_Cam3P_Integrate,
-                     (void *)Hook_Cam3P_Integrate, (void **)&orig_Cam3P_Integrate,
-                     tramp_bytes, &tramp_used, tramp_cap)) {
-        return;
-    }
-    bool ok_upd  = create_hook(image + kOffset_Cam3P_Update, kExpected_Cam3P_Update,
-                               (void *)Hook_Cam3P_Update, (void **)&orig_Cam3P_Update,
-                               tramp_bytes, &tramp_used, tramp_cap);
-    bool ok_mat  = create_hook(image + kOffset_Cam3P_Matrix, kExpected_Cam3P_Matrix,
-                               (void *)Hook_Cam3P_Matrix, (void **)&orig_Cam3P_Matrix,
-                               tramp_bytes, &tramp_used, tramp_cap);
-    bool ok_auto = create_hook(image + kOffset_Cam3P_AutoFollow, kExpected_Cam3P_AutoFollow,
-                               (void *)Hook_Cam3P_AutoFollow, (void **)&orig_Cam3P_AutoFollow,
-                               tramp_bytes, &tramp_used, tramp_cap);
-    bool ok_mod  = create_hook(image + kOffset_Cam3P_FollowModifier, kExpected_Cam3P_FollowModifier,
-                               (void *)Hook_Cam3P_FollowModifier, (void **)&orig_Cam3P_FollowModifier,
-                               tramp_bytes, &tramp_used, tramp_cap);
-    bool ok_wall = create_hook(image + kOffset_Cam3P_WallSteer, kExpected_Cam3P_WallSteer,
-                               (void *)Hook_Cam3P_WallSteer, (void **)&orig_Cam3P_WallSteer,
-                               tramp_bytes, &tramp_used, tramp_cap);
-    bool ok_1p   = create_hook(image + kOffset_Cam1P_ReadInput, kExpected_Cam1P_ReadInput,
-                               (void *)Hook_Cam1P_ReadInput, (void **)&orig_Cam1P_ReadInput,
-                               tramp_bytes, &tramp_used, tramp_cap);
 
     g_installed = true;
-    printf("[MouseCam] Driver installed: Int=1 Upd=%d Mat=%d Auto=%d Mod=%d Wall=%d Cam1P=%d (auto_suppress=%d, debug=%d, scale=%.5f, tramp=%zu/%zu)\n",
-           ok_upd ? 1 : 0, ok_mat ? 1 : 0, ok_auto ? 1 : 0, ok_mod ? 1 : 0, ok_wall ? 1 : 0, ok_1p ? 1 : 0,
+    printf("[MouseCam] Driver installed via AOB: Int=+0x%llx Upd=+0x%llx Mat=+0x%llx Auto=+0x%llx Mod=+0x%llx Wall=+0x%llx Cam1P=+0x%llx "
+           "(auto_suppress=%d, debug=%d, scale=%.5f, tramp=%zu/%zu)\n",
+           static_cast<unsigned long long>(off_integrate),
+           static_cast<unsigned long long>(off_update),
+           static_cast<unsigned long long>(off_matrix),
+           static_cast<unsigned long long>(off_autofollow),
+           static_cast<unsigned long long>(off_followmod),
+           static_cast<unsigned long long>(off_wallsteer),
+           static_cast<unsigned long long>(off_1p_input),
            g_suppress_auto ? 1 : 0, g_debug ? 1 : 0, g_rad_per_px, tramp_used, tramp_cap);
 }
 
