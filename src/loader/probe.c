@@ -28,6 +28,7 @@
 #include "patch_engine.h"
 #include "runtime_occlusion_static.h"
 #include "runtime_mouse_camera.h"
+#include "runtime_exit_menu.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -1100,6 +1101,8 @@ int main(int argc, char **argv) {
     unsigned char *occl_trampolines = allocate_near(image, occl_tramp_cap);
     size_t mouse_tramp_cap = page_size;
     unsigned char *mouse_trampolines = allocate_near(image, mouse_tramp_cap);
+    size_t exit_tramp_cap = page_size;
+    unsigned char *exit_trampolines = allocate_near(image, exit_tramp_cap);
     if (!cpu_only) {
         /* rcps4: SFO overrides this; Ratchet & Clank is only the fallback. */
         char title[128]="Ratchet & Clank", serial[16]="UNKNOWN", sfo[4096];
@@ -1174,6 +1177,7 @@ int main(int argc, char **argv) {
     patch_red_zones(image, size, segments, ns, rz_trampolines, rz_tramp_cap);
     runtime_occlusion_static_install(image, size, occl_trampolines, occl_tramp_cap);
     runtime_mouse_camera_install(image, size, mouse_trampolines, mouse_tramp_cap);
+    runtime_exit_menu_install(image, size, exit_trampolines, exit_tramp_cap);
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
@@ -1181,6 +1185,7 @@ int main(int argc, char **argv) {
     protect(rz_trampolines, rz_tramp_cap, 5);
     protect(occl_trampolines, occl_tramp_cap, 5);
     protect(mouse_trampolines, mouse_tramp_cap, 5);
+    protect(exit_trampolines, exit_tramp_cap, 5);
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;

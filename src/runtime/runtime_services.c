@@ -133,6 +133,12 @@ void runtime_quit_on_save_done(void) {
     if (quit_waiting && !runtime_savedata_mounted()) { quit_waiting=0; quit_game(); }
     pthread_mutex_unlock(&quit_lock);
 }
+void runtime_exit_to_desktop(void) {
+    pthread_mutex_lock(&quit_lock);
+    if (runtime_savedata_mounted()) quit_waiting=1;
+    else quit_game();
+    pthread_mutex_unlock(&quit_lock);
+}
 static ABI int32_t launch_browser(const char *url) {
     if (url && !strcmp(url,"bb:q")) { quit_game(); return 0; }
     if (url && !strcmp(url,"bb:p")) { quit_pending=1; return 0; }

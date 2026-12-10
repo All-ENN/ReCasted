@@ -75,6 +75,7 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/loader/redzone_aot.cpp \
          "$ROOT"/src/runtime/runtime_occlusion_static.cpp \
          "$ROOT"/src/runtime/runtime_mouse_camera.cpp \
+         "$ROOT"/src/runtime/runtime_exit_menu.cpp \
          "$ROOT"/src/loader/patch_engine.cpp; do cxxob "$s"; done
 
 if [[ ! "$BUILD_TMP/objs/runtime_icon.o" -nt "$ROOT/resources/icons/runtime.rc" || ! "$BUILD_TMP/objs/runtime_icon.o" -nt "$ROOT/resources/icons/recasted-runtime.ico" ]]; then
