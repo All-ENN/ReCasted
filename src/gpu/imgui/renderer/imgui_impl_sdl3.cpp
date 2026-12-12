@@ -801,21 +801,13 @@ void NewFrame(bool is_reusing_frame) {
     }
 }
 
-void OnResize() {
-    SdlData* bd = GetBackendData();
+void OnResize(int width, int height) {
+    if (!ImGui::GetCurrentContext()) {
+        return;
+    }
     ImGuiIO& io = ImGui::GetIO();
-
-    int w, h;
-    int display_w, display_h;
-    SDL_GetWindowSize(bd->window, &w, &h);
-    if (SDL_GetWindowFlags(bd->window) & SDL_WINDOW_MINIMIZED) {
-        w = h = 0;
-    }
-    SDL_GetWindowSizeInPixels(bd->window, &display_w, &display_h);
-    io.DisplaySize = ImVec2((float)w, (float)h);
-    if (w > 0 && h > 0) {
-        io.DisplayFramebufferScale = {(float)display_w / (float)w, (float)display_h / (float)h};
-    }
+    io.DisplaySize = ImVec2((float)width, (float)height);
+    io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
 }
 
 } // namespace ImGui::Sdl

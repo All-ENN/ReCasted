@@ -20,7 +20,7 @@ void Initialize(const Vulkan::Instance& instance, const Frontend::WindowSDL& win
                 u32 image_count, vk::Format surface_format,
                 const vk::AllocationCallbacks* allocator = nullptr);
 
-void OnResize();
+void OnResize(u32 width, u32 height);
 
 void OnSurfaceFormatChange(vk::Format surface_format);
 
@@ -36,6 +36,9 @@ ImGuiID NewFrame(bool is_reusing_frame = false);
 
 void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
             const vk::Extent2D& extent);
+
+void DrawFrame(bool is_reusing_frame, const vk::CommandBuffer& cmdbuf,
+               const vk::ImageView& image_view, const vk::Extent2D& extent);
 
 bool MustKeepDrawing(); // Force the emulator redraw
 

@@ -3,6 +3,8 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #if defined(_WIN32)
@@ -306,6 +308,10 @@ bool ProcessManager::IsRunning() {
 
     if (CheckProcessExitedLocked()) {
         CleanupHandlesLocked();
+        const int code = last_exit_code_.load();
+        char hex_buf[32];
+        std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", static_cast<uint32_t>(code));
+        AppendLog("[Launcher] Process exited with code " + std::to_string(code) + " (" + hex_buf + ").");
         is_running_.store(false);
         return false;
     }

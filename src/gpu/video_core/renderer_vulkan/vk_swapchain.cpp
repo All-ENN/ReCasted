@@ -83,6 +83,7 @@ void Swapchain::Recreate(u32 width_, u32 height_) {
     LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
               needs_hdr);
     Create(width_, height_);
+    ImGui::Core::OnResize(extent.width, extent.height);
 }
 
 void Swapchain::SetHDR(bool hdr) {

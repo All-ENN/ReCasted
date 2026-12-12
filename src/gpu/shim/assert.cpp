@@ -2,6 +2,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/signals.h"
+#include <cstdio>
 #include <stdexcept>
 
 #if defined(ARCH_X86_64)
@@ -24,6 +25,11 @@ void assert_fail_impl() {
 
 void assert_fail_debug_msg(const char* msg) {
     LOG_CRITICAL(Debug, "Assertion Failed!\n{}", msg);
+    if (std::FILE* f = std::fopen("rcps4_assert.log", "w")) {
+        std::fprintf(f, "Assertion Failed!\n%s\n", msg);
+        std::fclose(f);
+    }
+    std::fflush(stderr);
     assert_fail_impl();
 }
 

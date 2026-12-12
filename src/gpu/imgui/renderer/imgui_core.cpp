@@ -63,7 +63,7 @@ bool IsGamepadInputCaptured() {
 void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& window,
                 const u32 image_count, vk::Format surface_format,
                 const vk::AllocationCallbacks* allocator) {
-
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
     if (ImGui::GetCurrentContext() != nullptr) {
         return;
     }
@@ -136,10 +136,10 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
     }
 }
 
-void OnResize() {
+void OnResize(u32 width, u32 height) {
     std::scoped_lock ctx_lock{imgui_ctx_mutex};
     if (!ImGui::GetCurrentContext()) return;
-    Sdl::OnResize();
+    Sdl::OnResize(static_cast<int>(width), static_cast<int>(height));
 }
 
 void OnSurfaceFormatChange(vk::Format surface_format) {
@@ -218,11 +218,9 @@ bool ProcessEvent(SDL_Event* event) {
     }
 }
 
-ImGuiID NewFrame(bool is_reusing_frame) {
-    std::scoped_lock ctx_lock{imgui_ctx_mutex};
-    if (ImGui::GetCurrentContext() == nullptr) {
-        return 0;
-    }
+namespace {
+
+void NewFrameLocked(bool is_reusing_frame) {
     {
         std::scoped_lock lock{change_layers_mutex};
         while (!change_layers.empty()) {
@@ -244,16 +242,10 @@ ImGuiID NewFrame(bool is_reusing_frame) {
     for (auto* layer : layers) {
         layer->Draw();
     }
-
-    return 0;
 }
 
-void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
-            const vk::Extent2D& extent) {
-    std::scoped_lock ctx_lock{imgui_ctx_mutex};
-    if (ImGui::GetCurrentContext() == nullptr) {
-        return;
-    }
+void RenderLocked(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
+                  const vk::Extent2D& extent) {
     ImGui::Render();
     ImDrawData* draw_data = GetDrawData();
     // Font atlas uploads are recorded ahead of the render pass that samples them.
@@ -292,8 +284,38 @@ void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
     }
 }
 
-bool MustKeepDrawing() {
+} // namespace
+
+ImGuiID NewFrame(bool is_reusing_frame) {
     std::scoped_lock ctx_lock{imgui_ctx_mutex};
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return 0;
+    }
+    NewFrameLocked(is_reusing_frame);
+    return 0;
+}
+
+void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
+            const vk::Extent2D& extent) {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return;
+    }
+    RenderLocked(cmdbuf, image_view, extent);
+}
+
+void DrawFrame(bool is_reusing_frame, const vk::CommandBuffer& cmdbuf,
+               const vk::ImageView& image_view, const vk::Extent2D& extent) {
+    std::scoped_lock ctx_lock{imgui_ctx_mutex};
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return;
+    }
+    NewFrameLocked(is_reusing_frame);
+    RenderLocked(cmdbuf, image_view, extent);
+}
+
+bool MustKeepDrawing() {
+    std::scoped_lock lock{imgui_ctx_mutex, change_layers_mutex};
     return std::ranges::any_of(layers, [](Layer* layer) { return layer->ShouldKeepDrawing(); }) ||
            change_layers.size() > 1;
 }

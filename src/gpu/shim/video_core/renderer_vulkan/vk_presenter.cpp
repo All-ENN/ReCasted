@@ -691,8 +691,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                                vk::DependencyFlagBits::eByRegion, {}, {}, to_color_barriers);
 
         // 2. Render ImGui overlay (TrophyUI notifications, stats, etc.)
-        ImGui::Core::NewFrame(is_reusing_frame);
-        ImGui::Core::Render(cmdbuf, swapchain.ImageView(), extent);
+        ImGui::Core::DrawFrame(is_reusing_frame, cmdbuf, swapchain.ImageView(), extent);
 
         // 3. Transition swapchain_image to ePresentSrcKHR
         const vk::ImageMemoryBarrier to_present_barrier{
