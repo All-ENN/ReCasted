@@ -1242,14 +1242,16 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         }
     }
 
+    const size_t init_bytes = initial_data.size();
     const vk::PipelineCacheCreateInfo cache_ci = {
-        .initialDataSize = initial_data.size(),
+        .initialDataSize = init_bytes,
         .pInitialData = initial_data.empty() ? nullptr : initial_data.data(),
     };
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(cache_ci);
     if (cache_result != vk::Result::eSuccess && !initial_data.empty()) {
         LOG_WARNING(Render_Vulkan, "Failed to load cached pipeline data ({}), creating clean cache",
                     vk::to_string(cache_result));
+        initial_data.clear();
         auto [clean_res, clean_cache] = instance.GetDevice().createPipelineCacheUnique({});
         cache = std::move(clean_cache);
         cache_result = clean_res;
@@ -1257,8 +1259,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+    if (!initial_data.empty()) {
+        init_vk_cache_seed = std::move(initial_data);
+    }
     if (shader_prof.enabled) {
-        shader_prof.cache_init_bytes = initial_data.size();
+        shader_prof.cache_init_bytes = init_bytes;
         shader_prof.cache_load_ns = static_cast<u64>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - cache_load_t0)
@@ -1289,6 +1294,7 @@ void PipelineCache::StartupAndWarmUp(const PrecompileUiHost& ui) {
             std::string prep_err;
             if (PrepareCacheDirectoriesForPlan(plan, prep_err)) {
                 if (plan.reset_vk_pipeline_cache) {
+                    std::vector<u8>{}.swap(init_vk_cache_seed);
                     auto [res, clean_cache] = instance.GetDevice().createPipelineCacheUnique({});
                     if (res == vk::Result::eSuccess) {
                         pipeline_cache = std::move(clean_cache);
@@ -1367,11 +1373,11 @@ void PipelineCache::StartupAndWarmUp(const PrecompileUiHost& ui) {
                      "Shader precompile skipped by user; continuing directly into gameplay");
         } else {
             shader_prof.in_init = true;
-            WarmUp();
-            SaveVkPipelineCache(true);
+            WarmUp(ui);
             shader_prof.in_init = false;
         }
     }
+    std::vector<u8>{}.swap(init_vk_cache_seed);
 
     u32 async_workers = 0;
     if (async_shaders_ || async_pipeline_save_) {
@@ -1401,8 +1407,8 @@ void PipelineCache::StartupAndWarmUp(const PrecompileUiHost& ui) {
         std::fprintf(stderr,
                      "[ShaderProf] INIT thr=%ums async=%u(w=%u save=%d val=%d rc=%s bb=%s) | "
                      "vk_cache_load=%.1fms (%.2fMB) | "
-                     "warmup=%.1fms (gfx=%u vk=%.1fms, cs=%u vk=%.1fms, io_spv_layout=%.1fms) | "
-                     "init_save=%.1fms (%.2fMB)\n",
+                     "warmup=%.1fms (gfx=%u vk=%.1fms, cs=%u vk=%.1fms, hits=%u/%u, "
+                     "io_spv_layout=%.1fms) | init_save=%.1fms (%.2fMB)\n",
                      EmulatorSettings.GetShaderProfThresholdMs(), async_shaders_ ? 1u : 0u,
                      active_workers, async_pipeline_save_ ? 1 : 0, spec_fp_validate ? 1 : 0,
                      env_rc_async ? env_rc_async : "-", env_bb_async ? env_bb_async : "-",
@@ -1410,7 +1416,8 @@ void PipelineCache::StartupAndWarmUp(const PrecompileUiHost& ui) {
                      static_cast<double>(shader_prof.cache_init_bytes) / (1024.0 * 1024.0),
                      NsToMs(shader_prof.warmup_total_ns), shader_prof.warmup_gfx_pipes,
                      NsToMs(shader_prof.warmup_gfx_vk_ns), shader_prof.warmup_cs_pipes,
-                     NsToMs(shader_prof.warmup_cs_vk_ns), NsToMs(warmup_other_ns),
+                     NsToMs(shader_prof.warmup_cs_vk_ns), shader_prof.warmup_cache_hits,
+                     shader_prof.warmup_cache_feedback_total, NsToMs(warmup_other_ns),
                      NsToMs(shader_prof.init_save_ns),
                      static_cast<double>(shader_prof.init_save_bytes) / (1024.0 * 1024.0));
         std::fflush(stderr);

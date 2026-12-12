@@ -76,6 +76,13 @@ public:
     u64 VkCreateNs() const noexcept {
         return vk_create_ns;
     }
+    /// Whether Vulkan 1.3 PipelineCreationFeedback reported a valid cache-hit verdict.
+    [[nodiscard]] bool VkFeedbackValid() const noexcept {
+        return vk_feedback_valid;
+    }
+    [[nodiscard]] bool VkCacheHit() const noexcept {
+        return vk_cache_hit;
+    }
 
     static constexpr u32 NUM_DESCRIPTOR_WRITES = 128;
 
@@ -168,6 +175,8 @@ protected:
     // maintenance6 entry points skip the runtime's forwarding wrappers.
     const bool direct_push;
     u64 vk_create_ns{};
+    bool vk_feedback_valid{};
+    bool vk_cache_hit{};
 };
 
 } // namespace Vulkan

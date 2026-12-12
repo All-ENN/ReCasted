@@ -396,8 +396,14 @@ GraphicsPipeline::GraphicsPipeline(
     // In practice, we use dynamic state for all of it.
     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
 
-    const vk::GraphicsPipelineCreateInfo pipeline_info = {
+    vk::PipelineCreationFeedback feedback{};
+    const vk::PipelineCreationFeedbackCreateInfo feedback_ci = {
         .pNext = &pipeline_rendering_ci,
+        .pPipelineCreationFeedback = &feedback,
+    };
+
+    const vk::GraphicsPipelineCreateInfo pipeline_info = {
+        .pNext = &feedback_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -419,6 +425,12 @@ GraphicsPipeline::GraphicsPipeline(
     vk_create_ns = static_cast<u64>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - vk_t0)
             .count());
+    vk_feedback_valid =
+        static_cast<bool>(feedback.flags & vk::PipelineCreationFeedbackFlagBits::eValid);
+    vk_cache_hit =
+        vk_feedback_valid &&
+        static_cast<bool>(feedback.flags &
+                          vk::PipelineCreationFeedbackFlagBits::eApplicationPipelineCacheHit);
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);

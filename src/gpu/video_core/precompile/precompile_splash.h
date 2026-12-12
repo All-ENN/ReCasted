@@ -16,6 +16,8 @@ enum class PrecompilePhase : u8 {
     Stage1Spirv,
     Stage2LoadModules,
     Stage2Pipelines,
+    WarmUpLoadModules,
+    WarmUpPipelines,
     Finalizing,
     Cancelling,
 };
@@ -26,6 +28,7 @@ struct PrecompileProgress {
     std::atomic<u32> step_total{0};
     std::atomic<bool> cancel_requested{false};
     std::atomic<bool> finished{false};
+    bool is_warmup{false};
     std::chrono::steady_clock::time_point start_time{};
 };
 

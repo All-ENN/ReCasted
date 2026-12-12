@@ -71,6 +71,12 @@ void PrecompileSplashLayer::Draw() {
             case PrecompilePhase::Stage2Pipelines:
                 step_desc = "Step 2/2 — Compiling Vulkan pipelines";
                 break;
+            case PrecompilePhase::WarmUpLoadModules:
+                step_desc = "WarmUp — Loading cached shader modules";
+                break;
+            case PrecompilePhase::WarmUpPipelines:
+                step_desc = "WarmUp — Warming up Vulkan pipelines";
+                break;
             case PrecompilePhase::Finalizing:
                 step_desc = "Finalizing Vulkan pipeline cache...";
                 break;
@@ -83,7 +89,9 @@ void PrecompileSplashLayer::Draw() {
         if (total > 0 &&
             (phase == PrecompilePhase::ScanningArchives || phase == PrecompilePhase::Stage1Spirv ||
              phase == PrecompilePhase::Stage2LoadModules ||
-             phase == PrecompilePhase::Stage2Pipelines)) {
+             phase == PrecompilePhase::Stage2Pipelines ||
+             phase == PrecompilePhase::WarmUpLoadModules ||
+             phase == PrecompilePhase::WarmUpPipelines)) {
             const u32 clamped_done = std::min(done, total);
             std::snprintf(count_buf, sizeof(count_buf), "%u / %u", clamped_done, total);
         }
@@ -122,7 +130,9 @@ void PrecompileSplashLayer::Draw() {
 
         char footer[128];
         std::snprintf(footer, sizeof(footer),
-                      "Elapsed: %02lld:%02lld   |   One-time setup (resumes next launch if skipped)",
+                      progress_.is_warmup
+                          ? "Elapsed: %02lld:%02lld   |   Loading pipeline cache (Esc to skip)"
+                          : "Elapsed: %02lld:%02lld   |   One-time setup (resumes next launch if skipped)",
                       static_cast<long long>(mins), static_cast<long long>(secs));
         ImGui::SetWindowFontScale(0.9f);
         ImGui::TextColored(ImVec4(0.65f, 0.68f, 0.75f, 1.0f), "%s", footer);

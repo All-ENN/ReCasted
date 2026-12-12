@@ -5,6 +5,7 @@
 
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -42,6 +43,7 @@ struct Info;
 namespace VideoCore::Precompile {
 struct PrecompilePlan;
 struct PrecompileProgress;
+struct PrecompileStateRecord;
 } // namespace VideoCore::Precompile
 
 namespace Vulkan {
@@ -204,7 +206,7 @@ public:
     ~PipelineCache();
 
     void StartupAndWarmUp(const PrecompileUiHost& ui = {});
-    void WarmUp();
+    void WarmUp(const PrecompileUiHost& ui = {});
     void Sync();
 
     bool RunPrecompileStage2(const VideoCore::Precompile::PrecompilePlan& plan, u32 worker_count,
@@ -356,7 +358,11 @@ private:
     DescriptorHeap desc_heap;
     PipelineLayoutCache layouts; // destroyed after every pipeline
     bool share_layouts{};
+    void ClearPreloadStageState() noexcept;
     vk::UniquePipelineCache pipeline_cache;
+    // Retained temporarily from PipelineCache() until StartupAndWarmUp finishes so parallel
+    // WarmUp can seed per-worker VkPipelineCaches without re-reading disk or calling vkGet.
+    std::vector<u8> init_vk_cache_seed;
     vk::UniquePipelineLayout pipeline_layout;
     Shader::Profile profile{};
     Shader::Pools pools;
@@ -587,7 +593,17 @@ private:
     void NoteSharpVerdicts(const Shader::Info& info);
     void ValidateSpecHit(const Program& program, u32 hit_idx, const Shader::Info& info,
                          const Shader::RuntimeInfo& runtime_info, Shader::Backend::Bindings start);
-    void ClearPreloadStageState() noexcept;
+    bool RunParallelPipelinePreload(const std::filesystem::path& cache_dir, bool is_stage2,
+                                    u32 worker_count,
+                                    VideoCore::Precompile::PrecompileProgress* progress,
+                                    const VideoCore::Precompile::PrecompileStateRecord* next_state);
+
+    struct PreloadStateResetGuard {
+        PipelineCache& self;
+        ~PreloadStateResetGuard() {
+            self.ClearPreloadStageState();
+        }
+    };
     SHAD_NO_INLINE void NoteFusedDiff(const u8* before, const u8* after, size_t key_len, u64 diff);
     // Cached value of the spec_fp_cache setting, read once at construction (before WarmUp so
     // deserialized permutations get signatures). Gates the spec-fingerprint tier and the
@@ -608,6 +624,8 @@ private:
         u64 warmup_cs_vk_ns{};
         u32 warmup_gfx_pipes{};
         u32 warmup_cs_pipes{};
+        u32 warmup_cache_hits{};
+        u32 warmup_cache_feedback_total{};
         u64 init_save_ns{};
         size_t init_save_bytes{};
 

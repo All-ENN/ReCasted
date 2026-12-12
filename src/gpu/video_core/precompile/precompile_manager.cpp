@@ -599,7 +599,7 @@ PrecompilePlan EvaluatePrecompilePlan(const Vulkan::Instance& instance,
         }
         if (manifest_changed) {
             plan.backup_manifest_change = true;
-        } else if (profile_changed || shader_ver_changed) {
+        } else if (profile_changed || shader_ver_changed || key_ver_changed) {
             plan.reset_disk_cache = true;
         } else {
             plan.stage1_was_partial = true;

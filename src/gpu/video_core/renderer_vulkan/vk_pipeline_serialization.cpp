@@ -15,8 +15,11 @@
 #include <span>
 #include <thread>
 #include <vector>
+#include <tsl/robin_map.h>
 #include <xxhash.h>
 
+#include "common/elf_info.h"
+#include "common/path_util.h"
 #include "common/serdes.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
@@ -514,6 +517,7 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive& 
 }
 
 bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+    const PreloadStateResetGuard state_guard{*this};
     compute_key.Deserialize(ar);
 
     ComputePipeline::SerializationSupport sdata{};
@@ -544,8 +548,6 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
         shader_prof.warmup_cs_vk_ns += it->second->VkCreateNs();
         ++shader_prof.warmup_cs_pipes;
     }
-
-    ClearPreloadStageState();
 
     return true;
 }
@@ -589,6 +591,7 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
 }
 
 bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+    const PreloadStateResetGuard state_guard{*this};
     graphics_key.Deserialize(ar);
 
     GraphicsPipeline::SerializationSupport sdata{};
@@ -625,14 +628,12 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
                         "Skipping preload of a pipeline: vertex shader {:#x} has a fetch shader but "
                         "the cache carries no fetch data for it",
                         vs_info->pgm_hash);
-            ClearPreloadStageState();
             return false;
         }
         if (!instance.IsVertexInputDynamicState() && sdata.vertex_attributes.empty() &&
             !vs_info->fetch_snapshot) {
             // Pipeline key recorded on a VK_EXT_vertex_input_dynamic_state GPU omits baked
             // attribute strides/formats; skip static-input preload so it builds live with sharps.
-            ClearPreloadStageState();
             return false;
         }
     }
@@ -641,7 +642,6 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         LOG_WARNING(Render_Vulkan,
                     "Skipping preload of graphics pipeline with mismatched descriptor stage "
                     "offsets");
-        ClearPreloadStageState();
         return false;
     }
 
@@ -656,8 +656,6 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         shader_prof.warmup_gfx_vk_ns += it->second->VkCreateNs();
         ++shader_prof.warmup_gfx_pipes;
     }
-
-    ClearPreloadStageState();
 
     return true;
 }
@@ -736,20 +734,24 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
     return true;
 }
 
-bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompilePlan& plan,
-                                        u32 worker_count,
-                                        VideoCore::Precompile::PrecompileProgress& progress) {
+bool PipelineCache::RunParallelPipelinePreload(
+    const std::filesystem::path& cache_dir, bool is_stage2, u32 worker_count,
+    VideoCore::Precompile::PrecompileProgress* progress,
+    const VideoCore::Precompile::PrecompileStateRecord* next_state) {
     using namespace VideoCore::Precompile;
 
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
         return false;
     }
 
+    PrecompileProgress local_progress;
+    PrecompileProgress& active_progress = progress ? *progress : local_progress;
+
     const auto warmup_t0 = std::chrono::steady_clock::now();
     shader_prof.in_init = true;
 
-    const auto journal_path = plan.cache_dir / "precompile_journal.bin";
-    const auto skiplist_path = plan.cache_dir / "precompile_skiplist.bin";
+    const auto journal_path = cache_dir / "precompile_journal.bin";
+    const auto skiplist_path = cache_dir / "precompile_skiplist.bin";
     CrashJournal::RecoverToSkiplist(journal_path, skiplist_path, instance);
     const auto skiplist = LoadSkiplist(skiplist_path, instance);
 
@@ -757,13 +759,43 @@ bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompileP
     std::vector<u8> profile_data{};
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
     if (profile_data.empty()) {
-        WriteProfileBlob(plan.cache_dir, profile);
-    } else if (profile_data.size() == sizeof(Shader::Profile)) {
+        if (is_stage2) {
+            WriteProfileBlob(cache_dir, profile);
+        } else {
+            Storage::DataBase::Instance().FinishPreload();
+            profile_data.resize(sizeof(profile));
+            std::memcpy(profile_data.data(), &profile, sizeof(profile));
+            Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
+                                               std::move(profile_data));
+            shader_prof.in_init = false;
+            return true;
+        }
+    } else if (profile_data.size() != sizeof(Shader::Profile)) {
+        if (is_stage2) {
+            LOG_WARNING(Render_Vulkan, "Stage 2 aborted: profile size mismatch on disk ({} != {})",
+                        profile_data.size(), sizeof(Shader::Profile));
+            Storage::DataBase::Instance().FinishPreload();
+        } else {
+            LOG_WARNING(Render,
+                        "Pipeline cache profile has unexpected size ({} != {}). Ignoring the cache",
+                        profile_data.size(), sizeof(Shader::Profile));
+            Storage::DataBase::Instance().Close();
+        }
+        shader_prof.in_init = false;
+        return false;
+    } else {
         Shader::Profile cached_profile{};
         std::memcpy(&cached_profile, profile_data.data(), sizeof(cached_profile));
         if (cached_profile != profile) {
-            LOG_WARNING(Render_Vulkan, "Stage 2 aborted: profile mismatch on disk");
-            Storage::DataBase::Instance().FinishPreload();
+            if (is_stage2) {
+                LOG_WARNING(Render_Vulkan, "Stage 2 aborted: profile mismatch on disk");
+                Storage::DataBase::Instance().FinishPreload();
+            } else {
+                LOG_WARNING(
+                    Render,
+                    "Pipeline cache isn't compatible with current system. Ignoring the cache");
+                Storage::DataBase::Instance().Close();
+            }
             shader_prof.in_init = false;
             return false;
         }
@@ -782,84 +814,353 @@ bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompileP
         std::array<vk::ShaderModule, MaxShaderStages> modules{};
     };
 
+    struct CachedStagePerm {
+        bool valid{};
+        const Shader::Info* info{};
+        vk::ShaderModule module{};
+        Shader::RuntimeInfo runtime_info{};
+        Shader::Backend::Bindings start{};
+        bool has_bindings{};
+        Shader::Gcn::FetchShaderData fetch_data{};
+    };
+
     std::vector<std::filesystem::path> key_paths;
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(plan.cache_dir, ec)) {
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
         if (entry.path().extension() == ".key") {
             key_paths.push_back(entry.path());
         }
     }
-    progress.step_done.store(0, std::memory_order_relaxed);
-    progress.step_total.store(static_cast<u32>(key_paths.size()), std::memory_order_relaxed);
-    progress.phase.store(PrecompilePhase::Stage2LoadModules, std::memory_order_release);
+
+    if (key_paths.empty()) {
+        if (!is_stage2) {
+            LOG_INFO(Render, "Preloaded 0 pipelines");
+        }
+        Storage::DataBase::Instance().FinishPreload();
+        if (is_stage2 && next_state) {
+            PrecompileStateRecord done_state = *next_state;
+            done_state.stage1_done = 1;
+            done_state.stage2_done =
+                active_progress.cancel_requested.load(std::memory_order_acquire) ? 0 : 1;
+            SaveStateRecord(cache_dir, done_state);
+        }
+        if (shader_prof.enabled) {
+            shader_prof.warmup_total_ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - warmup_t0)
+                    .count());
+        }
+        shader_prof.in_init = false;
+        return true;
+    }
+
+    active_progress.step_done.store(0, std::memory_order_relaxed);
+    active_progress.step_total.store(static_cast<u32>(key_paths.size()), std::memory_order_relaxed);
+    active_progress.phase.store(is_stage2 ? PrecompilePhase::Stage2LoadModules
+                                          : PrecompilePhase::WarmUpLoadModules,
+                                std::memory_order_release);
+
+    struct ParsedKey {
+        bool valid{};
+        bool stale{};
+        bool is_compute{};
+        u64 key_hash{};
+        GraphicsPipelineKey gfx_key{};
+        GraphicsPipeline::SerializationSupport gfx_sdata{};
+        ComputePipelineKey cs_key{};
+        ComputePipeline::SerializationSupport cs_sdata{};
+    };
+
+    std::vector<ParsedKey> parsed_keys(key_paths.size());
+    {
+        const u32 key_threads =
+            std::min<u32>(std::max<u32>(1u, worker_count), static_cast<u32>(key_paths.size()));
+        std::atomic<u32> next_key{0};
+        std::vector<std::jthread> workers;
+        workers.reserve(key_threads);
+        for (u32 w = 0; w < key_threads; ++w) {
+            workers.emplace_back([&, w] {
+                Common::SetCurrentThreadName(
+                    fmt::format("{}_{}", is_stage2 ? "rc:precompile_key" : "rc:warmup_key", w)
+                        .c_str());
+                for (;;) {
+                    if (active_progress.cancel_requested.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    const u32 idx = next_key.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= key_paths.size()) {
+                        break;
+                    }
+                    active_progress.step_done.fetch_add(1u, std::memory_order_relaxed);
+
+                    std::ifstream ifs(key_paths[idx], std::ios::binary | std::ios::ate);
+                    if (!ifs.is_open()) {
+                        continue;
+                    }
+                    const size_t sz = static_cast<size_t>(ifs.tellg());
+                    if (sz < 8u || sz > 8u * 1024u * 1024u) {
+                        continue;
+                    }
+                    ifs.seekg(0, std::ios::beg);
+                    std::vector<u8> raw(sz);
+                    if (!ifs.read(reinterpret_cast<char*>(raw.data()),
+                                  static_cast<std::streamsize>(sz))) {
+                        continue;
+                    }
+
+                    Serialization::Archive ar{std::move(raw)};
+                    Serialization::Reader pldata{ar};
+                    u32 version{};
+                    pldata.Read(version);
+                    if (version != Serialization::PipelineKeyVersion) {
+                        parsed_keys[idx].stale = true;
+                        continue;
+                    }
+                    u32 is_compute{};
+                    pldata.Read(is_compute);
+
+                    auto& pk = parsed_keys[idx];
+                    pk.is_compute = (is_compute != 0);
+                    if (pk.is_compute) {
+                        pk.cs_key.Deserialize(ar);
+                        pk.cs_sdata.Deserialize(ar);
+                        pk.key_hash = pk.cs_key.value;
+                    } else {
+                        pk.gfx_key.Deserialize(ar);
+                        pk.gfx_sdata.Deserialize(ar);
+                        pk.key_hash = XXH3_64bits(&pk.gfx_key, sizeof(pk.gfx_key));
+                    }
+                    if (!skiplist.contains(pk.key_hash)) {
+                        pk.valid = true;
+                    }
+                }
+            });
+        }
+    }
+
+    struct PermLoadItem {
+        u64 perm_hash{};
+        bool valid{};
+        std::unique_ptr<Program> program{};
+        Shader::StageSpecialization spec{};
+        size_t perm_idx{};
+        vk::ShaderModule module{};
+    };
+
+    u32 num_stale_keys = 0;
+    std::vector<PermLoadItem> perm_loads;
+    tsl::robin_map<u64, size_t> perm_index_map;
+    perm_index_map.reserve(2560);
+    auto register_perm = [&](u64 perm_hash) {
+        if (perm_hash == 0) {
+            return;
+        }
+        if (perm_index_map.try_emplace(perm_hash, perm_loads.size()).second) {
+            PermLoadItem item{};
+            item.perm_hash = perm_hash;
+            perm_loads.push_back(std::move(item));
+        }
+    };
+
+    for (auto& pk : parsed_keys) {
+        if (pk.stale) {
+            ++num_stale_keys;
+            continue;
+        }
+        if (!pk.valid) {
+            continue;
+        }
+        if (pk.is_compute) {
+            if (compute_pipelines.contains(pk.cs_key)) {
+                pk.valid = false;
+                continue;
+            }
+            register_perm(pk.cs_key.value);
+        } else {
+            if (graphics_pipelines.contains(pk.gfx_key)) {
+                pk.valid = false;
+                continue;
+            }
+            for (int s = 0; s < static_cast<int>(MaxShaderStages); ++s) {
+                register_perm(pk.gfx_key.stage_hashes[s]);
+            }
+        }
+    }
+
+    if (!perm_loads.empty() && !active_progress.cancel_requested.load(std::memory_order_acquire)) {
+        const vk::Device device = instance.GetDevice();
+        active_progress.step_done.store(0, std::memory_order_relaxed);
+        active_progress.step_total.store(static_cast<u32>(perm_loads.size()),
+                                         std::memory_order_relaxed);
+
+        const u32 stage_threads =
+            std::min<u32>(std::max<u32>(1u, worker_count), static_cast<u32>(perm_loads.size()));
+        std::atomic<u32> next_perm{0};
+        std::vector<std::jthread> workers;
+        workers.reserve(stage_threads);
+        for (u32 w = 0; w < stage_threads; ++w) {
+            workers.emplace_back([&, w] {
+                Common::SetCurrentThreadName(
+                    fmt::format("{}_{}", is_stage2 ? "rc:precompile_spv" : "rc:warmup_spv", w)
+                        .c_str());
+                std::vector<u8> meta_blob;
+                std::vector<u32> spv;
+                for (;;) {
+                    if (active_progress.cancel_requested.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    const u32 idx = next_perm.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= perm_loads.size()) {
+                        break;
+                    }
+                    active_progress.step_done.fetch_add(1u, std::memory_order_relaxed);
+
+                    auto& item = perm_loads[idx];
+                    meta_blob.clear();
+                    Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta,
+                                                       fmt::format("{:#018x}", item.perm_hash),
+                                                       meta_blob);
+                    if (meta_blob.empty()) {
+                        continue;
+                    }
+
+                    auto program = std::make_unique<Program>();
+                    item.spec = Shader::StageSpecialization{};
+                    item.spec.info = &program->info;
+                    Serialization::Archive meta_ar{std::move(meta_blob)};
+                    if (!LoadShaderMeta(meta_ar, program->info, item.spec, item.perm_idx)) {
+                        continue;
+                    }
+                    if (spec_fp_cache) {
+                        item.spec.ComputeSig();
+                    }
+
+                    spv.clear();
+                    Storage::DataBase::Instance().Load(
+                        Storage::BlobType::ShaderBinary,
+                        fmt::format("{:#018x}_{}", program->info.pgm_hash, item.perm_idx), spv);
+                    if (spv.empty()) {
+                        continue;
+                    }
+
+                    item.module = CompileSPV(spv, device);
+                    ScanCommutingBufferAtomics(program->info, spv, item.spec.start.unified, false);
+                    item.program = std::move(program);
+                    item.valid = true;
+                }
+            });
+        }
+    }
+
+    tsl::robin_map<u64, CachedStagePerm> perm_cache;
+    perm_cache.reserve(perm_loads.size());
+    const vk::Device device_for_cleanup = instance.GetDevice();
+    const bool cancelled_stage_load =
+        active_progress.cancel_requested.load(std::memory_order_acquire);
+    for (auto& item : perm_loads) {
+        if (cancelled_stage_load || !item.valid) {
+            if (item.module) {
+                device_for_cleanup.destroyShaderModule(item.module);
+                item.module = nullptr;
+            }
+            item.program.reset();
+            perm_cache.emplace(item.perm_hash, CachedStagePerm{.valid = false});
+            continue;
+        }
+
+        NoteSharpVerdicts(item.program->info);
+        auto [it_pgm, new_program] = program_cache.try_emplace(item.program->info.pgm_hash);
+        vk::ShaderModule mod = item.module;
+        if (new_program) {
+            it_pgm.value() = std::move(item.program);
+        } else {
+            item.spec.info = &it_pgm.value()->info;
+            const auto& it =
+                std::ranges::find(it_pgm.value()->modules, item.spec, &Program::Module::spec);
+            if (it != it_pgm.value()->modules.end()) {
+                device_for_cleanup.destroyShaderModule(mod);
+                const auto idx =
+                    static_cast<size_t>(std::distance(it_pgm.value()->modules.begin(), it));
+                if (item.perm_idx != idx) {
+                    LOG_WARNING(Render_Vulkan,
+                                "Cached permutation {} of {}_{:x} conflicts with index {}, skipping "
+                                "preload",
+                                item.perm_idx, item.program->info.hw_stage,
+                                item.program->info.pgm_hash, idx);
+                    item.program.reset();
+                    perm_cache.emplace(item.perm_hash, CachedStagePerm{.valid = false});
+                    continue;
+                }
+                mod = it->module;
+            } else {
+                MergeCommutingBufferTags(it_pgm.value()->info, item.program->info);
+            }
+            item.program.reset();
+        }
+
+        Shader::Gcn::FetchShaderData stage_fetch = item.spec.fetch_shader_data;
+        const auto start = item.spec.start;
+        const bool has_bindings = item.spec.HasBindings();
+        const auto ri = item.spec.runtime_info;
+        it_pgm.value()->InsertPermut(mod, std::move(item.spec), item.perm_idx);
+        perm_cache.emplace(item.perm_hash, CachedStagePerm{
+                                               .valid = true,
+                                               .info = &it_pgm.value()->info,
+                                               .module = mod,
+                                               .runtime_info = ri,
+                                               .start = start,
+                                               .has_bindings = has_bindings,
+                                               .fetch_data = std::move(stage_fetch),
+                                           });
+    }
+    perm_loads.clear();
+
+    auto resolve_cached_stage = [&](u64 perm_hash, size_t stage,
+                                    Shader::Gcn::FetchShaderData& fetch_out) -> bool {
+        const auto it = perm_cache.find(perm_hash);
+        if (it == perm_cache.end() || !it->second.valid) {
+            return false;
+        }
+        const auto& cached = it->second;
+        infos[stage] = cached.info;
+        modules[stage] = cached.module;
+        runtime_infos[stage] = cached.runtime_info;
+        preload_stage_starts[stage] = cached.start;
+        preload_stage_has_bindings[stage] = cached.has_bindings;
+        if (!cached.fetch_data.Empty()) {
+            fetch_out = cached.fetch_data;
+        }
+        return true;
+    };
 
     std::vector<Stage2Job> jobs;
-    jobs.reserve(key_paths.size());
+    jobs.reserve(parsed_keys.size());
     u32 skipped_static_vertex_input = 0;
-    for (const auto& key_path : key_paths) {
-        if (progress.cancel_requested.load(std::memory_order_acquire)) {
-            break;
-        }
-        progress.step_done.fetch_add(1u, std::memory_order_relaxed);
-        std::ifstream ifs(key_path, std::ios::binary | std::ios::ate);
-        if (!ifs.is_open()) {
-            continue;
-        }
-        const size_t sz = static_cast<size_t>(ifs.tellg());
-        if (sz < 8u || sz > 8u * 1024u * 1024u) {
-            continue;
-        }
-        ifs.seekg(0, std::ios::beg);
-        std::vector<u8> raw(sz);
-        if (!ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(sz))) {
+    for (auto& pk : parsed_keys) {
+        if (!pk.valid || active_progress.cancel_requested.load(std::memory_order_acquire)) {
             continue;
         }
 
-        Serialization::Archive ar{std::move(raw)};
-        Serialization::Reader pldata{ar};
-        u32 version{};
-        pldata.Read(version);
-        if (version != Serialization::PipelineKeyVersion) {
-            continue;
-        }
-        u32 is_compute{};
-        pldata.Read(is_compute);
-
+        const PreloadStateResetGuard state_guard{*this};
         Stage2Job job{};
-        job.is_compute = (is_compute != 0);
+        job.is_compute = pk.is_compute;
+        job.key_hash = pk.key_hash;
 
-        if (is_compute) {
-            job.cs_key.Deserialize(ar);
-            job.cs_sdata.Deserialize(ar);
-            job.key_hash = job.cs_key.value;
-            if (skiplist.contains(job.key_hash) || compute_pipelines.contains(job.cs_key)) {
-                continue;
-            }
-            std::vector<u8> meta_blob;
-            Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta,
-                                               fmt::format("{:#018x}", job.cs_key.value),
-                                               meta_blob);
-            if (meta_blob.empty()) {
-                continue;
-            }
-            Serialization::Archive meta_ar{std::move(meta_blob)};
+        if (pk.is_compute) {
+            job.cs_key = pk.cs_key;
+            job.cs_sdata = std::move(pk.cs_sdata);
             Shader::Gcn::FetchShaderData unused_fetch{};
-            if (!LoadPipelineStage(meta_ar, 0, unused_fetch)) {
-                ClearPreloadStageState();
+            if (!resolve_cached_stage(job.cs_key.value, 0, unused_fetch)) {
+                ++num_stale_keys;
                 continue;
             }
             job.infos[0] = infos[0];
             job.modules[0] = modules[0];
             job.runtime_infos[0] = runtime_infos[0];
-            ClearPreloadStageState();
             jobs.push_back(std::move(job));
         } else {
-            job.gfx_key.Deserialize(ar);
-            job.gfx_sdata.Deserialize(ar);
-            job.key_hash = XXH3_64bits(&job.gfx_key, sizeof(job.gfx_key));
-            if (skiplist.contains(job.key_hash) || graphics_pipelines.contains(job.gfx_key)) {
-                continue;
-            }
+            job.gfx_key = pk.gfx_key;
+            job.gfx_sdata = std::move(pk.gfx_sdata);
             Shader::Gcn::FetchShaderData fetch_data{};
             bool stages_ok = true;
             for (int s = 0; s < static_cast<int>(MaxShaderStages); ++s) {
@@ -867,15 +1168,7 @@ bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompileP
                 if (!h) {
                     continue;
                 }
-                std::vector<u8> meta_blob;
-                Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta,
-                                                   fmt::format("{:#018x}", h), meta_blob);
-                if (meta_blob.empty()) {
-                    stages_ok = false;
-                    break;
-                }
-                Serialization::Archive meta_ar{std::move(meta_blob)};
-                if (!LoadPipelineStage(meta_ar, static_cast<size_t>(s), fetch_data)) {
+                if (!resolve_cached_stage(h, static_cast<size_t>(s), fetch_data)) {
                     stages_ok = false;
                     break;
                 }
@@ -896,9 +1189,9 @@ bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompileP
             if (stages_ok && !ValidatePreloadDescriptorBindings(infos, preload_stage_starts,
                                                               preload_stage_has_bindings)) {
                 LOG_WARNING(Render_Vulkan,
-                            "Skipping Stage 2 preload of pipeline key {:#018x} due to mismatched "
+                            "Skipping {} preload of pipeline key {:#018x} due to mismatched "
                             "descriptor stage offsets",
-                            job.key_hash);
+                            is_stage2 ? "Stage 2" : "WarmUp", job.key_hash);
                 stages_ok = false;
             }
             if (stages_ok) {
@@ -907,56 +1200,78 @@ bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompileP
                 job.runtime_infos = runtime_infos;
                 job.fetch_data = std::move(fetch_data);
                 jobs.push_back(std::move(job));
+            } else {
+                ++num_stale_keys;
             }
-            ClearPreloadStageState();
         }
     }
+    parsed_keys.clear();
 
     if (skipped_static_vertex_input > 0) {
         LOG_INFO(Render_Vulkan,
-                 "Stage 2 skipped {} static vertex-input pipelines (GPU lacks "
-                 "VK_EXT_vertex_input_dynamic_state; Stage 1 SPIR-V modules stay warmed)",
-                 skipped_static_vertex_input);
+                 "{} skipped {} static vertex-input pipelines (GPU lacks "
+                 "VK_EXT_vertex_input_dynamic_state; SPIR-V modules stay warmed)",
+                 is_stage2 ? "Stage 2" : "WarmUp", skipped_static_vertex_input);
     }
 
     const u32 total_jobs = static_cast<u32>(jobs.size());
-    progress.step_done.store(0, std::memory_order_relaxed);
-    progress.step_total.store(total_jobs, std::memory_order_relaxed);
-    progress.phase.store(PrecompilePhase::Stage2Pipelines, std::memory_order_release);
+    active_progress.step_done.store(0, std::memory_order_relaxed);
+    active_progress.step_total.store(total_jobs, std::memory_order_relaxed);
+    active_progress.phase.store(is_stage2 ? PrecompilePhase::Stage2Pipelines
+                                          : PrecompilePhase::WarmUpPipelines,
+                                std::memory_order_release);
 
-    const u32 n_threads = std::min<u32>(std::max<u32>(1u, worker_count),
-                                        std::max<u32>(1u, total_jobs));
     std::vector<std::unique_ptr<GraphicsPipeline>> gfx_built(jobs.size());
     std::vector<std::unique_ptr<ComputePipeline>> cs_built(jobs.size());
+    u32 n_threads = 0;
+    u32 feedback_valid_cnt = 0;
+    u32 cache_hits = 0;
+    u32 cache_misses = 0;
+    bool had_seed_data = false;
 
-    if (total_jobs > 0 && !progress.cancel_requested.load(std::memory_order_acquire)) {
+    if (total_jobs > 0 && !active_progress.cancel_requested.load(std::memory_order_acquire)) {
         const vk::Device device = instance.GetDevice();
         std::vector<u8> seed_data;
-        if (pipeline_cache) {
+        if (!is_stage2 && !init_vk_cache_seed.empty()) {
+            seed_data = std::move(init_vk_cache_seed);
+        } else if (pipeline_cache) {
             auto [res, cached] = device.getPipelineCacheData(*pipeline_cache);
             if (res == vk::Result::eSuccess && cached.size() > 32 &&
-                cached.size() < 64u * 1024u * 1024u) {
+                cached.size() < 512u * 1024u * 1024u) {
                 seed_data = std::move(cached);
             }
         }
+        had_seed_data = !seed_data.empty();
 
-        std::vector<vk::UniquePipelineCache> worker_caches;
-        worker_caches.reserve(n_threads);
-        for (u32 i = 0; i < n_threads; ++i) {
-            const vk::PipelineCacheCreateInfo cache_ci = {
-                .initialDataSize = seed_data.empty() ? 0u : seed_data.size(),
-                .pInitialData = seed_data.empty() ? nullptr : seed_data.data(),
-            };
-            auto [res, wc] = device.createPipelineCacheUnique(cache_ci);
-            if (res != vk::Result::eSuccess && !seed_data.empty()) {
-                auto [cres, cwc] = device.createPipelineCacheUnique({});
-                res = cres;
-                wc = std::move(cwc);
-            }
-            ASSERT_MSG(res == vk::Result::eSuccess, "Failed to create Stage 2 pipeline cache: {}",
-                       vk::to_string(res));
-            worker_caches.push_back(std::move(wc));
+        n_threads = std::min<u32>(std::max<u32>(1u, worker_count), std::max<u32>(1u, total_jobs));
+        if (had_seed_data && n_threads > 1u) {
+            constexpr size_t kSeedBudgetBytes = 768ull * 1024ull * 1024ull;
+            const size_t max_by_mem = std::max<size_t>(1u, kSeedBudgetBytes / seed_data.size());
+            n_threads = std::min<u32>(n_threads, static_cast<u32>(max_by_mem));
         }
+
+        const bool use_shared_cache_directly =
+            (n_threads == 1u && had_seed_data && static_cast<bool>(pipeline_cache));
+        std::vector<vk::UniquePipelineCache> worker_caches;
+        if (!use_shared_cache_directly) {
+            worker_caches.reserve(n_threads);
+            for (u32 i = 0; i < n_threads; ++i) {
+                const vk::PipelineCacheCreateInfo cache_ci = {
+                    .initialDataSize = seed_data.empty() ? 0u : seed_data.size(),
+                    .pInitialData = seed_data.empty() ? nullptr : seed_data.data(),
+                };
+                auto [res, wc] = device.createPipelineCacheUnique(cache_ci);
+                if (res != vk::Result::eSuccess && !seed_data.empty()) {
+                    auto [cres, cwc] = device.createPipelineCacheUnique({});
+                    res = cres;
+                    wc = std::move(cwc);
+                }
+                ASSERT_MSG(res == vk::Result::eSuccess,
+                           "Failed to create preload pipeline cache: {}", vk::to_string(res));
+                worker_caches.push_back(std::move(wc));
+            }
+        }
+        std::vector<u8>{}.swap(seed_data);
 
         CrashJournal journal;
         (void)journal.Open(journal_path, n_threads);
@@ -967,10 +1282,13 @@ bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompileP
             workers.reserve(n_threads);
             for (u32 w = 0; w < n_threads; ++w) {
                 workers.emplace_back([&, w] {
-                    Common::SetCurrentThreadName(fmt::format("rc:precompile_vk_{}", w).c_str());
-                    const vk::PipelineCache wcache = *worker_caches[w];
+                    Common::SetCurrentThreadName(
+                        fmt::format("{}_{}", is_stage2 ? "rc:precompile_vk" : "rc:warmup_vk", w)
+                            .c_str());
+                    const vk::PipelineCache wcache =
+                        use_shared_cache_directly ? *pipeline_cache : *worker_caches[w];
                     for (;;) {
-                        if (progress.cancel_requested.load(std::memory_order_relaxed)) {
+                        if (active_progress.cancel_requested.load(std::memory_order_relaxed)) {
                             break;
                         }
                         const u32 idx = next_job.fetch_add(1u, std::memory_order_relaxed);
@@ -992,7 +1310,7 @@ bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompileP
                                 job.gfx_sdata, true);
                         }
                         journal.ClearSlot(w);
-                        progress.step_done.fetch_add(1u, std::memory_order_relaxed);
+                        active_progress.step_done.fetch_add(1u, std::memory_order_relaxed);
                     }
                 });
             }
@@ -1000,53 +1318,100 @@ bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompileP
 
         journal.CloseAndDelete();
 
-        std::vector<vk::PipelineCache> raw_caches;
-        raw_caches.reserve(worker_caches.size());
-        for (const auto& wc : worker_caches) {
-            if (wc) {
-                raw_caches.push_back(*wc);
-            }
-        }
-        if (!raw_caches.empty() && pipeline_cache) {
-            const auto merge_res = device.mergePipelineCaches(*pipeline_cache, raw_caches);
-            if (merge_res != vk::Result::eSuccess) {
-                LOG_WARNING(Render_Vulkan, "Stage 2 mergePipelineCaches failed: {}",
-                            vk::to_string(merge_res));
-            }
-        }
-
         u32 built_gfx = 0;
         u32 built_cs = 0;
+        u64 sum_vk_ns = 0;
         for (size_t i = 0; i < jobs.size(); ++i) {
             if (cs_built[i]) {
+                const u64 vk_ns = cs_built[i]->VkCreateNs();
+                sum_vk_ns += vk_ns;
+                if (cs_built[i]->VkFeedbackValid()) {
+                    ++feedback_valid_cnt;
+                    if (cs_built[i]->VkCacheHit()) {
+                        ++cache_hits;
+                    } else {
+                        ++cache_misses;
+                    }
+                }
                 if (shader_prof.enabled) {
-                    shader_prof.warmup_cs_vk_ns += cs_built[i]->VkCreateNs();
+                    shader_prof.warmup_cs_vk_ns += vk_ns;
                     ++shader_prof.warmup_cs_pipes;
                 }
                 compute_pipelines.try_emplace(jobs[i].cs_key, std::move(cs_built[i]));
                 ++built_cs;
             } else if (gfx_built[i]) {
+                const u64 vk_ns = gfx_built[i]->VkCreateNs();
+                sum_vk_ns += vk_ns;
+                if (gfx_built[i]->VkFeedbackValid()) {
+                    ++feedback_valid_cnt;
+                    if (gfx_built[i]->VkCacheHit()) {
+                        ++cache_hits;
+                    } else {
+                        ++cache_misses;
+                    }
+                }
                 if (shader_prof.enabled) {
-                    shader_prof.warmup_gfx_vk_ns += gfx_built[i]->VkCreateNs();
+                    shader_prof.warmup_gfx_vk_ns += vk_ns;
                     ++shader_prof.warmup_gfx_pipes;
                 }
                 graphics_pipelines.try_emplace(jobs[i].gfx_key, std::move(gfx_built[i]));
                 ++built_gfx;
             }
         }
+        if (shader_prof.enabled) {
+            shader_prof.warmup_cache_hits += cache_hits;
+            shader_prof.warmup_cache_feedback_total += feedback_valid_cnt;
+        }
 
-        LOG_INFO(Render_Vulkan, "Precompile Stage 2 {}: built {} graphics + {} compute pipelines",
-                 progress.cancel_requested.load() ? "cancelled" : "completed", built_gfx,
-                 built_cs);
+        const bool need_merge_and_save =
+            is_stage2 || !had_seed_data || cache_misses > 0 || feedback_valid_cnt == 0;
+        if (need_merge_and_save && !use_shared_cache_directly && pipeline_cache) {
+            std::vector<vk::PipelineCache> raw_caches;
+            raw_caches.reserve(worker_caches.size());
+            for (const auto& wc : worker_caches) {
+                if (wc) {
+                    raw_caches.push_back(*wc);
+                }
+            }
+            if (!raw_caches.empty()) {
+                const auto merge_res = device.mergePipelineCaches(*pipeline_cache, raw_caches);
+                if (merge_res != vk::Result::eSuccess) {
+                    LOG_WARNING(Render_Vulkan, "Preload mergePipelineCaches failed: {}",
+                                vk::to_string(merge_res));
+                }
+            }
+        }
+        worker_caches.clear();
+
+        LOG_INFO(Render_Vulkan,
+                 "{} {}: built {} graphics + {} compute pipelines (workers={}, "
+                 "vk_cache_hits={}/{}, vk_sum={:.1f}ms)",
+                 is_stage2 ? "Precompile Stage 2" : "Pipeline WarmUp",
+                 active_progress.cancel_requested.load() ? "cancelled" : "completed", built_gfx,
+                 built_cs, n_threads, cache_hits, feedback_valid_cnt,
+                 static_cast<double>(sum_vk_ns) * 1e-6);
+    }
+
+    if (!is_stage2 && num_stale_keys > 0) {
+        LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
+                    num_stale_keys);
     }
 
     Storage::DataBase::Instance().FinishPreload();
-    SaveVkPipelineCache(true);
 
-    PrecompileStateRecord done_state = plan.next_state;
-    done_state.stage1_done = 1;
-    done_state.stage2_done = progress.cancel_requested.load(std::memory_order_acquire) ? 0 : 1;
-    SaveStateRecord(plan.cache_dir, done_state);
+    const bool should_save_vk_cache =
+        is_stage2 || !had_seed_data || cache_misses > 0 || feedback_valid_cnt == 0;
+    if (should_save_vk_cache) {
+        SaveVkPipelineCache(true);
+    }
+
+    if (is_stage2 && next_state) {
+        PrecompileStateRecord done_state = *next_state;
+        done_state.stage1_done = 1;
+        done_state.stage2_done =
+            active_progress.cancel_requested.load(std::memory_order_acquire) ? 0 : 1;
+        SaveStateRecord(cache_dir, done_state);
+    }
 
     if (shader_prof.enabled) {
         shader_prof.warmup_total_ns = static_cast<u64>(
@@ -1058,86 +1423,74 @@ bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompileP
     return true;
 }
 
-void PipelineCache::WarmUp() {
+bool PipelineCache::RunPrecompileStage2(const VideoCore::Precompile::PrecompilePlan& plan,
+                                        u32 worker_count,
+                                        VideoCore::Precompile::PrecompileProgress& progress) {
+    return RunParallelPipelinePreload(plan.cache_dir, true, worker_count, &progress,
+                                      &plan.next_state);
+}
+
+void PipelineCache::WarmUp(const PrecompileUiHost& ui) {
+    using namespace VideoCore::Precompile;
+
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
         return;
     }
 
-    const auto warmup_t0 = std::chrono::steady_clock::now();
-    Storage::DataBase::Instance().Open();
-
-    // Check if cache is compatible
-    std::vector<u8> profile_data{};
-    Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
-    if (profile_data.empty()) {
-        Storage::DataBase::Instance().FinishPreload();
-
-        profile_data.resize(sizeof(profile));
-        std::memcpy(profile_data.data(), &profile, sizeof(profile));
-        Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
-                                           std::move(profile_data));
-        return;
+    std::string serial{Common::ElfInfo::Instance().GameSerial()};
+    if (serial.empty()) {
+        serial = "CUSA01073";
     }
-    if (profile_data.size() != sizeof(Shader::Profile)) {
-        LOG_WARNING(Render,
-                    "Pipeline cache profile has unexpected size ({} != {}). Ignoring the cache",
-                    profile_data.size(), sizeof(Shader::Profile));
-        Storage::DataBase::Instance().Close();
-        return;
+    const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / serial;
+    const u32 worker_count = ResolvePrecompileWorkerCount();
+
+    bool has_key_files = false;
+    std::error_code ec;
+    if (std::filesystem::exists(cache_dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
+            if (entry.path().extension() == ".key") {
+                has_key_files = true;
+                break;
+            }
+        }
     }
 
-    Shader::Profile cached_profile{};
-    std::memcpy(&cached_profile, profile_data.data(), sizeof(cached_profile));
-    if (cached_profile != profile) {
-        LOG_WARNING(Render,
-                    "Pipeline cache isn't compatible with current system. Ignoring the cache");
-        Storage::DataBase::Instance().Close();
+    if (!has_key_files || !ui.begin_splash) {
+        RunParallelPipelinePreload(cache_dir, false, worker_count, nullptr, nullptr);
         return;
     }
 
-    u32 num_pipelines{};
-    u32 num_total_pipelines{};
+    PrecompileProgress progress;
+    progress.is_warmup = true;
+    progress.start_time = std::chrono::steady_clock::now();
+    progress.phase.store(PrecompilePhase::WarmUpLoadModules, std::memory_order_release);
 
-    Storage::DataBase::Instance().ForEachBlob(
-        Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
-            ++num_total_pipelines;
+    std::atomic<bool> worker_done{false};
+    std::jthread orchestrator([&] {
+        Common::SetCurrentThreadName("rc:warmup_main");
+        RunParallelPipelinePreload(cache_dir, false, worker_count, &progress, nullptr);
+        progress.phase.store(PrecompilePhase::Finalizing, std::memory_order_release);
+        worker_done.store(true, std::memory_order_release);
+    });
 
-            Serialization::Archive ar{std::move(data)};
-            Serialization::Reader pldata{ar};
-
-            u32 version{};
-            pldata.Read(version);
-            if (version != Serialization::PipelineKeyVersion) {
-                return;
-            }
-
-            u32 is_compute{};
-            pldata.Read(is_compute);
-
-            bool result{};
-            if (is_compute) {
-                result = LoadComputePipeline(ar);
-            } else {
-                result = LoadGraphicsPipeline(ar);
-            }
-
-            if (result) {
-                ++num_pipelines;
-            }
-        });
-
-    LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
-    if (num_total_pipelines > num_pipelines) {
-        LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
-                    num_total_pipelines - num_pipelines);
+    bool splash_shown = false;
+    constexpr auto kSplashDelay = std::chrono::milliseconds(400);
+    while (!worker_done.load(std::memory_order_acquire)) {
+        if (!splash_shown &&
+            std::chrono::steady_clock::now() - progress.start_time >= kSplashDelay) {
+            ui.begin_splash(progress);
+            splash_shown = true;
+        }
+        if (splash_shown && ui.pump_frame && !ui.pump_frame()) {
+            progress.cancel_requested.store(true, std::memory_order_release);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
 
-    Storage::DataBase::Instance().FinishPreload();
-    if (shader_prof.enabled) {
-        shader_prof.warmup_total_ns = static_cast<u64>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - warmup_t0)
-                .count());
+    orchestrator.join();
+    if (splash_shown && ui.end_splash) {
+        ui.end_splash();
     }
 }
 

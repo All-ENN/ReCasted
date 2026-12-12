@@ -82,7 +82,13 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     AssignLayouts(bindings, flags, push_constants, debug_str);
     const auto device = instance.GetDevice();
 
+    vk::PipelineCreationFeedback feedback{};
+    const vk::PipelineCreationFeedbackCreateInfo feedback_ci = {
+        .pPipelineCreationFeedback = &feedback,
+    };
+
     const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
+        .pNext = &feedback_ci,
         .stage = shader_ci,
         .layout = pipeline_layout,
     };
@@ -92,6 +98,12 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     vk_create_ns = static_cast<u64>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - vk_t0)
             .count());
+    vk_feedback_valid =
+        static_cast<bool>(feedback.flags & vk::PipelineCreationFeedbackFlagBits::eValid);
+    vk_cache_hit =
+        vk_feedback_valid &&
+        static_cast<bool>(feedback.flags &
+                          vk::PipelineCreationFeedbackFlagBits::eApplicationPipelineCacheHit);
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
