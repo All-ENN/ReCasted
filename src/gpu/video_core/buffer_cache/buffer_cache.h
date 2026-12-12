@@ -214,6 +214,27 @@ public:
     FastPathStats DrainFastPathStats() {
         return std::exchange(fast_stats, {});
     }
+    struct VramStats {
+        u64 sparse_bytes{};
+        u64 sparse_host_bytes{};
+        u64 sparse_allocs{};
+        u64 stream_bytes{};
+        u64 bda_bytes{};
+        u64 fault_bytes{};
+        u64 async_rb_bytes{};
+    };
+    [[nodiscard]] VramStats GetVramStats() const noexcept {
+        return VramStats{
+            .sparse_bytes = sparse_resident_bytes_,
+            .sparse_host_bytes = sparse_host_bytes_,
+            .sparse_allocs = sparse_alloc_count_,
+            .stream_bytes = stream_buffer.SizeBytes(),
+            .bda_bytes = bda_pagetable_buffer ? bda_pagetable_buffer->SizeBytes() : 0,
+            .fault_bytes = fault_manager ? fault_manager->GetFaultBuffer()->SizeBytes() : 0,
+            .async_rb_bytes = async_rb_staging_ ? async_rb_staging_->SizeBytes() : 0,
+        };
+    }
+
     [[nodiscard]] const FastPathStats& PeekFastPathStats() const noexcept {
         return fast_stats;
     }
@@ -619,10 +640,15 @@ private:
     IntervalList<Backing> resident_ranges;
 
     u32 arena_memory_type_index{};
+    std::optional<u32> arena_host_memory_type_index_{};
     u32 block_size{};
     u32 block_shift{};
     u32 blocks_per_arena_page{};
     u32 blocks_per_arena_page_shift{};
+    u64 sparse_resident_bytes_{};
+    u64 sparse_host_bytes_{};
+    u64 sparse_alloc_count_{};
+    bool logged_sparse_host_fallback_{false};
 
     /// One bit per sparse block that has backing (residency_bitmap). Residency only grows, so
     /// EnsureResident sets bits and nothing clears them.

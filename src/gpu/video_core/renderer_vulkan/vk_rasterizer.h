@@ -217,6 +217,8 @@ private:
 
     /// The once-per-300-frames [SkipCache] telemetry block, out of OnSubmit's lines.
     void EmitSkipcacheTelemetry(VideoCore::Skipcache::Framework& skipcache);
+    /// The once-per-300-frames [Perf] VRAM telemetry block, out of OnSubmit's lines.
+    void EmitVramTelemetry(u64 frame);
 
 private:
     // BeginRendering skip cache (verify contract in skipcache.h). The snapshot
@@ -674,6 +676,7 @@ private:
     bool cp_prof_active_{false};
     bool prof_armed_{false};
     bool perf_log_{false};
+    bool vram_log_{false};
     SHAD_NO_INLINE bool IsMappedWorker(VAddr addr, u64 size);
     struct MappedCacheEntry {
         VAddr base;

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdio>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -166,6 +167,29 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
     format_properties = GetFormatProperties(physical_device);
     properties = physical_device.getProperties();
     memory_properties = physical_device.getMemoryProperties();
+    device_local_type_mask_ = 0;
+    for (u32 i = 0; i < memory_properties.memoryTypeCount && i < 32; ++i) {
+        if (memory_properties.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal) {
+            device_local_type_mask_ |= (1u << i);
+        }
+    }
+    local_device_vram_bytes_ = 0;
+    for (u32 i = 0; i < memory_properties.memoryHeapCount; ++i) {
+        if (memory_properties.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+            local_device_vram_bytes_ += memory_properties.memoryHeaps[i].size;
+        }
+    }
+    sim_vram_bytes_ = EmulatorSettings.GetSimulatedVramMb() * 1_MB;
+    sim_vram_hard_ = EmulatorSettings.IsSimulatedVramHard();
+    const s32 low_vram_cfg = EmulatorSettings.GetLowVramMode();
+    if (low_vram_cfg >= 0) {
+        low_vram_mode_ = low_vram_cfg > 0;
+    } else if (sim_vram_bytes_ > 0) {
+        low_vram_mode_ = sim_vram_bytes_ <= 4608_MB;
+    } else {
+        low_vram_mode_ = properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu &&
+                         local_device_vram_bytes_ > 0 && local_device_vram_bytes_ <= 4608_MB;
+    }
     CollectDeviceParameters();
     ASSERT_MSG(properties.apiVersion >= TargetVulkanApiVersion,
                "Vulkan {}.{} is required, but only {}.{} is supported by device!",
@@ -734,10 +758,18 @@ void Instance::CreateAllocator() {
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
     };
 
+    const VmaDeviceMemoryCallbacks mem_callbacks = {
+        .pfnAllocate = &Instance::VmaAllocCallback,
+        .pfnFree = &Instance::VmaFreeCallback,
+        .pUserData = this,
+    };
+
     const VmaAllocatorCreateInfo allocator_info = {
         .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
         .physicalDevice = physical_device,
         .device = *device,
+        .preferredLargeHeapBlockSize = low_vram_mode_ ? 64_MB : 0,
+        .pDeviceMemoryCallbacks = &mem_callbacks,
         .pVulkanFunctions = &functions,
         .instance = *instance,
         .vulkanApiVersion = TargetVulkanApiVersion,
@@ -809,12 +841,34 @@ void Instance::CollectPhysicalMemoryInfo() {
         // We reserve some memory for the system.
         const u64 system_memory = std::min<u64>(total_memory_budget / 8, 1_GB);
         total_memory_budget -= system_memory;
-        return;
+    } else {
+        // Leave at least 8 GB for the system on integrated GPUs.
+        const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
+        total_memory_budget =
+            static_cast<u64>(std::max<s64>(available_memory - 8_GB, static_cast<s64>(2_GB)));
     }
-    // Leave at least 8 GB for the system on integrated GPUs.
-    const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
-    total_memory_budget =
-        static_cast<u64>(std::max<s64>(available_memory - 8_GB, static_cast<s64>(2_GB)));
+    raw_memory_budget_ = total_memory_budget;
+    if (sim_vram_bytes_ > 0) {
+        const u64 sim_reserve = std::min<u64>(sim_vram_bytes_ / 8, 1_GB);
+        const u64 sim_budget = sim_vram_bytes_ - sim_reserve;
+        total_memory_budget = std::min(total_memory_budget, sim_budget);
+        std::fprintf(
+            stderr,
+            "[VRAM] Simulation active: limit=%llu MiB (GC budget=%llu MiB, real_budget=%llu MiB, hard_oom=%d)\n",
+            static_cast<unsigned long long>(sim_vram_bytes_ / 1_MB),
+            static_cast<unsigned long long>(total_memory_budget / 1_MB),
+            static_cast<unsigned long long>(raw_memory_budget_ / 1_MB),
+            sim_vram_hard_ ? 1 : 0);
+        std::fflush(stderr);
+    }
+    if (low_vram_mode_) {
+        std::fprintf(
+            stderr,
+            "[VRAM] Low-VRAM mode enabled (vram=%llu MiB, budget=%llu MiB, vma_block=64 MiB, host_stream=1)\n",
+            static_cast<unsigned long long>(local_device_vram_bytes_ / 1_MB),
+            static_cast<unsigned long long>(total_memory_budget / 1_MB));
+        std::fflush(stderr);
+    }
 }
 
 void Instance::CollectImageFormatInfo() {
@@ -874,7 +928,10 @@ void Instance::CollectToolingInfo() const {
     }
 }
 
-u64 Instance::GetDeviceMemoryUsage() const {
+u64 Instance::GetRawDriverMemoryUsage() const {
+    if (!supports_memory_budget) {
+        return 0;
+    }
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT memory_budget_props{};
     vk::PhysicalDeviceMemoryProperties2 props = {
         .pNext = &memory_budget_props,
@@ -886,6 +943,106 @@ u64 Instance::GetDeviceMemoryUsage() const {
         total_usage += memory_budget_props.heapUsage[heap];
     }
     return total_usage;
+}
+
+u64 Instance::GetDeviceMemoryUsage() const {
+    if (sim_vram_bytes_ > 0) {
+        return GetTrackedDeviceLocalBytes();
+    }
+    return GetRawDriverMemoryUsage();
+}
+
+void Instance::UpdateDeviceLocalPeak() const noexcept {
+    const u64 cur = GetTrackedDeviceLocalBytes();
+    u64 peak = device_local_peak_bytes_.load(std::memory_order_relaxed);
+    while (cur > peak &&
+           !device_local_peak_bytes_.compare_exchange_weak(peak, cur, std::memory_order_relaxed)) {
+    }
+}
+
+void Instance::TrackVmaAlloc(u32 memory_type, u64 size) const noexcept {
+    if (memory_type < 32 && ((device_local_type_mask_ >> memory_type) & 1u)) {
+        const u64 prev = vma_device_local_bytes_.fetch_add(size, std::memory_order_relaxed);
+        UpdateDeviceLocalPeak();
+        if (sim_vram_bytes_ > 0) {
+            const u64 total = prev + size + sparse_device_local_bytes_.load(std::memory_order_relaxed);
+            if (total > sim_vram_bytes_) {
+                const u64 breach = sim_oom_breaches_.fetch_add(1, std::memory_order_relaxed);
+                if (breach == 0) {
+                    std::fprintf(stderr,
+                                 "[VRAM] Simulated VRAM limit (%llu MiB) exceeded on VMA alloc (+%llu KiB, total=%llu MiB)\n",
+                                 static_cast<unsigned long long>(sim_vram_bytes_ / 1_MB),
+                                 static_cast<unsigned long long>(size / 1_KB),
+                                 static_cast<unsigned long long>(total / 1_MB));
+                    std::fflush(stderr);
+                }
+            }
+        }
+    } else {
+        vma_host_bytes_.fetch_add(size, std::memory_order_relaxed);
+    }
+}
+
+void Instance::TrackVmaFree(u32 memory_type, u64 size) const noexcept {
+    if (memory_type < 32 && ((device_local_type_mask_ >> memory_type) & 1u)) {
+        vma_device_local_bytes_.fetch_sub(size, std::memory_order_relaxed);
+    } else {
+        vma_host_bytes_.fetch_sub(size, std::memory_order_relaxed);
+    }
+}
+
+void VKAPI_PTR Instance::VmaAllocCallback(VmaAllocator /*allocator*/, u32 memory_type,
+                                          VkDeviceMemory /*memory*/, VkDeviceSize size,
+                                          void* user_data) {
+    if (auto* self = static_cast<const Instance*>(user_data)) {
+        self->TrackVmaAlloc(memory_type, size);
+    }
+}
+
+void VKAPI_PTR Instance::VmaFreeCallback(VmaAllocator /*allocator*/, u32 memory_type,
+                                         VkDeviceMemory /*memory*/, VkDeviceSize size,
+                                         void* user_data) {
+    if (auto* self = static_cast<const Instance*>(user_data)) {
+        self->TrackVmaFree(memory_type, size);
+    }
+}
+
+bool Instance::ShouldPreferHostSparse(u64 size) const noexcept {
+    if (!low_vram_mode_ || total_memory_budget == 0) {
+        return false;
+    }
+    return GetTrackedDeviceLocalBytes() + size > total_memory_budget;
+}
+
+bool Instance::CheckSimulatedSparseAlloc(u64 size) const noexcept {
+    if (sim_vram_bytes_ == 0) {
+        return true;
+    }
+    const u64 cur = GetTrackedDeviceLocalBytes();
+    if (cur + size > sim_vram_bytes_) {
+        const u64 breach = sim_oom_breaches_.fetch_add(1, std::memory_order_relaxed);
+        if (breach == 0) {
+            std::fprintf(stderr,
+                         "[VRAM] Simulated VRAM limit (%llu MiB) exceeded on sparse alloc (+%llu KiB, total=%llu MiB)\n",
+                         static_cast<unsigned long long>(sim_vram_bytes_ / 1_MB),
+                         static_cast<unsigned long long>(size / 1_KB),
+                         static_cast<unsigned long long>((cur + size) / 1_MB));
+            std::fflush(stderr);
+        }
+        if (sim_vram_hard_) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Instance::TrackSparseAlloc(u64 size, bool is_device_local) const noexcept {
+    if (is_device_local) {
+        sparse_device_local_bytes_.fetch_add(size, std::memory_order_relaxed);
+        UpdateDeviceLocalPeak();
+    } else {
+        sparse_host_bytes_.fetch_add(size, std::memory_order_relaxed);
+    }
 }
 
 vk::FormatFeatureFlags2 Instance::GetFormatFeatureFlags(vk::Format format) const {

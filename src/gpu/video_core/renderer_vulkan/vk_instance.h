@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <span>
 #include <unordered_map>
 
@@ -534,10 +535,62 @@ public:
     /// Returns the amount of memory used.
     [[nodiscard]] u64 GetDeviceMemoryUsage() const;
 
+    /// Returns real driver memory usage from VK_EXT_memory_budget (ignoring simulation override).
+    [[nodiscard]] u64 GetRawDriverMemoryUsage() const;
+
     /// Returns the total memory budget available to the device.
     [[nodiscard]] u64 GetTotalMemoryBudget() const {
         return total_memory_budget;
     }
+
+    [[nodiscard]] u64 GetRawDriverMemoryBudget() const {
+        return raw_memory_budget_;
+    }
+
+    [[nodiscard]] u64 GetTrackedVmaDeviceLocalBytes() const noexcept {
+        return vma_device_local_bytes_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] u64 GetTrackedVmaHostBytes() const noexcept {
+        return vma_host_bytes_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] u64 GetTrackedSparseDeviceLocalBytes() const noexcept {
+        return sparse_device_local_bytes_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] u64 GetTrackedSparseHostBytes() const noexcept {
+        return sparse_host_bytes_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] u64 GetTrackedDeviceLocalBytes() const noexcept {
+        return vma_device_local_bytes_.load(std::memory_order_relaxed) +
+               sparse_device_local_bytes_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] u64 GetTrackedDeviceLocalPeakBytes() const noexcept {
+        return device_local_peak_bytes_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool IsLowVramMode() const noexcept {
+        return low_vram_mode_;
+    }
+
+    [[nodiscard]] u64 GetSimulatedVramBytes() const noexcept {
+        return sim_vram_bytes_;
+    }
+
+    [[nodiscard]] bool IsSimulatedVramHard() const noexcept {
+        return sim_vram_hard_;
+    }
+
+    [[nodiscard]] u64 GetSimulatedOomBreaches() const noexcept {
+        return sim_oom_breaches_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool ShouldPreferHostSparse(u64 size) const noexcept;
+    [[nodiscard]] bool CheckSimulatedSparseAlloc(u64 size) const noexcept;
+    void TrackSparseAlloc(u64 size, bool is_device_local) const noexcept;
 
     /// Determines if a format is supported for a set of feature flags.
     [[nodiscard]] bool IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const;
@@ -627,7 +680,30 @@ private:
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
+    u64 raw_memory_budget_{};
     std::vector<size_t> valid_heaps;
+
+    u32 device_local_type_mask_{};
+    u64 local_device_vram_bytes_{};
+    u64 sim_vram_bytes_{};
+    bool sim_vram_hard_{false};
+    bool low_vram_mode_{false};
+    mutable std::atomic<u64> vma_device_local_bytes_{0};
+    mutable std::atomic<u64> vma_host_bytes_{0};
+    mutable std::atomic<u64> sparse_device_local_bytes_{0};
+    mutable std::atomic<u64> sparse_host_bytes_{0};
+    mutable std::atomic<u64> device_local_peak_bytes_{0};
+    mutable std::atomic<u64> sim_oom_breaches_{0};
+
+    static void VKAPI_PTR VmaAllocCallback(VmaAllocator allocator, u32 memory_type,
+                                           VkDeviceMemory memory, VkDeviceSize size,
+                                           void* user_data);
+    static void VKAPI_PTR VmaFreeCallback(VmaAllocator allocator, u32 memory_type,
+                                          VkDeviceMemory memory, VkDeviceSize size,
+                                          void* user_data);
+    void TrackVmaAlloc(u32 memory_type, u64 size) const noexcept;
+    void TrackVmaFree(u32 memory_type, u64 size) const noexcept;
+    void UpdateDeviceLocalPeak() const noexcept;
 };
 
 } // namespace Vulkan

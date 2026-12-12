@@ -170,11 +170,15 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
 
     constexpr auto tiling = vk::ImageTiling::eOptimal;
     const auto supported_format = instance.GetSupportedFormat(info.pixel_format, format_features);
+    // Block formats don't support eStorage directly (eExtendedUsage covers uncompressed views),
+    // so omit eStorage from the format-properties query to avoid spurious driver errors.
+    const vk::ImageUsageFlags query_usage =
+        info.props.is_block ? (usage_flags & ~vk::ImageUsageFlagBits::eStorage) : usage_flags;
     const vk::PhysicalDeviceImageFormatInfo2 format_info{
         .format = supported_format,
         .type = ConvertImageType(info.type),
         .tiling = tiling,
-        .usage = usage_flags,
+        .usage = query_usage,
         .flags = flags,
     };
     const auto image_format_properties =

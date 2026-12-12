@@ -2314,7 +2314,9 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 }
 
 void TextureCache::GarbageCollectImages() {
-    if ((gc_tick & 63) == 0 && instance.CanReportMemoryUsage()) {
+    const bool low_vram = instance.IsLowVramMode();
+    const u64 poll_mask = (low_vram || total_used_memory >= pressure_gc_memory) ? 15u : 63u;
+    if ((gc_tick & poll_mask) == 0 && instance.CanReportMemoryUsage()) {
         total_used_memory = instance.GetDeviceMemoryUsage();
     }
     if (total_used_memory < trigger_gc_memory) {
@@ -2338,7 +2340,11 @@ void TextureCache::GarbageCollectImages() {
     const auto configure = [&](bool allow_aggressive) {
         pressured = total_used_memory >= pressure_gc_memory;
         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
-        ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
+        if (low_vram) {
+            ticks_to_destroy = aggresive ? 16 : pressured ? 32 : 16;
+        } else {
+            ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
+        }
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
         lazy_hard |= pressured || aggresive;
@@ -2441,6 +2447,25 @@ void TextureCache::RunGarbageCollector() {
     GarbageCollectImages();
     GarbageCollectSamplers();
     ++gc_tick;
+}
+
+TextureCache::VramStats TextureCache::GetVramStats() noexcept {
+    u64 bytes = 0;
+    u64 count = 0;
+    image_lru_cache.ForEachItemBelow(gc_tick, [&](Image& image) {
+        bytes += image.SizeBytes();
+        ++count;
+    });
+    return VramStats{
+        .live_image_bytes = bytes,
+        .live_image_count = count,
+        .slot_count = slot_images.Size(),
+        .gc_used_memory = total_used_memory,
+        .trigger_gc_memory = trigger_gc_memory,
+        .pressure_gc_memory = pressure_gc_memory,
+        .critical_gc_memory = critical_gc_memory,
+        .gc_frees = lru_lazy_frees_,
+    };
 }
 
 // The victim is the first invalid way, else the way with the smallest touch

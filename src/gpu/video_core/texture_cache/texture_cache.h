@@ -873,6 +873,18 @@ public:
     /// Copies the tracked image out of slot_images.
     friend class PhotoReadback;
 
+    struct VramStats {
+        u64 live_image_bytes{};
+        u64 live_image_count{};
+        u64 slot_count{};
+        u64 gc_used_memory{};
+        u64 trigger_gc_memory{};
+        u64 pressure_gc_memory{};
+        u64 critical_gc_memory{};
+        u64 gc_frees{};
+    };
+    [[nodiscard]] VramStats GetVramStats() noexcept;
+
 private:
     /// Removes image from the cache and schedules it for deletion.
     void FreeImage(ImageId image_id);

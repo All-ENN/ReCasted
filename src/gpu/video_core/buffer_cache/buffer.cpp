@@ -50,11 +50,13 @@ std::string_view BufferTypeName(MemoryType type) {
     }
 }
 
-[[nodiscard]] VmaMemoryUsage MemoryUsageVma(MemoryType type) {
+[[nodiscard]] VmaMemoryUsage MemoryUsageVma(MemoryType type, bool prefer_host_stream) {
     switch (type) {
     case MemoryType::DeviceLocal:
-    case MemoryType::Stream:
         return VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    case MemoryType::Stream:
+        return prefer_host_stream ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+                                  : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     case MemoryType::HostUncached:
     case MemoryType::HostCached:
         return VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
@@ -82,7 +84,7 @@ void UniqueBuffer::Destroy() {
 }
 
 void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
-                          VmaAllocationInfo* out_alloc_info) {
+                          VmaAllocationInfo* out_alloc_info, bool prefer_host_stream) {
     const bool with_bda = bool(buffer_ci.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress);
     if (mem_type != MemoryType::Sparse) {
         const VmaAllocationCreateFlags bda_flag =
@@ -90,7 +92,7 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
         VmaAllocationCreateInfo alloc_ci = {
             .flags =
                 VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | bda_flag | MemoryUsageVmaFlags(mem_type),
-            .usage = MemoryUsageVma(mem_type),
+            .usage = MemoryUsageVma(mem_type, prefer_host_stream),
             .requiredFlags = 0,
             .preferredFlags = MemoryUsagePreferredVmaFlags(mem_type),
             .pool = VK_NULL_HANDLE,
@@ -147,7 +149,7 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
         .pQueueFamilyIndices = concurrent_sparse ? sparse_queue_families.data() : nullptr,
     };
     VmaAllocationInfo alloc_info{};
-    buffer.Create(buffer_ci, mem_type, &alloc_info);
+    buffer.Create(buffer_ci, mem_type, &alloc_info, instance.IsLowVramMode());
 
     const auto device = instance.GetDevice();
     if (!debug_name.empty()) {

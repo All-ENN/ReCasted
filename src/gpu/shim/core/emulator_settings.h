@@ -243,6 +243,23 @@ public:
     bool IsSpecMruPermProbe() { static const auto value = Flag("RC_SPEC_MRU_PERM_PROBE", "BB_SPEC_MRU_PERM_PROBE", true); return value; }
     bool IsClampAutoVtx() { static const auto value = Flag("RC_CLAMP_AUTO_VTX", "BB_CLAMP_AUTO_VTX", true); return value; }
     bool IsPerfLog() { static const auto value = Flag("RC_PERF_LOG", "BB_PERF_LOG", false); return value; }
+    bool IsVramLogEnabled() { static const auto value = Flag("RC_VRAM_LOG", "BB_VRAM_LOG", false); return value; }
+    u64 GetSimulatedVramMb() {
+        static const auto value = [] {
+            const long mb = Number("RC_SIMULATE_VRAM_MB", "BB_SIMULATE_VRAM_MB", 0);
+            return mb > 0 ? static_cast<u64>(mb) : u64{0};
+        }();
+        return value;
+    }
+    bool IsSimulatedVramHard() {
+        static const auto value = Flag("RC_SIMULATE_VRAM_HARD", "BB_SIMULATE_VRAM_HARD", false);
+        return value;
+    }
+    /// -1 = auto (discrete GPU <= 4.5 GiB VRAM or RC_SIMULATE_VRAM_MB <= 4608), 0 = off, 1 = on.
+    s32 GetLowVramMode() {
+        static const auto value = static_cast<s32>(Number("RC_LOW_VRAM", "BB_LOW_VRAM", -1));
+        return value;
+    }
     s32 GetAsyncCopyQueueMode() {
         static const auto value =
             static_cast<s32>(Number("RC_ASYNC_COPY_QUEUE", "BB_ASYNC_COPY_QUEUE", -1));

@@ -49,6 +49,12 @@ public:
     /// Releases idle memory.
     void TickFrame();
 
+    struct VramStats {
+        u64 device_local_bytes{};
+        u64 host_bytes{};
+    };
+    [[nodiscard]] VramStats GetVramStats() const noexcept;
+
 private:
     struct Block {
         std::unique_ptr<VideoCore::StreamBuffer> buffer;

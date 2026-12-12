@@ -211,6 +211,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
 
     perf_log_ = EmulatorSettings.IsPerfLog();
+    vram_log_ = EmulatorSettings.IsVramLogEnabled() || EmulatorSettings.GetSimulatedVramMb() > 0;
     prof_armed_ = perf_log_;
     if (perf_log_) {
         scheduler.EnableTimestamps();
@@ -2023,6 +2024,17 @@ void Rasterizer::OnSubmit() {
             EmitSkipcacheTelemetry(skipcache);
         }
     }
+    if (vram_log_) {
+        static u64 last_vram_frame = 0;
+        if (frame - last_vram_frame >= 300) {
+            if (cp_stage_stream_ && !parked_for_telemetry) {
+                cp_stage_stream_->SyncAndPark();
+                parked_for_telemetry = true;
+            }
+            last_vram_frame = frame;
+            EmitVramTelemetry(frame);
+        }
+    }
     if (parked_for_telemetry) {
         cp_stage_stream_->Unpark();
     }
@@ -2138,6 +2150,40 @@ void Rasterizer::OnFence() {
         DropCopyHold(hold_drops_wait_);
     }
     texture_cache.ProcessDownloadImages();
+}
+
+void Rasterizer::EmitVramTelemetry(u64 frame) {
+    const auto bc = buffer_cache.GetVramStats();
+    const auto tc = texture_cache.GetVramStats();
+    const auto stg = runtime.GetStagingPool().GetVramStats();
+    const u64 dev_bytes = instance.GetTrackedDeviceLocalBytes();
+    const u64 peak_bytes = instance.GetTrackedDeviceLocalPeakBytes();
+    const u64 vma_dev_bytes = instance.GetTrackedVmaDeviceLocalBytes();
+    const u64 vma_host_bytes = instance.GetTrackedVmaHostBytes();
+    const u64 drv_used_bytes = instance.GetRawDriverMemoryUsage();
+    const u64 drv_budget_bytes = instance.GetRawDriverMemoryBudget();
+    const u64 sim_bytes = instance.GetSimulatedVramBytes();
+    const u64 sim_over = instance.GetSimulatedOomBreaches();
+    const auto to_mb = [](u64 bytes) {
+        return static_cast<unsigned long long>(bytes / (1024ull * 1024ull));
+    };
+    std::fprintf(
+        stderr,
+        "[VRAM] frame=%llu dev=%lluMB(peak=%lluMB vma=%lluMB sparse=%lluMB/%llu sparse_h=%lluMB) "
+        "host_vma=%lluMB tex=%lluMB(%llu/%llu imgs gc=%lluMB thr=%llu/%llu/%lluMB frees=%llu) "
+        "buf[stream=%lluMB bda=%lluMB fault=%lluMB arb=%lluMB stg_d=%lluMB stg_h=%lluMB] "
+        "drv=%llu/%lluMB sim=%lluMB(over=%llu) per300f\n",
+        static_cast<unsigned long long>(frame), to_mb(dev_bytes), to_mb(peak_bytes),
+        to_mb(vma_dev_bytes), to_mb(bc.sparse_bytes),
+        static_cast<unsigned long long>(bc.sparse_allocs), to_mb(bc.sparse_host_bytes),
+        to_mb(vma_host_bytes),
+        to_mb(tc.live_image_bytes), static_cast<unsigned long long>(tc.live_image_count),
+        static_cast<unsigned long long>(tc.slot_count), to_mb(tc.gc_used_memory),
+        to_mb(tc.trigger_gc_memory), to_mb(tc.pressure_gc_memory), to_mb(tc.critical_gc_memory),
+        static_cast<unsigned long long>(tc.gc_frees), to_mb(bc.stream_bytes), to_mb(bc.bda_bytes),
+        to_mb(bc.fault_bytes), to_mb(bc.async_rb_bytes), to_mb(stg.device_local_bytes),
+        to_mb(stg.host_bytes), to_mb(drv_used_bytes), to_mb(drv_budget_bytes), to_mb(sim_bytes),
+        static_cast<unsigned long long>(sim_over));
 }
 
 void Rasterizer::EmitSkipcacheTelemetry(Skipcache::Framework& skipcache) {

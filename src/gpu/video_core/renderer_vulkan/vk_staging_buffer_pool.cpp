@@ -159,9 +159,10 @@ void StagingBufferPool::TrimRing(Ring& ring) {
     if (blocks.size() <= 1) {
         return;
     }
+    const u64 idle_frames = instance.IsLowVramMode() ? 300 : RING_IDLE_FRAMES;
     for (size_t i = blocks.size(); i-- > 1;) {
         const Block& block = blocks[i];
-        if (frame - block.last_used_frame < RING_IDLE_FRAMES ||
+        if (frame - block.last_used_frame < idle_frames ||
             !scheduler.IsFree(block.buffer->LastTick())) {
             continue;
         }
@@ -178,10 +179,30 @@ void StagingBufferPool::TrimRing(Ring& ring) {
 }
 
 void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache) {
-    std::erase_if(cache, [this](const LargeBuffer& entry) {
-        return !entry.held && frame - entry.last_used_frame >= LARGE_IDLE_FRAMES &&
+    const u64 idle_frames = instance.IsLowVramMode() ? 180 : LARGE_IDLE_FRAMES;
+    std::erase_if(cache, [this, idle_frames](const LargeBuffer& entry) {
+        return !entry.held && frame - entry.last_used_frame >= idle_frames &&
                scheduler.IsFree(entry.tick);
     });
+}
+
+StagingBufferPool::VramStats StagingBufferPool::GetVramStats() const noexcept {
+    VramStats stats{};
+    for (size_t i = 0; i < NUM_TYPES; ++i) {
+        u64 bytes = 0;
+        for (const Block& block : rings[i].blocks) {
+            bytes += block.buffer->SizeBytes();
+        }
+        for (const LargeBuffer& entry : large_caches[i]) {
+            bytes += entry.buffer->SizeBytes();
+        }
+        if (i == u32(MemoryType::DeviceLocal)) {
+            stats.device_local_bytes += bytes;
+        } else {
+            stats.host_bytes += bytes;
+        }
+    }
+    return stats;
 }
 
 void StagingBufferPool::PublishStats() const {

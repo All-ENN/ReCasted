@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
 #include <mutex>
 #include <magic_enum/magic_enum.hpp>
 #include <xxhash.h>
@@ -115,6 +116,15 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         FindMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eDeviceLocal,
                        reqs.memoryTypeBits)
             .value();
+    arena_host_memory_type_index_ = FindMemoryType(
+        instance.GetMemoryProperties(),
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+        reqs.memoryTypeBits);
+    if (instance.IsLowVramMode()) {
+        std::fprintf(stderr, "[VRAM] BufferCache sparse HOST_VISIBLE fallback: %s\n",
+                     arena_host_memory_type_index_.has_value() ? "supported" : "UNSUPPORTED");
+        std::fflush(stderr);
+    }
 
     const u64 bda_pagetable_size =
         (blocks_per_arena_page * NUM_ARENA_PAGES) * sizeof(vk::DeviceAddress);
@@ -1860,15 +1870,60 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         return;
     }
 
+    const u64 alloc_size = static_cast<u64>(resident_blocks) << block_shift;
     const vk::MemoryAllocateFlagsInfo alloc_flags = {
         .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
     };
-    const vk::MemoryAllocateInfo alloc_info = {
+    const bool prefer_host_proactive =
+        arena_host_memory_type_index_.has_value() && instance.ShouldPreferHostSparse(alloc_size);
+    const bool sim_hard_fail = !instance.CheckSimulatedSparseAlloc(alloc_size);
+    const bool try_device = !prefer_host_proactive && !sim_hard_fail;
+
+    vk::MemoryAllocateInfo alloc_info = {
         .pNext = &alloc_flags,
-        .allocationSize = resident_blocks << block_shift,
-        .memoryTypeIndex = arena_memory_type_index,
+        .allocationSize = alloc_size,
+        .memoryTypeIndex =
+            try_device ? arena_memory_type_index : arena_host_memory_type_index_.value_or(arena_memory_type_index),
     };
-    const auto device_memory = Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
+    bool allocated_device_local = try_device;
+    vk::ResultValue<vk::DeviceMemory> alloc_res =
+        sim_hard_fail && !arena_host_memory_type_index_.has_value()
+            ? vk::ResultValue<vk::DeviceMemory>(vk::Result::eErrorOutOfDeviceMemory, {})
+            : instance.GetDevice().allocateMemory(alloc_info);
+    if (alloc_res.result == vk::Result::eErrorOutOfDeviceMemory && allocated_device_local &&
+        arena_host_memory_type_index_.has_value()) {
+        allocated_device_local = false;
+        alloc_info.memoryTypeIndex = *arena_host_memory_type_index_;
+        alloc_res = instance.GetDevice().allocateMemory(alloc_info);
+    }
+    if (!allocated_device_local && !logged_sparse_host_fallback_ &&
+        alloc_res.result == vk::Result::eSuccess) {
+        logged_sparse_host_fallback_ = true;
+        std::fprintf(
+            stderr,
+            "[VRAM] BufferCache sparse fallback to HOST_VISIBLE active (reason=%s, dev_local=%llu MiB)\n",
+            sim_hard_fail ? "sim_hard_oom"
+                          : (prefer_host_proactive ? "low_vram_reserve" : "driver_oom"),
+            static_cast<unsigned long long>(instance.GetTrackedDeviceLocalBytes() / 1_MB));
+        std::fflush(stderr);
+    }
+    if (alloc_res.result != vk::Result::eSuccess) {
+        std::fprintf(
+            stderr,
+            "[VRAM] BufferCache::EnsureResident allocation failed: result=%s, req=%llu KiB, dev_local=%llu MiB\n",
+            vk::to_string(alloc_res.result).c_str(),
+            static_cast<unsigned long long>(alloc_size / 1_KB),
+            static_cast<unsigned long long>(instance.GetTrackedDeviceLocalBytes() / 1_MB));
+        std::fflush(stderr);
+    }
+    const auto device_memory = Vulkan::Check(std::move(alloc_res));
+    instance.TrackSparseAlloc(alloc_size, allocated_device_local);
+    if (allocated_device_local) {
+        sparse_resident_bytes_ += alloc_size;
+    } else {
+        sparse_host_bytes_ += alloc_size;
+    }
+    ++sparse_alloc_count_;
 
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
