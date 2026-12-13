@@ -12,14 +12,6 @@ namespace rc {
 
 namespace {
 
-bool IsResolutionPatch(const std::string& filename) {
-    return filename == "resolution.toml";
-}
-
-bool IsAspectPatch(const std::string& filename) {
-    return filename == "aspect_16_10.toml" || filename == "ultrawide.toml";
-}
-
 template <typename Fn>
 bool IsOnlyMissingDependency(const PatchCardInfo& patch, Fn&& is_active_fn,
                              std::initializer_list<std::string_view> accepted_keys) {
@@ -53,20 +45,6 @@ int ParsePatchIntOr(const PatchParam& param, int fallback) {
         return std::stoi(param.current_value);
     } catch (...) {
         return fallback;
-    }
-}
-
-void SyncConfigFromResolutionPatch(const PatchCardInfo& res_patch, GraphicsConfig& g) {
-    for (const auto& param : res_patch.params) {
-        if (param.name == "output_width") {
-            g.internal_width = ParsePatchIntOr(param, g.internal_width);
-        } else if (param.name == "output_height") {
-            g.internal_height = ParsePatchIntOr(param, g.internal_height);
-        } else if (param.name == "render_width") {
-            g.render_width = ParsePatchIntOr(param, g.render_width);
-        } else if (param.name == "render_height") {
-            g.render_height = ParsePatchIntOr(param, g.render_height);
-        }
     }
 }
 
@@ -128,7 +106,7 @@ void LauncherUI::RenderPatchesTab() {
     if (!master_enabled) {
         ImGui::TextWrapped("Enable the switch above to activate game patches.");
     } else {
-        ImGui::TextWrapped("Bink Cutscene Fix and DLC Bouncer are enabled by default. Resolution and aspect patches can be managed from Settings or here (memory limits adjust automatically).");
+        ImGui::TextWrapped("Resolution, aspect ratio (16:10 / Ultrawide), and high-FPS patches are managed automatically in Settings and Presets. Bink Cutscene Fix and DLC Bouncer are enabled by default.");
     }
     ImGui::PopStyleColor();
     if (LauncherFonts::Small) ImGui::PopFont();
@@ -140,76 +118,28 @@ void LauncherUI::RenderPatchesTab() {
     // Evaluate dynamic locks before counting or rendering
     RefreshPatchLocks();
 
-    // Stats bar: X active out of Y
+    // Stats bar: X active out of Y (excluding patches managed automatically by Settings/Presets)
+    size_t visible_count = 0;
     size_t active_count = 0;
     for (const auto& p : loaded_patches_) {
+        if (IsLauncherManagedPatch(p.filename)) continue;
+        visible_count++;
         if (p.is_active && !p.is_locked) active_count++;
     }
 
-    std::string count_str = "Available Patches: " + std::to_string(loaded_patches_.size()) +
+    std::string count_str = "Available Patches: " + std::to_string(visible_count) +
                             "  |  Active: " + std::to_string(active_count);
     rc::ui::BeginSectionPanel("PatchesListPanel", "INSTALLED PATCHES", count_str.c_str());
 
-    if (loaded_patches_.empty()) {
-        ImGui::TextDisabled("No .toml patch files found in patches/ directory.");
-        ImGui::TextDisabled("Click 'Open Patches Folder' to place patch files there.");
+    if (visible_count == 0) {
+        ImGui::TextDisabled("No optional .toml patch files found in patches/ directory.");
+        ImGui::TextDisabled("Click 'Open Patches Folder' to place optional patch files there.");
     }
 
     // If master switch is off, visually dim and disable the list
     if (!master_enabled) {
         ImGui::BeginDisabled(true);
     }
-
-    auto activate_aspect_patch = [&](const std::string& aspect_filename) {
-        const bool is_16_10 = (aspect_filename == "aspect_16_10.toml");
-        const char* conflicting = is_16_10 ? "ultrawide.toml" : "aspect_16_10.toml";
-
-        EnsurePatchActive("resolution.toml", true);
-        EnsurePatchActive(aspect_filename, true);
-        EnsurePatchActive(conflicting, false);
-
-        config_.graphics.aspect_ratio = is_16_10 ? "16:10" : "ultrawide";
-        config_.graphics.resolution_mode = "1080p";
-        config_.graphics.framebuffer_1080 = false;
-
-        const PatchCardInfo* res_patch = nullptr;
-        for (const auto& p : loaded_patches_) {
-            if (IsResolutionPatch(p.filename)) {
-                res_patch = &p;
-                break;
-            }
-        }
-
-        int cur_ow = config_.graphics.internal_width;
-        int cur_oh = config_.graphics.internal_height;
-        if (res_patch) {
-            for (const auto& param : res_patch->params) {
-                if (param.name == "output_width") cur_ow = ParsePatchIntOr(param, cur_ow);
-                else if (param.name == "output_height") cur_oh = ParsePatchIntOr(param, cur_oh);
-            }
-        }
-
-        if (cur_ow == 1920 && cur_oh == 1080) {
-            const int def_w = is_16_10 ? 1920 : 3440;
-            const int def_h = is_16_10 ? 1200 : 1440;
-            SetPatchIntParam("resolution.toml", "output_width", def_w);
-            SetPatchIntParam("resolution.toml", "output_height", def_h);
-            SetPatchIntParam("resolution.toml", "render_width", def_w);
-            SetPatchIntParam("resolution.toml", "render_height", def_h);
-            config_.graphics.internal_width = def_w;
-            config_.graphics.internal_height = def_h;
-            config_.graphics.render_width = def_w;
-            config_.graphics.render_height = def_h;
-            config_.graphics.upscale_quality = "native";
-        } else if (res_patch) {
-            SyncConfigFromResolutionPatch(*res_patch, config_.graphics);
-        }
-
-        RecomputeAutomaticMemory();
-        SaveActivePatches();
-        ApplyGameFilesPatch(false);
-        config_changed = true;
-    };
 
     auto draw_quick_enable_btn = [this](const char* label) -> bool {
         ImGui::SameLine(0, 8.0f * scale_);
@@ -228,6 +158,9 @@ void LauncherUI::RenderPatchesTab() {
 
     for (size_t i = 0; i < loaded_patches_.size(); ++i) {
         auto& patch = loaded_patches_[i];
+        if (IsLauncherManagedPatch(patch.filename)) {
+            continue;
+        }
 
         ImGui::PushID(static_cast<int>(i));
         ImGui::BeginGroup();
@@ -240,39 +173,9 @@ void LauncherUI::RenderPatchesTab() {
 
         std::string cb_id = "##cb_" + patch.filename;
         if (ImGui::Checkbox(cb_id.c_str(), &checked)) {
-            if (checked && IsAspectPatch(patch.filename)) {
-                activate_aspect_patch(patch.filename);
-            } else {
-                EnsurePatchActive(patch.filename, checked);
-
-                if (IsAspectPatch(patch.filename) && !checked) {
-                    config_.graphics.aspect_ratio = "16:9";
-                } else if (IsResolutionPatch(patch.filename)) {
-                    if (checked) {
-                        if (config_.graphics.resolution_mode == "1440p_neo") {
-                            config_.graphics.resolution_mode = "1080p";
-                        }
-                        config_.graphics.framebuffer_1080 = false;
-                        SyncConfigFromResolutionPatch(patch, config_.graphics);
-                    } else {
-                        EnsurePatchActive("aspect_16_10.toml", false);
-                        EnsurePatchActive("ultrawide.toml", false);
-                        config_.graphics.aspect_ratio = "16:9";
-                        if (config_.graphics.resolution_mode != "1440p_neo") {
-                            config_.graphics.internal_width = 1920;
-                            config_.graphics.internal_height = 1080;
-                            config_.graphics.render_width = 1920;
-                            config_.graphics.render_height = 1080;
-                            config_.graphics.upscale_quality = "native";
-                        }
-                    }
-                }
-
-                RecomputeAutomaticMemory();
-                SaveActivePatches();
-                ApplyGameFilesPatch(false);
-                config_changed = true;
-            }
+            EnsurePatchActive(patch.filename, checked);
+            SaveActivePatches();
+            config_changed = true;
         }
 
         if (checkbox_disabled) ImGui::EndDisabled();
@@ -301,20 +204,12 @@ void LauncherUI::RenderPatchesTab() {
 
             auto is_active_fn = [this](const std::string& key) { return IsSettingActive(key); };
             const bool only_vblank = IsOnlyMissingDependency(patch, is_active_fn, {"disable_vblank", "vblank_disabled"});
-            const bool only_res = IsAspectPatch(patch.filename) &&
-                                  IsOnlyMissingDependency(patch, is_active_fn, {"resolution.toml"});
             if (master_enabled && only_vblank) {
                 if (draw_quick_enable_btn("Enable High-Refresh Pacing & Activate")) {
                     config_.graphics.disable_vblank = true;
                     EnsurePatchActive(patch.filename, true);
-                    RecomputeAutomaticMemory();
                     SaveActivePatches();
-                    ApplyGameFilesPatch(false);
                     config_changed = true;
-                }
-            } else if (master_enabled && only_res) {
-                if (draw_quick_enable_btn("Enable Resolution & Activate")) {
-                    activate_aspect_patch(patch.filename);
                 }
             }
         }
@@ -360,7 +255,7 @@ void LauncherUI::RenderPatchesTab() {
 
                     ImGui::SetNextItemWidth(220.0f * scale_);
                     if (param.int_max >= 1000) {
-                        const int step = IsResolutionPatch(patch.filename) ? 4 : std::max(1, param.int_step);
+                        const int step = std::max(1, param.int_step);
                         if (ImGui::InputInt(slider_label.c_str(), &ival, step, step * 16)) {
                             ival = std::clamp(ival, param.int_min, param.int_max);
                             edited = true;
@@ -374,26 +269,6 @@ void LauncherUI::RenderPatchesTab() {
                     if (edited) {
                         param.current_value = std::to_string(ival);
                         UpdatePatchParamInFile(patch.file_path, param.name, param.current_value);
-
-                        if (IsResolutionPatch(patch.filename) && patch.is_active && !patch.is_locked) {
-                            if (config_.graphics.resolution_mode == "1440p_neo") {
-                                config_.graphics.resolution_mode = "1080p";
-                            }
-                            config_.graphics.framebuffer_1080 = false;
-                            if (param.name == "output_width") {
-                                config_.graphics.internal_width = ival;
-                            } else if (param.name == "output_height") {
-                                config_.graphics.internal_height = ival;
-                            } else if (param.name == "render_width") {
-                                config_.graphics.render_width = ival;
-                            } else if (param.name == "render_height") {
-                                config_.graphics.render_height = ival;
-                            }
-                            config_.graphics.upscale_quality = "custom";
-                            RecomputeAutomaticMemory();
-                            ApplyGameFilesPatch(false);
-                            config_changed = true;
-                        }
                     }
                 } else if (param.type == "float") {
                     std::string slider_label = param.label.empty() ? param.name : param.label;

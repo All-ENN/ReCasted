@@ -28,6 +28,10 @@ void RenderSettingRowIntSlider(const char* label, const char* subtext, const cha
                                int* v, int min_v, int max_v, const char* unit,
                                bool* out_changed);
 
+void RenderSettingRowSteppedIntSlider(const char* label, const char* subtext, const char* sld_id,
+                                      int* v, const int* steps, int step_count, const char* unit,
+                                      bool* out_changed);
+
 void RenderSettingRowResolution(const char* label, const char* subtext,
                                 const char* id_w, const char* id_h,
                                 int* w, int* h, bool* out_changed);

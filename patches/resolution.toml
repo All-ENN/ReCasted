@@ -46,11 +46,11 @@ value = 1080
 [[patch]]
 name = "gbuffer_resolution_unlock"
 # address = 0x16ee204 (Ghidra VA 0x026ee204; FUN_026ee1c0)
-# Always read display dimensions from DAT_0575bc08 instead of Neo 1440p override
+# Always read render target dimensions from DAT_0575bc18 ([rax+0x10]) instead of Neo 1440p override
 pattern = "48 0F 45 50 10 B8 04 00 00 00"
 offset = 0
 expect = "48 0F 45 50 10"
-write = "48 8B 10 90 90"
+write = "48 8B 50 10 90"
 
 [[patch]]
 name = "swapchain_dimensions"
@@ -69,7 +69,7 @@ name = "taa_upsample_unlock"
 pattern = "89 F1 48 81 FE 80 07 00 00 89 D8 7C 0B 41 8B 08 89 C8 0F AF C3 99 F7 FE"
 offset = 11
 expect = "7C 0B 41 8B 08 89 C8 0F AF C3 99 F7 FE"
-write = "90 90 41 8B 08 41 8B 40 04 90 90 90"
+write = "90 90 41 8B 08 41 8B 40 04 90 90 90 90"
 
 [[patch]]
 name = "render_target_w"
@@ -97,3 +97,45 @@ pattern = "48 89 F3 83 FF 05 77 74 48 8D 05 ?? ?? ?? ?? 48 63 0C B8 48 01 C1 FF 
 offset = 0
 expect = "48 89 F3 83 FF 05 77 74"
 write = "B8 01 00 00 00 C3 90 90"
+
+# ==============================================================================
+# In-Engine Cinema Cutscene Resolution Preservation (FUN_0282d3f0)
+# On base PS4 (non-Neo or SDR), letterboxed cutscenes force DAT_0574f4ac = 6
+# (1920x800) and DAT_0574f4b0 = 3 (2.40:1). With custom/upscaled render and
+# display targets, forcing DAT_0574f4b0 = 3 crops the DisplayBuffer viewport
+# to 2.40:1 while FUN_026fa460/TAA keep the full target dimensions, stretching
+# the cutscene vertically (and overriding lowered G-Buffer dimensions upward).
+# Redirecting directly to the Neo black-bar path (DAT_05b9dffb = 1) keeps the
+# G-Buffer and DisplayBuffer at configured target dimensions with clean 13%
+# top/bottom cinema bars.
+# However, FUN_0279b350 passes param_8 = 0 (DepthStencilState 0, depth test
+# enabled) to FUN_0272eb10 on layer 0x23 (Pre GUI). When SDR DisplayBuffer
+# shares the live scene Depth Target (DisplayBuffer == G-Buffer), 3D foreground
+# geometry occludes the bars. Setting param_8 = 8 (DepthStencilState 1, depth
+# test disabled, matching screen-fade callers) ensures solid black bars across
+# the full width while keeping layer 0x24 (GUI/subtitles) on top.
+# ==============================================================================
+
+[[patch]]
+name = "cinema_cutscene_bars_preserve_res"
+# address = 0x0282d5fd (Ghidra VA; FUN_0282d3f0)
+pattern = "4C 89 8D E0 FE FF FF E8 ?? ?? ?? ?? 85 C0 74 1A 48 8D 05 ?? ?? ?? ?? 8A 40 31"
+offset = 12
+expect = "85 C0 74 1A"
+write = "EB 10 90 90"
+
+[[patch]]
+name = "cinema_cutscene_bars_top_no_depth"
+# address = 0x0279b9ac (Ghidra VA; FUN_0279b350, pass param_8 = 8 to FUN_0272eb10)
+pattern = "BE 23 00 00 00 31 D2 31 C9 4C 89 FF 48 C7 44 24 10 00 00 00 00 C7 44 24 08 00 00 00 00 C7 04 24 00 00 00 FF"
+offset = 21
+expect = "C7 44 24 08 00 00 00 00"
+write = "C7 44 24 08 08 00 00 00"
+
+[[patch]]
+name = "cinema_cutscene_bars_bottom_no_depth"
+# address = 0x0279b9fc (Ghidra VA; FUN_0279b350, pass param_8 = 8 to FUN_0272eb10)
+pattern = "44 29 E3 BE 23 00 00 00 31 D2 4C 89 FF 45 89 F0 45 89 E1 48 C7 44 24 10 00 00 00 00 C7 44 24 08 00 00 00 00 C7 04 24 00 00 00 FF"
+offset = 28
+expect = "C7 44 24 08 00 00 00 00"
+write = "C7 44 24 08 08 00 00 00"

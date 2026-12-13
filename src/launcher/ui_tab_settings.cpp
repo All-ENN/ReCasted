@@ -325,32 +325,45 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
 
+        static constexpr int kFpsStops[] = { 30, 60, 90, 120, 144, 240 };
+        int target_fps = GetActiveFpsTarget();
+        bool fps_target_changed = false;
+
         ImGui::TableNextRow(0, 0.0f);
         ImGui::TableSetColumnIndex(0);
-        {
-            bool f60_changed = false;
-            rc::ui::RenderSettingRowCheckbox(
-                "60 FPS Mode",
-                "Unlocks 60 FPS gameplay (disable for original 30 FPS console pacing).",
-                "##Force60FPS", &config_.graphics.force_60fps, nullptr, &f60_changed);
-            if (f60_changed) {
-                changed = true;
-                file_changed = true;
-            }
+        rc::ui::RenderSettingRowSteppedIntSlider(
+            "Target Framerate",
+            "Stepped engine FPS target (30/60/90/120/144/240). Auto-sets FPS Limit & high-FPS patch.",
+            "##TargetFramerate", &target_fps, kFpsStops, 6, " FPS", &fps_target_changed);
+        if (fps_target_changed) {
+            ApplyFpsTarget(target_fps, true);
         }
 
         ImGui::TableSetColumnIndex(1);
-        rc::ui::RenderSettingRowCheckbox(
-            "High-Refresh Pacing",
-            "Removes 60 Hz frame pacing lock. Required for 90-240 FPS patches.",
-            "##DisableVblank", &config_.graphics.disable_vblank, nullptr, &changed);
+        rc::ui::RenderSettingRowIntSlider(
+            "FPS Limit",
+            "Caps real framerate (auto-matched to Target Framerate to prevent game speed-ups).",
+            "##FpsLimit", &config_.graphics.fps_limit, 0, 240, " FPS", &changed);
 
         ImGui::TableNextRow(0, 0.0f);
         ImGui::TableSetColumnIndex(0);
-        rc::ui::RenderSettingRowIntSlider(
-            "FPS Limit",
-            "Caps maximum framerate (Uncapped = no limit).",
-            "##FpsLimit", &config_.graphics.fps_limit, 0, 240, " FPS", &changed);
+        {
+            const bool vblank_locked = (GetActiveFpsTarget() >= 90);
+            bool vblank_val = vblank_locked ? true : config_.graphics.disable_vblank;
+            const char* vblank_desc = vblank_locked
+                ? "Auto-enabled for 90-240 FPS targets (unlocks 60 Hz pacing)."
+                : "Removes 60 Hz frame pacing lock for event-driven PC timing.";
+            if (vblank_locked) ImGui::BeginDisabled();
+            rc::ui::RenderSettingRowCheckbox(
+                "High-Refresh Pacing",
+                vblank_desc,
+                "##DisableVblank", &vblank_val, nullptr, &changed);
+            if (vblank_locked) {
+                ImGui::EndDisabled();
+            } else {
+                config_.graphics.disable_vblank = vblank_val;
+            }
+        }
 
         ImGui::TableSetColumnIndex(1);
         {
@@ -370,6 +383,36 @@ void LauncherUI::RenderSettingsTab() {
                 changed = true;
             }
         }
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+    rc::ui::EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 3. MULTITHREADED RENDERING
+    rc::ui::BeginSectionPanel(
+        "MultithreadedRenderPanel",
+        "MULTITHREADED RENDERING",
+        "Offloads Vulkan command submission and cache tracking to dedicated CPU worker threads. Recommended on 6+ core CPUs for higher FPS; disable either option if unstable.");
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("MultithreadedRenderGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        rc::ui::RenderSettingRowCheckbox(
+            "Multithreaded GPU Worker",
+            "Runs Vulkan command submission on a dedicated worker thread for better CPU-bound FPS.",
+            "##MtGpuWorker", &config_.graphics.vk_backend, nullptr, &changed);
+
+        ImGui::TableSetColumnIndex(1);
+        rc::ui::RenderSettingRowCheckbox(
+            "Async Cache Worker",
+            "Processes command and texture cache updates on a separate CPU thread to cut stalls.",
+            "##AsyncCacheWorker", &config_.graphics.cp_async, nullptr, &changed);
 
         ImGui::EndTable();
     }
@@ -552,41 +595,28 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::TableNextRow(0, 0.0f);
         ImGui::TableSetColumnIndex(0);
         rc::ui::RenderSettingRowCheckbox(
-            "Close Launcher When Game Exits",
-            "Automatically closes this launcher window after exiting the game.",
-            "##CloseOnGameExit", &config_.launcher.close_on_game_exit, nullptr, &changed);
-
-        ImGui::TableSetColumnIndex(1);
-        rc::ui::RenderSettingRowCheckbox(
-            "Multithreaded GPU Worker",
-            "Optional performance boost on 6+ core CPUs; keep off for best stability.",
-            "##MtGpuWorker", &config_.graphics.vk_backend, nullptr, &changed);
-
-        ImGui::TableNextRow(0, 0.0f);
-        ImGui::TableSetColumnIndex(0);
-        rc::ui::RenderSettingRowCheckbox(
-            "Async Cache Worker",
-            "Optional performance boost on 6+ core CPUs; keep off for best stability.",
-            "##AsyncCacheWorker", &config_.graphics.cp_async, nullptr, &changed);
-
-        ImGui::TableSetColumnIndex(1);
-        rc::ui::RenderSettingRowCheckbox(
             "Intel Red Zone Protection",
             "Prevents startup crashes on 11th+ Gen Intel CPUs on Windows.",
             "##IntelRedZone", &config_.experimental.red_zone, nullptr, &changed);
 
-        ImGui::TableNextRow(0, 0.0f);
-        ImGui::TableSetColumnIndex(0);
+        ImGui::TableSetColumnIndex(1);
         rc::ui::RenderSettingRowCheckbox(
             "Fix Light Wall-Bleed",
             "Stops glowing lights from bleeding through walls.",
             "##FixLightBleed", &config_.experimental.occlude_all, nullptr, &changed);
 
-        ImGui::TableSetColumnIndex(1);
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
         rc::ui::RenderSettingRowCheckbox(
             "Safe Sync Readbacks",
             "Fallback if you see visual glitches (reduces performance).",
             "##SafeSyncReadbacks", &config_.experimental.sync_readbacks, nullptr, &changed);
+
+        ImGui::TableSetColumnIndex(1);
+        rc::ui::RenderSettingRowCheckbox(
+            "Close Launcher When Game Exits",
+            "Automatically closes this launcher window after exiting the game.",
+            "##CloseOnGameExit", &config_.launcher.close_on_game_exit, nullptr, &changed);
 
         ImGui::EndTable();
     }

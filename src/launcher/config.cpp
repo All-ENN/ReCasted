@@ -143,6 +143,9 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.render_width = 2560;
         graphics.render_height = 1440;
         graphics.force_60fps = true;
+        graphics.fps_target = 60;
+        graphics.disable_vblank = false;
+        graphics.fps_limit = 60;
         graphics.motion_blur = true;
         graphics.disable_bloom = false;
         graphics.cap_texture_streaming = false;
@@ -161,6 +164,9 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.render_width = 1708;
         graphics.render_height = 960;
         graphics.force_60fps = true;
+        graphics.fps_target = 60;
+        graphics.disable_vblank = false;
+        graphics.fps_limit = 60;
         graphics.motion_blur = true;
         graphics.disable_bloom = false;
         graphics.cap_texture_streaming = false;
@@ -179,6 +185,9 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.render_width = 1920;
         graphics.render_height = 1080;
         graphics.force_60fps = true;
+        graphics.fps_target = 60;
+        graphics.disable_vblank = false;
+        graphics.fps_limit = 60;
         graphics.motion_blur = true;
         graphics.disable_bloom = false;
         graphics.cap_texture_streaming = false;
@@ -199,6 +208,9 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.window_width = 1280;
         graphics.window_height = 800;
         graphics.force_60fps = false;
+        graphics.fps_target = 30;
+        graphics.disable_vblank = false;
+        graphics.fps_limit = 30;
         graphics.motion_blur = false;
         graphics.disable_bloom = true;
         graphics.cap_texture_streaming = false;
@@ -301,6 +313,8 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("render_height")) cfg.graphics.render_height = g["render_height"].get<int>();
             else cfg.graphics.render_height = cfg.graphics.internal_height;
             if (g.contains("force_60fps")) cfg.graphics.force_60fps = g["force_60fps"].get<bool>();
+            if (g.contains("fps_target")) cfg.graphics.fps_target = g["fps_target"].get<int>();
+            else cfg.graphics.fps_target = cfg.graphics.force_60fps ? 60 : 30;
             if (g.contains("motion_blur")) cfg.graphics.motion_blur = g["motion_blur"].get<bool>();
             else if (g.contains("disable_motion_blur")) cfg.graphics.motion_blur = !g["disable_motion_blur"].get<bool>();
             if (g.contains("disable_bloom")) cfg.graphics.disable_bloom = g["disable_bloom"].get<bool>();
@@ -434,6 +448,7 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"render_width", graphics.render_width},
             {"render_height", graphics.render_height},
             {"force_60fps", graphics.force_60fps},
+            {"fps_target", graphics.fps_target},
             {"motion_blur", graphics.motion_blur},
             {"disable_bloom", graphics.disable_bloom},
             {"cap_texture_streaming", graphics.cap_texture_streaming},

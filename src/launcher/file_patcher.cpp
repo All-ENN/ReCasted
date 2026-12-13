@@ -270,6 +270,11 @@ bool FilePatcher::SyncFromPkgSettings(
     }
     if (config.graphics.force_60fps != file_force_60) {
         config.graphics.force_60fps = file_force_60;
+        if (!file_force_60) {
+            config.graphics.fps_target = 30;
+        } else if (config.graphics.fps_target < 60) {
+            config.graphics.fps_target = 60;
+        }
         changed = true;
         if (out_notes) {
             out_notes->push_back(std::string("Game.Force60FPS=") + (file_force_60 ? "true" : "false"));

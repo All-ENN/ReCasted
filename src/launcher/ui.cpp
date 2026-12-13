@@ -68,6 +68,13 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     RefreshTrophies();
     RefreshPatches();
     SeedDefaultPatchesIfFirstRun();
+    if (config_.graphics.use_binary_patches && active_patch_filenames_.count("fps_target.toml") > 0) {
+        config_.graphics.force_60fps = true;
+        config_.graphics.disable_vblank = true;
+        config_.graphics.fps_target = GetActiveFpsTarget();
+    } else {
+        config_.graphics.fps_target = config_.graphics.force_60fps ? 60 : 30;
+    }
     RecomputeAutomaticMemory();
 
     if (config_.manual_override.enabled && !config_.manual_override.custom_command.empty()) {
@@ -531,8 +538,9 @@ void LauncherUI::RenderHeader(float width, float height) {
 
     // Subtle right-side build/status pill
     const ActiveResolutionInfo res = GetActiveResolutionInfo();
+    const int active_fps = GetActiveFpsTarget();
     std::string status_txt = std::to_string(res.output_w) + "x" + std::to_string(res.output_h) +
-                             "  |  " + (config_.graphics.force_60fps ? "60 FPS" : "30 FPS") +
+                             "  |  " + std::to_string(active_fps) + " FPS" +
                              (config_.graphics.fsr3 ? "  |  FSR 3.1" : "");
     if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
     ImVec2 st_sz = ImGui::CalcTextSize(status_txt.c_str());

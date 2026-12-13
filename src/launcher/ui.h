@@ -199,6 +199,9 @@ private:
     bool SetPatchIntParam(const std::string& filename, const std::string& param_name, int val);
 
     // Patches helpers
+    static bool IsLauncherManagedPatch(std::string_view filename);
+    int GetActiveFpsTarget() const;
+    void ApplyFpsTarget(int target_fps, bool sync_fps_limit = true);
     void RefreshPatches();
     void RefreshPatchLocks();
     void SaveActivePatches();

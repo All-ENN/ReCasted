@@ -1,6 +1,7 @@
 #include "ui_widgets.h"
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <string>
 
 namespace rc::ui {
@@ -243,6 +244,80 @@ void RenderSettingRowIntSlider(const char* label, const char* subtext, const cha
     } else {
         ImGui::Text("%d%s", *v, unit ? unit : "");
     }
+    if (LauncherFonts::Regular) ImGui::PopFont();
+    ImGui::PopStyleColor();
+}
+
+void RenderSettingRowSteppedIntSlider(const char* label, const char* subtext, const char* sld_id,
+                                      int* v, const int* steps, int step_count, const char* unit,
+                                      bool* out_changed) {
+    const float sc = s_widget_scale;
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    bool side_by_side = (avail_w >= 430.0f * sc);
+    float sld_box_w = side_by_side ? std::min(240.0f * sc, avail_w * 0.48f) : avail_w;
+    float max_label_w = side_by_side ? (avail_w - sld_box_w - 14.0f * sc) : avail_w;
+
+    DrawSettingLabel(label, subtext, max_label_w);
+
+    if (side_by_side) {
+        float target_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - sld_box_w;
+        ImGui::SameLine();
+        if (target_x > ImGui::GetCursorPosX()) {
+            ImGui::SetCursorPosX(target_x);
+        }
+    } else {
+        ImGui::Dummy(ImVec2(0, 4.0f * sc));
+    }
+
+    int idx = 0;
+    if (steps && step_count > 0) {
+        int best_diff = std::abs(*v - steps[0]);
+        for (int i = 1; i < step_count; ++i) {
+            int diff = std::abs(*v - steps[i]);
+            if (diff < best_diff) {
+                best_diff = diff;
+                idx = i;
+            }
+        }
+    }
+
+    const float value_text_w = 76.0f * sc;
+    const float slider_w = sld_box_w - value_text_w - 8.0f * sc;
+    ImGui::SetNextItemWidth(slider_w);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * sc, 6.0f * sc));
+    if (ImGui::SliderInt(sld_id, &idx, 0, std::max(0, step_count - 1), "",
+                         ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput)) {
+        if (steps && step_count > 0) {
+            const int new_val = steps[std::clamp(idx, 0, step_count - 1)];
+            if (*v != new_val) {
+                *v = new_val;
+                if (out_changed) *out_changed = true;
+            }
+        }
+    }
+    const ImVec2 s_min = ImGui::GetItemRectMin();
+    const ImVec2 s_max = ImGui::GetItemRectMax();
+    ImGui::PopStyleVar();
+
+    if (step_count > 1) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float grab_pad = 8.0f * sc;
+        const float usable_w = std::max(1.0f, (s_max.x - s_min.x) - grab_pad * 2.0f);
+        const float tick_y0 = s_max.y + 1.0f * sc;
+        const float tick_y1 = s_max.y + 4.0f * sc;
+        for (int i = 0; i < step_count; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(step_count - 1);
+            const float tx = s_min.x + grab_pad + t * usable_w;
+            const ImU32 col = (i == idx) ? IM_COL32(0, 210, 255, 220) : IM_COL32(90, 90, 90, 180);
+            dl->AddLine(ImVec2(tx, tick_y0), ImVec2(tx, tick_y1), col, 1.0f * sc);
+        }
+    }
+
+    ImGui::SameLine(0, 8.0f * sc);
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorCyan());
+    if (LauncherFonts::Regular) ImGui::PushFont(LauncherFonts::Regular);
+    const int disp_val = (steps && step_count > 0) ? steps[std::clamp(idx, 0, step_count - 1)] : *v;
+    ImGui::Text("%d%s", disp_val, unit ? unit : "");
     if (LauncherFonts::Regular) ImGui::PopFont();
     ImGui::PopStyleColor();
 }

@@ -42,13 +42,14 @@ struct GraphicsConfig {
     int render_width = 1920;                   // 3D render target width (written to patches/resolution.toml when != output or custom)
     int render_height = 1080;                  // 3D render target height (written to patches/resolution.toml when != output or custom)
     bool force_60fps = true;                   // Game.Force60FPS in pkg_settings.set (default true for 60 FPS)
+    int fps_target = 60;                       // Target framerate stop: 30, 60, 90, 120, 144, 240 (90+ manages patches/fps_target.toml)
     bool motion_blur = true;                   // MotionBlurEnable in pkg_settings.set (default true)
     bool disable_bloom = false;                // -no_bloom in commandline.txt
     bool cap_texture_streaming = false;        // -disable_texture_streaming in commandline.txt
     bool skip_intro = false;                   // Comments out -legal -> #-legal in commandline.txt
     bool use_binary_patches = true;            // --patches patches vs --no-patches (enabled by default)
     bool disable_vblank = false;               // RC_VBLANK_HZ=0 (event-driven PC frametime)
-    int fps_limit = 0;                         // RC_FPS_LIMIT (0 = uncapped)
+    int fps_limit = 60;                        // RC_FPS_LIMIT (auto-matched to fps_target, 0 = uncapped)
     std::string present_mode = "Mailbox";      // RC_PRESENT_MODE ("Mailbox" or "Fifo")
     bool fsr3 = true;                          // RC_FSR3=1/0 (FidelityFX FSR 3.1.4 + RCAS)
     int fsr3_sharpness = 50;                   // RC_FSR3_SHARPNESS (0..100, default 50)

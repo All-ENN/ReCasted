@@ -85,6 +85,71 @@ const char* AspectModeToString(AspectMode aspect) {
 
 } // namespace
 
+bool LauncherUI::IsLauncherManagedPatch(std::string_view filename) {
+    return filename == kPatchResolution ||
+           filename == kPatchAspect16_10 ||
+           filename == kPatchUltrawide ||
+           filename == kPatchFpsTarget;
+}
+
+int LauncherUI::GetActiveFpsTarget() const {
+    if (config_.graphics.use_binary_patches &&
+        active_patch_filenames_.count(kPatchFpsTarget) > 0) {
+        const PatchCardInfo* fps_patch = FindPatchCard(loaded_patches_, kPatchFpsTarget);
+        if (fps_patch) {
+            for (const auto& param : fps_patch->params) {
+                if (param.name == "fps") {
+                    if (param.current_value.rfind("90", 0) == 0) return 90;
+                    if (param.current_value.rfind("120", 0) == 0) return 120;
+                    if (param.current_value.rfind("144", 0) == 0) return 144;
+                    if (param.current_value.rfind("240", 0) == 0) return 240;
+                }
+            }
+        }
+        return (config_.graphics.fps_target >= 90) ? config_.graphics.fps_target : 120;
+    }
+    return config_.graphics.force_60fps ? 60 : 30;
+}
+
+void LauncherUI::ApplyFpsTarget(int target_fps, bool sync_fps_limit) {
+    static constexpr int kStops[] = {30, 60, 90, 120, 144, 240};
+    int snapped = kStops[0];
+    int best_diff = std::abs(target_fps - snapped);
+    for (int i = 1; i < 6; ++i) {
+        int diff = std::abs(target_fps - kStops[i]);
+        if (diff < best_diff) {
+            best_diff = diff;
+            snapped = kStops[i];
+        }
+    }
+
+    config_.graphics.fps_target = snapped;
+    if (snapped <= 30) {
+        config_.graphics.force_60fps = false;
+        config_.graphics.disable_vblank = false;
+        EnsurePatchActive(kPatchFpsTarget, false);
+    } else if (snapped == 60) {
+        config_.graphics.force_60fps = true;
+        config_.graphics.disable_vblank = false;
+        EnsurePatchActive(kPatchFpsTarget, false);
+    } else {
+        config_.graphics.force_60fps = true;
+        config_.graphics.disable_vblank = true;
+        config_.graphics.use_binary_patches = true;
+        EnsurePatchActive(kPatchFpsTarget, true);
+        SetPatchPresetParam(kPatchFpsTarget, "fps", std::to_string(snapped) + " FPS");
+    }
+
+    if (sync_fps_limit) {
+        config_.graphics.fps_limit = snapped;
+    }
+
+    SaveActivePatches();
+    ApplyGameFilesPatch(false);
+    UpdateManualCommandFromConfig();
+    SaveConfig();
+}
+
 void LauncherUI::SeedDefaultPatchesIfFirstRun() {
     if (config_.launcher.default_patches_seeded) {
         return;
@@ -341,6 +406,9 @@ void LauncherUI::ApplySmartPreset(const std::string& preset_id) {
         }
     }
     EnsurePatchActive(kPatchFpsTarget, false);
+    config_.graphics.disable_vblank = false;
+    config_.graphics.fps_target = (config_.preset == "deck_800p") ? 30 : 60;
+    config_.graphics.fps_limit = config_.graphics.fps_target;
 
     if (config_.preset == "deck_800p") {
         ApplyDisplayResolution(AspectMode::Aspect16_10, 1280, 800, "native");

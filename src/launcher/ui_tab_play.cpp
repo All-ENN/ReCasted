@@ -152,10 +152,14 @@ void LauncherUI::RenderPlayTab() {
 
     // 2. Active Profile Summary Strip + Target Game Bar
     const ActiveResolutionInfo res_info = GetActiveResolutionInfo();
+    const int active_fps = GetActiveFpsTarget();
     const std::string aa_str = config_.graphics.fsr3 ? "FSR 3.1.4" : "Native TAA";
-    const std::string fps_str = config_.graphics.force_60fps
-        ? (config_.graphics.fps_limit > 0 ? (std::to_string(config_.graphics.fps_limit) + " FPS") : "60 FPS")
-        : "30 FPS";
+    std::string fps_str = std::to_string(active_fps) + " FPS";
+    if (config_.graphics.fps_limit > 0 && config_.graphics.fps_limit != active_fps) {
+        fps_str += " (Cap: " + std::to_string(config_.graphics.fps_limit) + ")";
+    } else if (config_.graphics.fps_limit == 0 && active_fps >= 60) {
+        fps_str += " (Uncapped)";
+    }
     const std::string summary_str =
         "Render: " + std::to_string(res_info.render_w) + "x" + std::to_string(res_info.render_h) +
         " -> Output: " + std::to_string(res_info.output_w) + "x" + std::to_string(res_info.output_h) +

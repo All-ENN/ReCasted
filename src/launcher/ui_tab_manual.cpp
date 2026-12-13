@@ -59,11 +59,18 @@ void LauncherUI::RenderManualEditTab() {
         if (res_info.aspect == AspectMode::Aspect16_10) aspect_str = "16:10";
         else if (res_info.aspect == AspectMode::Ultrawide) aspect_str = "Ultrawide";
 
-        // 1. Frame Rate
-        Row("Frame Rate Target",
-            config_.graphics.force_60fps ? "60 FPS (Forced Unlocked)" : "30 FPS (PS4 Base Capped)",
-            "pkg_settings.set", true,
-            config_.graphics.force_60fps ? "Game.Force60FPS = true" : "Game.Force60FPS = false");
+        // 1. Frame Rate Target
+        const int active_fps = GetActiveFpsTarget();
+        if (active_fps >= 90) {
+            std::string fps_val = std::to_string(active_fps) + " FPS (High-FPS Patch)";
+            std::string fps_rule = "Game.Force60FPS = true | fps_target.toml (" + std::to_string(active_fps) + " FPS)";
+            Row("Frame Rate Target", fps_val.c_str(), "fps_target.toml", true, fps_rule.c_str());
+        } else {
+            Row("Frame Rate Target",
+                config_.graphics.force_60fps ? "60 FPS (Forced Unlocked)" : "30 FPS (PS4 Base Capped)",
+                "pkg_settings.set", true,
+                config_.graphics.force_60fps ? "Game.Force60FPS = true" : "Game.Force60FPS = false");
+        }
 
         // 2. Motion Blur
         Row("Motion Blur",
