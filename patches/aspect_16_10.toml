@@ -1,37 +1,11 @@
 [meta]
-title = "16:10 Displays & Handhelds (800p / 1200p / 1600p)"
+title = "16:10 Aspect & Cutscene Fixes"
 author = "ALR Labs"
-description = "Unlocks 16:10 aspect ratio and G-Buffer/swapchain dimensions (1280x800 to 2560x1600), preserves native resolution with cinema bars during letterboxed in-engine cutscenes, and scales/centers Bink cutscenes with top/bottom black letterbox bars even below 1080p."
-version = "1.0.0"
+description = "Adds 16:10 aspect support (letterbox/aspect-clamp bypass, cinema cutscene preservation, and proportional Bink cutscene scaling). Pairs with Resolution & Upscale Targets."
+version = "2.0.0"
 builds = ["CUSA01073", "CUSA01047"]
-requires = ["unlock_alloc_limits"]
-incompatible = ["resolution.toml", "ultrawide.toml", "neo_mode", "900p", "720p", "480p", "240p"]
-
-[param.resolution]
-type = "preset"
-label = "Resolution Preset"
-default = "1920x1200 (16:10 1200p)"
-value = "1920x1200 (16:10 1200p)"
-
-[param.resolution.options."1280x800 (16:10 Steam Deck)"]
-label = "1280x800 (16:10 Steam Deck)"
-constants = { width = 1280, height = 800 }
-
-[param.resolution.options."1440x900 (16:10)"]
-label = "1440x900 (16:10)"
-constants = { width = 1440, height = 900 }
-
-[param.resolution.options."1680x1050 (16:10)"]
-label = "1680x1050 (16:10)"
-constants = { width = 1680, height = 1050 }
-
-[param.resolution.options."1920x1200 (16:10 1200p)"]
-label = "1920x1200 (16:10 1200p)"
-constants = { width = 1920, height = 1200 }
-
-[param.resolution.options."2560x1600 (16:10 1600p)"]
-label = "2560x1600 (16:10 1600p)"
-constants = { width = 2560, height = 1600 }
+requires = ["resolution.toml"]
+incompatible = ["ultrawide.toml", "neo_mode"]
 
 [[patch]]
 name = "letterbox_bypass"
@@ -48,22 +22,6 @@ pattern = "8D 51 FF 83 FA 02 77 50"
 offset = 6
 expect = "77 50"
 write = "EB 50"
-
-[[patch]]
-name = "gbuffer_resolution_unlock"
-# address = 0x16ee204 (CUSA01073 reference)
-pattern = "48 0F 45 50 10 B8 04 00 00 00"
-offset = 0
-expect = "48 0F 45 50 10"
-write = "48 8B 10 90 90"
-
-[[patch]]
-name = "swapchain_dimensions"
-# address = 0x184a9f2 (CUSA01073 reference)
-pattern = "72 0E 48 B8 00 0F 00 00 70 08 00 00"
-offset = 0
-expect = "72 0E 48 B8 00 0F 00 00 70 08 00 00"
-write = { hex = "90 90 48 B8", u32_pair = ["{width}", "{height}"] }
 
 # ==============================================================================
 # In-Engine Cinema Cutscene Resolution Preservation (FUN_0282d3f0)

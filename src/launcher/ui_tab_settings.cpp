@@ -1,0 +1,606 @@
+#include "ui.h"
+#include "ui_theme.h"
+#include "ui_widgets.h"
+#include <imgui.h>
+#include <string>
+#include <vector>
+
+namespace rc {
+
+namespace {
+
+struct OutputResOption {
+    int w;
+    int h;
+    const char* label;
+};
+
+struct RenderTierDef {
+    const char* id;
+    const char* prefix;
+};
+
+std::vector<OutputResOption> GetOutputOptionsForAspect(AspectMode aspect) {
+    switch (aspect) {
+        case AspectMode::Aspect16_10:
+            return {
+                {1280, 800,  "1280x800 (Steam Deck)"},
+                {1440, 900,  "1440x900"},
+                {1680, 1050, "1680x1050"},
+                {1920, 1200, "1920x1200"},
+                {2560, 1600, "2560x1600"}
+            };
+        case AspectMode::Ultrawide:
+            return {
+                {2560, 1080, "2560x1080 (21:9)"},
+                {3440, 1440, "3440x1440 (21:9)"},
+                {3840, 1440, "3840x1440 (24:10)"},
+                {3840, 1080, "3840x1080 (32:9)"},
+                {5120, 1440, "5120x1440 (32:9)"}
+            };
+        case AspectMode::Aspect16_9:
+        default:
+            return {
+                {1280, 720,  "1280x720 (720p)"},
+                {1920, 1080, "1920x1080 (1080p)"},
+                {2560, 1440, "2560x1440 (1440p)"},
+                {3840, 2160, "3840x2160 (4K)"}
+            };
+    }
+}
+
+int FindOutputOptionIndex(const std::vector<OutputResOption>& opts, int w, int h) {
+    for (int i = 0; i < static_cast<int>(opts.size()); ++i) {
+        if (opts[i].w == w && opts[i].h == h) return i;
+    }
+    for (int i = 0; i < static_cast<int>(opts.size()); ++i) {
+        if (h <= opts[i].h) return i;
+    }
+    return opts.empty() ? 0 : static_cast<int>(opts.size()) - 1;
+}
+
+bool IsStandardScaledTier(const std::string& tier) {
+    return tier == "native" || tier == "ultra_quality" || tier == "quality" ||
+           tier == "balanced" || tier == "performance";
+}
+
+} // namespace
+
+void LauncherUI::RenderSettingsTab() {
+    rc::ui::SetWidgetScale(scale_);
+
+    bool changed = false;
+    bool file_changed = false;
+
+    if (ShouldShowIntelWarning()) {
+        rc::ui::DrawCalloutBanner(
+            "IntelWarningBanner",
+            "Intel CPU on Windows detected",
+            "On 11th Gen or newer Intel CPUs, enable \"Intel Red Zone Protection\" in Compatibility below if the game crashes on startup. If you see stretched geometry, enable a CPU Skinning Fix patch in the Patches tab.",
+            UITheme::BgRedAlert(),
+            UITheme::ColorRed(),
+            UITheme::ColorRed());
+        ImGui::Dummy(ImVec2(0, 10.0f * scale_));
+    }
+
+    // 1. DISPLAY & UPSCALING
+    rc::ui::BeginSectionPanel("DisplayUpscalingPanel", "DISPLAY & UPSCALING", nullptr);
+    ActiveResolutionInfo res = GetActiveResolutionInfo();
+
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("DisplayUpscalingGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+
+        // --- ROW 1: Aspect Ratio & Output Resolution ---
+        ImGui::TableNextRow(0, 0.0f);
+
+        ImGui::TableSetColumnIndex(0);
+        {
+            const char* aspect_labels[] = {
+                "16:9 (Standard)",
+                "16:10 (Steam Deck / Handheld)",
+                "21:9 / 32:9 (Ultrawide)"
+            };
+            int aspect_idx = 0;
+            if (res.aspect == AspectMode::Aspect16_10) aspect_idx = 1;
+            else if (res.aspect == AspectMode::Ultrawide) aspect_idx = 2;
+            const int prev_aspect_idx = aspect_idx;
+
+            bool aspect_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "Aspect Ratio",
+                "Matches the shape of your display.",
+                "##AspectRatio", &aspect_idx, aspect_labels, 3, &aspect_changed);
+            if (aspect_changed && aspect_idx != prev_aspect_idx) {
+                const std::string keep_tier = IsStandardScaledTier(res.upscale_tier)
+                    ? res.upscale_tier
+                    : std::string("native");
+                if (aspect_idx == 1) {
+                    ApplyDisplayResolution(AspectMode::Aspect16_10, 1280, 800, keep_tier);
+                } else if (aspect_idx == 2) {
+                    ApplyDisplayResolution(AspectMode::Ultrawide, 3440, 1440, keep_tier);
+                } else {
+                    ApplyDisplayResolution(AspectMode::Aspect16_9, 1920, 1080, keep_tier);
+                }
+                res = GetActiveResolutionInfo();
+                changed = true;
+                file_changed = true;
+            }
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        {
+            const auto out_opts = GetOutputOptionsForAspect(res.aspect);
+            std::vector<const char*> out_labels;
+            out_labels.reserve(out_opts.size());
+            for (const auto& opt : out_opts) out_labels.push_back(opt.label);
+
+            int out_idx = FindOutputOptionIndex(out_opts, res.output_w, res.output_h);
+            bool out_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "Output Resolution",
+                "Target resolution for final image, menus, and HUD.",
+                "##OutputResolution", &out_idx, out_labels.data(), static_cast<int>(out_labels.size()), &out_changed);
+            if (out_changed && out_idx >= 0 && out_idx < static_cast<int>(out_opts.size())) {
+                const auto& chosen = out_opts[out_idx];
+                if (res.upscale_tier == "custom") {
+                    const int cw = (res.render_w > 0) ? res.render_w : chosen.w;
+                    const int ch = (res.render_h > 0) ? res.render_h : chosen.h;
+                    ApplyDisplayResolution(res.aspect, chosen.w, chosen.h, "custom", cw, ch);
+                } else {
+                    const std::string keep_tier = IsStandardScaledTier(res.upscale_tier)
+                        ? res.upscale_tier
+                        : std::string("native");
+                    ApplyDisplayResolution(res.aspect, chosen.w, chosen.h, keep_tier);
+                }
+                res = GetActiveResolutionInfo();
+                changed = true;
+                file_changed = true;
+            }
+        }
+
+        // --- ROW 2: Render Quality (Upscaling) & FidelityFX FSR 3.1.4 ---
+        ImGui::TableNextRow(0, 0.0f);
+
+        ImGui::TableSetColumnIndex(0);
+        {
+            static const RenderTierDef kRenderTiers[] = {
+                {"native",        "Native (100% - "},
+                {"ultra_quality", "Ultra Quality (77% - "},
+                {"quality",       "Quality (67% - "},
+                {"balanced",      "Balanced (59% - "},
+                {"performance",   "Performance (50% - "},
+                {"custom",        "Custom Render Size"}
+            };
+            constexpr int kTierCount = static_cast<int>(sizeof(kRenderTiers) / sizeof(kRenderTiers[0]));
+
+            std::vector<std::string> tier_label_storage;
+            std::vector<const char*> tier_labels;
+            tier_label_storage.reserve(kTierCount);
+            tier_labels.reserve(kTierCount);
+
+            int tier_idx = 0;
+            for (int i = 0; i < kTierCount; ++i) {
+                if (std::string(kRenderTiers[i].id) == "custom") {
+                    tier_label_storage.emplace_back(kRenderTiers[i].prefix);
+                } else {
+                    const auto scaled = ComputeScaledRenderSize(res.output_w, res.output_h, kRenderTiers[i].id);
+                    tier_label_storage.push_back(
+                        std::string(kRenderTiers[i].prefix) +
+                        std::to_string(scaled.first) + "x" + std::to_string(scaled.second) + ")");
+                }
+                tier_labels.push_back(tier_label_storage.back().c_str());
+
+                if (res.upscale_tier == kRenderTiers[i].id) {
+                    tier_idx = i;
+                }
+            }
+            if (res.upscale_tier == "1440p_neo") {
+                tier_idx = 2; // Map legacy PS4 Pro Neo tier to Quality (67%)
+            }
+
+            bool tier_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "Render Quality",
+                "3D render resolution before upscaling to Output Resolution.",
+                "##RenderQuality", &tier_idx, tier_labels.data(), kTierCount, &tier_changed);
+            if (tier_changed && tier_idx >= 0 && tier_idx < kTierCount) {
+                const std::string chosen_tier = kRenderTiers[tier_idx].id;
+                if (chosen_tier == "custom") {
+                    const int cw = (res.render_w > 0) ? res.render_w : res.output_w;
+                    const int ch = (res.render_h > 0) ? res.render_h : res.output_h;
+                    ApplyDisplayResolution(res.aspect, res.output_w, res.output_h, "custom", cw, ch);
+                } else {
+                    ApplyDisplayResolution(res.aspect, res.output_w, res.output_h, chosen_tier);
+                }
+                res = GetActiveResolutionInfo();
+                changed = true;
+                file_changed = true;
+            }
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        rc::ui::RenderSettingRowCheckbox(
+            "FidelityFX FSR 3.1.4",
+            "Sharpens native image or upscales lower render resolutions cleanly.",
+            "##Fsr3Enable", &config_.graphics.fsr3, nullptr, &changed);
+
+        // --- ROW 3: FSR Sharpness & Fullscreen ---
+        ImGui::TableNextRow(0, 0.0f);
+
+        ImGui::TableSetColumnIndex(0);
+        {
+            const bool fsr3_disabled = !config_.graphics.fsr3;
+            if (fsr3_disabled) ImGui::BeginDisabled();
+            rc::ui::RenderSettingRowIntSlider(
+                "FSR Sharpness",
+                "Adjusts image crispness when FSR is enabled (0% disables sharpening).",
+                "##Fsr3Sharpness", &config_.graphics.fsr3_sharpness, 0, 100, "%", &changed);
+            if (fsr3_disabled) ImGui::EndDisabled();
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        rc::ui::RenderSettingRowCheckbox(
+            "Fullscreen",
+            "Display the game across your entire screen.",
+            "##FullscreenMode", &config_.graphics.fullscreen, nullptr, &changed);
+
+        // --- CONDITIONAL ROW: Custom Render Size ---
+        if (res.upscale_tier == "custom") {
+            ImGui::TableNextRow(0, 0.0f);
+            ImGui::TableSetColumnIndex(0);
+            {
+                int rw = (config_.graphics.render_width > 0) ? config_.graphics.render_width : res.render_w;
+                int rh = (config_.graphics.render_height > 0) ? config_.graphics.render_height : res.render_h;
+                bool custom_changed = false;
+                rc::ui::RenderSettingRowResolution(
+                    "Custom Render Size",
+                    "Manual 3D render resolution before upscaling to Output Resolution.",
+                    "##CustomRenderW", "##CustomRenderH",
+                    &rw, &rh, &custom_changed);
+                if (custom_changed) {
+                    config_.graphics.render_width = rw;
+                    config_.graphics.render_height = rh;
+                    if (rw >= 160 && rh >= 120) {
+                        ApplyDisplayResolution(res.aspect, res.output_w, res.output_h, "custom", rw, rh);
+                        res = GetActiveResolutionInfo();
+                        changed = true;
+                        file_changed = true;
+                    }
+                }
+            }
+            ImGui::TableSetColumnIndex(1);
+        }
+
+        // --- CONDITIONAL ROW: Window Size (only when Windowed) ---
+        if (!config_.graphics.fullscreen) {
+            ImGui::TableNextRow(0, 0.0f);
+            ImGui::TableSetColumnIndex(0);
+            rc::ui::RenderSettingRowResolution(
+                "Window Size",
+                "Desktop window size when running in windowed mode.",
+                "##WinW", "##WinH",
+                &config_.graphics.window_width, &config_.graphics.window_height, &changed);
+            ImGui::TableSetColumnIndex(1);
+        }
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    {
+        const bool is_native = (res.render_w == res.output_w && res.render_h == res.output_h);
+        const char* pipeline_mode = is_native
+            ? (config_.graphics.fsr3 ? "FSR 3.1.4 Native AA" : "Native TAA")
+            : (config_.graphics.fsr3 ? "FSR 3.1.4 Upscaling" : "Engine IGTI Upscaling");
+
+        const std::string callout_title =
+            "Active Pipeline: Render " + std::to_string(res.render_w) + "x" + std::to_string(res.render_h) +
+            "  -->  Output " + std::to_string(res.output_w) + "x" + std::to_string(res.output_h) +
+            "  (" + pipeline_mode + ")";
+        const std::string callout_body =
+            "Memory budget: " + std::to_string(config_.graphics.direct_memory_gb) +
+            " GiB (Auto). Lowering Render Quality boosts FPS while keeping menus, HUD, and cutscenes sharp at Output Resolution.";
+
+        rc::ui::DrawCalloutBanner(
+            "ResolutionSummaryCallout",
+            callout_title.c_str(),
+            callout_body.c_str(),
+            UITheme::BgCyanTint(),
+            UITheme::BorderActive(),
+            UITheme::ColorCyan());
+    }
+
+    rc::ui::EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 2. FRAMERATE & SMOOTHNESS
+    rc::ui::BeginSectionPanel("FrameratePanel", "FRAMERATE & SMOOTHNESS", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("FramerateGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        {
+            bool f60_changed = false;
+            rc::ui::RenderSettingRowCheckbox(
+                "60 FPS Mode",
+                "Unlocks 60 FPS gameplay (disable for original 30 FPS console pacing).",
+                "##Force60FPS", &config_.graphics.force_60fps, nullptr, &f60_changed);
+            if (f60_changed) {
+                changed = true;
+                file_changed = true;
+            }
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        rc::ui::RenderSettingRowCheckbox(
+            "High-Refresh Pacing",
+            "Removes 60 Hz frame pacing lock. Required for 90-240 FPS patches.",
+            "##DisableVblank", &config_.graphics.disable_vblank, nullptr, &changed);
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        rc::ui::RenderSettingRowIntSlider(
+            "FPS Limit",
+            "Caps maximum framerate (Uncapped = no limit).",
+            "##FpsLimit", &config_.graphics.fps_limit, 0, 240, " FPS", &changed);
+
+        ImGui::TableSetColumnIndex(1);
+        {
+            const char* vsync_labels[] = {
+                "Low Latency (Mailbox)",
+                "Strict V-Sync (Fifo)"
+            };
+            const char* vsync_values[] = { "Mailbox", "Fifo" };
+            int vsync_idx = (config_.graphics.present_mode == "Fifo") ? 1 : 0;
+            bool vsync_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "V-Sync Mode",
+                "Low Latency avoids input lag; Strict V-Sync prevents screen tearing.",
+                "##VsyncMode", &vsync_idx, vsync_labels, 2, &vsync_changed);
+            if (vsync_changed) {
+                config_.graphics.present_mode = vsync_values[vsync_idx];
+                changed = true;
+            }
+        }
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+    rc::ui::EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 3. VISUALS & SHADER CACHE
+    rc::ui::BeginSectionPanel("VisualsShaderPanel", "VISUALS & SHADER CACHE", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("VisualsShaderGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        {
+            bool mb_changed = false;
+            rc::ui::RenderSettingRowCheckbox(
+                "Motion Blur",
+                "Smooth camera blur during fast movement.",
+                "##MotionBlur", &config_.graphics.motion_blur, nullptr, &mb_changed);
+            if (mb_changed) {
+                changed = true;
+                file_changed = true;
+            }
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        {
+            bool bloom_changed = false;
+            rc::ui::RenderSettingRowCheckbox(
+                "Disable Bloom",
+                "Reduces bright glow effects (also helps performance on handhelds).",
+                "##DisableBloom", &config_.graphics.disable_bloom, nullptr, &bloom_changed);
+            if (bloom_changed) {
+                changed = true;
+                file_changed = true;
+            }
+        }
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        {
+            bool tex_changed = false;
+            rc::ui::RenderSettingRowCheckbox(
+                "Low VRAM Texture Limit",
+                "Reduces texture memory usage for GPUs with 4 GB VRAM or less.",
+                "##LowVramTex", &config_.graphics.cap_texture_streaming, nullptr, &tex_changed);
+            if (tex_changed) {
+                changed = true;
+                file_changed = true;
+            }
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        {
+            bool intro_changed = false;
+            rc::ui::RenderSettingRowCheckbox(
+                "Skip Intro Logos",
+                "Boots straight to the title screen.",
+                "##SkipIntro", &config_.graphics.skip_intro, nullptr, &intro_changed);
+            if (intro_changed) {
+                changed = true;
+                file_changed = true;
+            }
+        }
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        {
+            bool precompile_changed = false;
+            rc::ui::RenderSettingRowCheckbox(
+                "Precompile Shaders on Startup",
+                "Prepares graphics shaders before gameplay to avoid stutters.",
+                "##PrecompileShaders", &config_.graphics.precompile_shaders, nullptr, &precompile_changed);
+            if (precompile_changed) {
+                if (!config_.graphics.precompile_shaders) {
+                    config_.graphics.rebuild_shader_cache_once = false;
+                }
+                changed = true;
+            }
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        rc::ui::RenderSettingRowCheckbox(
+            "Background Shader Compilation",
+            "Compiles unseen effects in the background without pausing gameplay.",
+            "##AsyncShaders", &config_.graphics.async_shaders, nullptr, &changed);
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+
+    ImGui::Dummy(ImVec2(0, 4.0f * scale_));
+
+    {
+        const bool precompile_on = config_.graphics.precompile_shaders;
+        const bool rebuild_queued = precompile_on && config_.graphics.rebuild_shader_cache_once;
+        if (!precompile_on) ImGui::BeginDisabled();
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * scale_, 6.0f * scale_));
+        if (rebuild_queued) {
+            ImGui::PushStyleColor(ImGuiCol_Button, UITheme::ColorOrange());
+            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(0, 0, 0, 255));
+            if (ImGui::Button("Cancel Pending Cache Rebuild##RebuildShaderCache")) {
+                config_.graphics.rebuild_shader_cache_once = false;
+                UpdateManualCommandFromConfig();
+            }
+            ImGui::PopStyleColor(2);
+        } else {
+            if (ImGui::Button("Rebuild Shader Cache on Next Launch##RebuildShaderCache")) {
+                config_.graphics.rebuild_shader_cache_once = true;
+                UpdateManualCommandFromConfig();
+            }
+        }
+        ImGui::PopStyleVar();
+        if (!precompile_on) ImGui::EndDisabled();
+
+        ImGui::SameLine(0, 10.0f * scale_);
+        if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+        ImGui::AlignTextToFramePadding();
+        if (!precompile_on) {
+            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
+            ImGui::TextUnformatted("Enable Precompile Shaders on Startup to rebuild the cache.");
+            ImGui::PopStyleColor();
+        } else if (rebuild_queued) {
+            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorOrange());
+            ImGui::TextUnformatted("Queued: shader cache will rebuild cleanly on your next launch.");
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
+            ImGui::TextUnformatted("Forces a clean one-time shader cache rebuild on next launch.");
+            ImGui::PopStyleColor();
+        }
+        if (LauncherFonts::Small) ImGui::PopFont();
+    }
+
+    rc::ui::EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 4. AUDIO, LANGUAGE & COMPATIBILITY
+    rc::ui::BeginSectionPanel("AudioCompatPanel", "AUDIO, LANGUAGE & COMPATIBILITY", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("AudioCompatGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        rc::ui::RenderSettingRowIntSlider(
+            "Master Volume",
+            "Overall game audio volume (100% is default).",
+            "##MasterVolume", &config_.audio.volume, 100, 500, "%", &changed);
+
+        ImGui::TableSetColumnIndex(1);
+        {
+            const auto& langs = GetSupportedLanguages();
+            std::vector<const char*> lang_labels;
+            lang_labels.reserve(langs.size());
+            int lang_idx = 0;
+            for (int i = 0; i < static_cast<int>(langs.size()); ++i) {
+                lang_labels.push_back(langs[i].label);
+                if (langs[i].id == config_.language) {
+                    lang_idx = i;
+                }
+            }
+            bool lang_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "Game Language",
+                "Language for spoken dialogue, subtitles, and menus.",
+                "##GameLanguage", &lang_idx, lang_labels.data(), static_cast<int>(lang_labels.size()), &lang_changed);
+            if (lang_changed && lang_idx >= 0 && lang_idx < static_cast<int>(langs.size())) {
+                config_.language = langs[lang_idx].id;
+                changed = true;
+            }
+        }
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        rc::ui::RenderSettingRowCheckbox(
+            "Close Launcher When Game Exits",
+            "Automatically closes this launcher window after exiting the game.",
+            "##CloseOnGameExit", &config_.launcher.close_on_game_exit, nullptr, &changed);
+
+        ImGui::TableSetColumnIndex(1);
+        rc::ui::RenderSettingRowCheckbox(
+            "Multithreaded GPU Worker",
+            "Optional performance boost on 6+ core CPUs; keep off for best stability.",
+            "##MtGpuWorker", &config_.graphics.vk_backend, nullptr, &changed);
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        rc::ui::RenderSettingRowCheckbox(
+            "Async Cache Worker",
+            "Optional performance boost on 6+ core CPUs; keep off for best stability.",
+            "##AsyncCacheWorker", &config_.graphics.cp_async, nullptr, &changed);
+
+        ImGui::TableSetColumnIndex(1);
+        rc::ui::RenderSettingRowCheckbox(
+            "Intel Red Zone Protection",
+            "Prevents startup crashes on 11th+ Gen Intel CPUs on Windows.",
+            "##IntelRedZone", &config_.experimental.red_zone, nullptr, &changed);
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        rc::ui::RenderSettingRowCheckbox(
+            "Fix Light Wall-Bleed",
+            "Stops glowing lights from bleeding through walls.",
+            "##FixLightBleed", &config_.experimental.occlude_all, nullptr, &changed);
+
+        ImGui::TableSetColumnIndex(1);
+        rc::ui::RenderSettingRowCheckbox(
+            "Safe Sync Readbacks",
+            "Fallback if you see visual glitches (reduces performance).",
+            "##SafeSyncReadbacks", &config_.experimental.sync_readbacks, nullptr, &changed);
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+    rc::ui::EndSectionPanel();
+
+    if (changed) {
+        RecomputeAutomaticMemory();
+        if (file_changed) {
+            ApplyGameFilesPatch(false);
+        }
+        UpdateManualCommandFromConfig();
+        SaveConfig();
+    }
+}
+
+} // namespace rc

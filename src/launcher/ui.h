@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <array>
 #include <set>
@@ -27,6 +28,23 @@ enum class LauncherTab {
     Trophies,
     ManualEdit,
     GameSetup
+};
+
+enum class AspectMode {
+    Aspect16_9,
+    Aspect16_10,
+    Ultrawide
+};
+
+struct ActiveResolutionInfo {
+    AspectMode aspect{AspectMode::Aspect16_9};
+    int output_w{1920};
+    int output_h{1080};
+    int render_w{1920};
+    int render_h{1080};
+    bool is_neo{false};
+    bool uses_patch{false};
+    std::string upscale_tier{"native"};
 };
 
 struct PatchParamOption {
@@ -101,12 +119,19 @@ public:
     bool LaunchGame();
     bool IsProcessRunning() { return process_manager_.IsRunning(); }
     bool IsPreparing() const { return is_preparing_.load(); }
-    bool NeedsContinuousRender() const { return copy_feedback_timer_ > 0.0f || !rebinding_action_.empty(); }
+    bool NeedsContinuousRender() const {
+        return copy_feedback_timer_ > 0.0f || !rebinding_action_.empty() || intel_modal_pending_;
+    }
+    bool ShouldExitRequested() const { return exit_requested_; }
     bool PollIdleUpdates();
     bool ShouldCloseAfterGameExit();
 
     std::vector<std::string> DetectGameInstallations();
     GameIntegrityInfo CheckGameIntegrity(const std::filesystem::path& path, bool force_refresh = false);
+
+    // Shared helpers used across tab modules
+    static std::string GetCurrentTimeString();
+    static bool CaseInsensitiveFind(std::string_view haystack, std::string_view needle);
 
 private:
     std::filesystem::path app_dir_;
@@ -134,6 +159,9 @@ private:
     bool stopped_by_user_{false};
     std::string prep_log_;
     float copy_feedback_timer_{0.0f};
+    bool intel_modal_pending_{false};
+    bool intel_modal_opened_{false};
+    bool exit_requested_{false};
 
     // Thread-safe path update queue from async dialogs / worker threads
     std::mutex pending_mutex_;
@@ -142,10 +170,11 @@ private:
 
     bool ProcessPendingUpdates();
 
-    // Layout Sections
+    // Layout & Modal Sections
     void RenderHeader(float width, float height);
     void RenderSidebar(float width, float height);
     void RenderContentArea(float width, float height);
+    void RenderIntelWarningModal();
 
     // Tab Renderers
     void RenderPlayTab();
@@ -155,6 +184,19 @@ private:
     void RenderTrophiesTab();
     void RenderManualEditTab();
     void RenderGameSetupTab();
+
+    // Resolution, Memory & Preset Orchestration
+    static std::pair<int, int> ComputeScaledRenderSize(int output_w, int output_h, const std::string& tier);
+    ActiveResolutionInfo GetActiveResolutionInfo() const;
+    void ApplyDisplayResolution(AspectMode aspect, int output_w, int output_h, const std::string& tier,
+                                int custom_render_w = 0, int custom_render_h = 0);
+    void RecomputeAutomaticMemory();
+    void ApplySmartPreset(const std::string& preset_id);
+    std::string DetectSmartPreset() const;
+    void SeedDefaultPatchesIfFirstRun();
+    bool EnsurePatchActive(const std::string& filename, bool active);
+    bool SetPatchPresetParam(const std::string& filename, const std::string& param_name, const std::string& opt_key);
+    bool SetPatchIntParam(const std::string& filename, const std::string& param_name, int val);
 
     // Patches helpers
     void RefreshPatches();

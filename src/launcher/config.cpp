@@ -20,6 +20,38 @@ namespace rc {
 
 using nlohmann::json;
 
+const std::vector<LanguageEntry>& GetSupportedLanguages() {
+    static const std::vector<LanguageEntry> langs = {
+        { 1,  "English (US) (1)",           "English (United States)" },
+        { 2,  "French (2)",                 "French (Fran\xC3\xA7\x61is)" },
+        { 3,  "Spanish (3)",                "Spanish (Espa\xC3\xB1ol)" },
+        { 4,  "German (4)",                 "German (Deutsch)" },
+        { 5,  "Italian (5)",                "Italian (Italiano)" },
+        { 6,  "Dutch (6)",                  "Dutch (Nederlands)" },
+        { 7,  "Portuguese (7)",             "Portuguese (Portugu\xC3\xAA\x73)" },
+        { 8,  "Russian (8)",                "Russian (\xD0\xA0\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9)" },
+        { 12, "Finnish (12)",               "Finnish (Suomi)" },
+        { 13, "Swedish (13)",               "Swedish (Svenska)" },
+        { 14, "Danish (14)",                "Danish (Dansk)" },
+        { 15, "Norwegian (15)",             "Norwegian (Norsk)" },
+        { 16, "Polish (16)",                "Polish (Polski)" },
+        { 17, "Portuguese (BR) (17)",       "Portuguese (Brazil)" },
+        { 18, "English (UK) (18)",          "English (United Kingdom)" },
+        { 19, "Turkish (19)",               "Turkish (T\xC3\xBCrk\xC3\xA7\x65)" },
+        { 20, "Spanish (LA) (20)",          "Spanish (Latin America)" },
+        { 21, "Arabic (21)",                "Arabic" },
+        { 22, "French (CA) (22)",           "French (Canada)" }
+    };
+    return langs;
+}
+
+const char* GetLanguageDisplayName(int id) {
+    for (const auto& l : GetSupportedLanguages()) {
+        if (l.id == id) return l.name;
+    }
+    return "English (US) (1)";
+}
+
 bool IsIntelCpu() {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #if defined(_MSC_VER)
@@ -97,90 +129,142 @@ LauncherConfig::LauncherConfig() {
 
 void LauncherConfig::ApplyPreset(const std::string& name) {
     preset = name;
-    graphics.unlock_alloc_limits = false;
     manual_override.enabled = false;
     manual_override.custom_command.clear();
 
-    if (name == "neo_60") {
-        graphics.resolution_mode = "1440p_neo";
-        graphics.force_60fps = true;
-        graphics.motion_blur = true; // Motion blur ON
-        graphics.disable_bloom = false;
-        graphics.cap_texture_streaming = false;
-        graphics.use_binary_patches = false;
-        graphics.direct_memory_gb = 6;
-    } else if (name == "1080p_60" || name == "p1080_60") {
-        preset = "1080p_60";
+    if (name == "4k_pro_60" || name == "neo_60") {
+        preset = "4k_pro_60";
         graphics.resolution_mode = "1080p";
+        graphics.framebuffer_1080 = false;
+        graphics.aspect_ratio = "16:9";
+        graphics.upscale_quality = "quality";
+        graphics.internal_width = 3840;
+        graphics.internal_height = 2160;
+        graphics.render_width = 2560;
+        graphics.render_height = 1440;
         graphics.force_60fps = true;
-        graphics.motion_blur = true; // Motion blur ON
-        graphics.disable_bloom = false;
-        graphics.cap_texture_streaming = false;
-        graphics.use_binary_patches = false;
-        graphics.direct_memory_gb = 5;
-    } else if (name == "1080p_30" || name == "vanilla") {
-        preset = "1080p_30";
-        graphics.resolution_mode = "1080p";
-        graphics.force_60fps = false;
         graphics.motion_blur = true;
         graphics.disable_bloom = false;
         graphics.cap_texture_streaming = false;
-        graphics.use_binary_patches = false;
-        graphics.direct_memory_gb = 5;
-    } else if (name == "deck_720" || name == "deck_30") {
-        preset = "deck_720";
-        graphics.resolution_mode = "720p";
-        graphics.force_60fps = false; // 30 FPS target
-        graphics.motion_blur = false; // Motion blur off by default for Deck
-        graphics.disable_bloom = true; // Bloom off by default for Deck
+        graphics.use_binary_patches = true;
+        graphics.fsr3 = true;
+        graphics.unlock_alloc_limits = true;
+        graphics.direct_memory_gb = 8;
+    } else if (name == "1440p_60") {
+        preset = "1440p_60";
+        graphics.resolution_mode = "1080p";
+        graphics.framebuffer_1080 = false;
+        graphics.aspect_ratio = "16:9";
+        graphics.upscale_quality = "quality";
+        graphics.internal_width = 2560;
+        graphics.internal_height = 1440;
+        graphics.render_width = 1708;
+        graphics.render_height = 960;
+        graphics.force_60fps = true;
+        graphics.motion_blur = true;
+        graphics.disable_bloom = false;
         graphics.cap_texture_streaming = false;
-        graphics.use_binary_patches = false;
+        graphics.use_binary_patches = true;
+        graphics.fsr3 = true;
+        graphics.unlock_alloc_limits = true;
+        graphics.direct_memory_gb = 8;
+    } else if (name == "1080p_60" || name == "p1080_60" || name == "1080p_30" || name == "vanilla") {
+        preset = "1080p_60";
+        graphics.resolution_mode = "1080p";
+        graphics.framebuffer_1080 = false;
+        graphics.aspect_ratio = "16:9";
+        graphics.upscale_quality = "native";
+        graphics.internal_width = 1920;
+        graphics.internal_height = 1080;
+        graphics.render_width = 1920;
+        graphics.render_height = 1080;
+        graphics.force_60fps = true;
+        graphics.motion_blur = true;
+        graphics.disable_bloom = false;
+        graphics.cap_texture_streaming = false;
+        graphics.use_binary_patches = true;
+        graphics.fsr3 = true;
+        graphics.unlock_alloc_limits = false;
         graphics.direct_memory_gb = 5;
-        graphics.window_width = 1280;
-        graphics.window_height = 720;
+    } else if (name == "deck_800p" || name == "deck_720" || name == "deck_30") {
+        preset = "deck_800p";
+        graphics.resolution_mode = "1080p";
+        graphics.framebuffer_1080 = false;
+        graphics.aspect_ratio = "16:10";
+        graphics.upscale_quality = "native";
         graphics.internal_width = 1280;
-        graphics.internal_height = 720;
+        graphics.internal_height = 800;
+        graphics.render_width = 1280;
+        graphics.render_height = 800;
+        graphics.window_width = 1280;
+        graphics.window_height = 800;
+        graphics.force_60fps = false;
+        graphics.motion_blur = false;
+        graphics.disable_bloom = true;
+        graphics.cap_texture_streaming = false;
+        graphics.use_binary_patches = true;
+        graphics.fsr3 = false;
+        graphics.unlock_alloc_limits = true;
+        graphics.direct_memory_gb = 8;
     }
 }
 
 std::string LauncherConfig::DetectMatchingPreset() const {
     if (manual_override.enabled ||
-        graphics.use_binary_patches ||
-        graphics.unlock_alloc_limits ||
+        !graphics.use_binary_patches ||
         graphics.cap_texture_streaming) {
         return "";
     }
 
-    if (graphics.resolution_mode == "1440p_neo" &&
+    if (graphics.resolution_mode == "1080p" &&
+        graphics.aspect_ratio == "16:9" &&
+        graphics.internal_width == 3840 &&
+        graphics.internal_height == 2160 &&
+        graphics.render_width == 2560 &&
+        graphics.render_height == 1440 &&
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
-        graphics.direct_memory_gb == 6) {
-        return "neo_60";
+        graphics.fsr3) {
+        return "4k_pro_60";
     }
 
     if (graphics.resolution_mode == "1080p" &&
+        graphics.aspect_ratio == "16:9" &&
+        graphics.internal_width == 2560 &&
+        graphics.internal_height == 1440 &&
+        graphics.render_width == 1708 &&
+        graphics.render_height == 960 &&
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
-        graphics.direct_memory_gb == 5) {
+        graphics.fsr3) {
+        return "1440p_60";
+    }
+
+    if (graphics.resolution_mode == "1080p" &&
+        graphics.aspect_ratio == "16:9" &&
+        graphics.internal_width == 1920 &&
+        graphics.internal_height == 1080 &&
+        graphics.render_width == 1920 &&
+        graphics.render_height == 1080 &&
+        graphics.force_60fps &&
+        graphics.motion_blur &&
+        !graphics.disable_bloom &&
+        graphics.fsr3) {
         return "1080p_60";
     }
 
     if (graphics.resolution_mode == "1080p" &&
-        !graphics.force_60fps &&
-        graphics.motion_blur &&
-        !graphics.disable_bloom &&
-        graphics.direct_memory_gb == 5) {
-        return "1080p_30";
-    }
-
-    if (graphics.resolution_mode == "720p" &&
+        graphics.aspect_ratio == "16:10" &&
+        graphics.internal_width == 1280 &&
+        graphics.internal_height == 800 &&
+        graphics.render_width == 1280 &&
+        graphics.render_height == 800 &&
         !graphics.force_60fps &&
         !graphics.motion_blur &&
-        graphics.disable_bloom &&
-        graphics.direct_memory_gb == 5) {
-        return "deck_720";
+        graphics.disable_bloom) {
+        return "deck_800p";
     }
 
     return "";
@@ -204,11 +288,18 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
         if (j.contains("graphics")) {
             const auto& g = j["graphics"];
             if (g.contains("resolution_mode")) cfg.graphics.resolution_mode = g["resolution_mode"].get<std::string>();
+            if (g.contains("framebuffer_1080")) cfg.graphics.framebuffer_1080 = g["framebuffer_1080"].get<bool>();
+            if (g.contains("aspect_ratio")) cfg.graphics.aspect_ratio = g["aspect_ratio"].get<std::string>();
+            if (g.contains("upscale_quality")) cfg.graphics.upscale_quality = g["upscale_quality"].get<std::string>();
             if (g.contains("fullscreen")) cfg.graphics.fullscreen = g["fullscreen"].get<bool>();
             if (g.contains("window_width")) cfg.graphics.window_width = g["window_width"].get<int>();
             if (g.contains("window_height")) cfg.graphics.window_height = g["window_height"].get<int>();
             if (g.contains("internal_width")) cfg.graphics.internal_width = g["internal_width"].get<int>();
             if (g.contains("internal_height")) cfg.graphics.internal_height = g["internal_height"].get<int>();
+            if (g.contains("render_width")) cfg.graphics.render_width = g["render_width"].get<int>();
+            else cfg.graphics.render_width = cfg.graphics.internal_width;
+            if (g.contains("render_height")) cfg.graphics.render_height = g["render_height"].get<int>();
+            else cfg.graphics.render_height = cfg.graphics.internal_height;
             if (g.contains("force_60fps")) cfg.graphics.force_60fps = g["force_60fps"].get<bool>();
             if (g.contains("motion_blur")) cfg.graphics.motion_blur = g["motion_blur"].get<bool>();
             else if (g.contains("disable_motion_blur")) cfg.graphics.motion_blur = !g["disable_motion_blur"].get<bool>();
@@ -304,6 +395,17 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (l.contains("close_on_game_exit") && l["close_on_game_exit"].is_boolean()) {
                 cfg.launcher.close_on_game_exit = l["close_on_game_exit"].get<bool>();
             }
+            if (l.contains("intel_warning_accepted") && l["intel_warning_accepted"].is_boolean()) {
+                cfg.launcher.intel_warning_accepted = l["intel_warning_accepted"].get<bool>();
+            }
+            if (l.contains("default_patches_seeded") && l["default_patches_seeded"].is_boolean()) {
+                cfg.launcher.default_patches_seeded = l["default_patches_seeded"].get<bool>();
+            }
+        }
+        // Migrate v1 configs cleanly so default patches (bink_tearing_fix, dlc_bouncer) can be seeded once
+        if (cfg.version < 2) {
+            cfg.graphics.use_binary_patches = true;
+            cfg.version = 2;
         }
     } catch (const std::exception& e) {
         std::cerr << "[LauncherConfig] Failed to parse config JSON: " << e.what() << ", using defaults\n";
@@ -321,11 +423,16 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
 
         j["graphics"] = {
             {"resolution_mode", graphics.resolution_mode},
+            {"framebuffer_1080", graphics.framebuffer_1080},
+            {"aspect_ratio", graphics.aspect_ratio},
+            {"upscale_quality", graphics.upscale_quality},
             {"fullscreen", graphics.fullscreen},
             {"window_width", graphics.window_width},
             {"window_height", graphics.window_height},
             {"internal_width", graphics.internal_width},
             {"internal_height", graphics.internal_height},
+            {"render_width", graphics.render_width},
+            {"render_height", graphics.render_height},
             {"force_60fps", graphics.force_60fps},
             {"motion_blur", graphics.motion_blur},
             {"disable_bloom", graphics.disable_bloom},
@@ -380,7 +487,9 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
         };
 
         j["launcher"] = {
-            {"close_on_game_exit", launcher.close_on_game_exit}
+            {"close_on_game_exit", launcher.close_on_game_exit},
+            {"intel_warning_accepted", launcher.intel_warning_accepted},
+            {"default_patches_seeded", launcher.default_patches_seeded}
         };
 
         std::ofstream file(path);

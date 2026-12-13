@@ -20,31 +20,45 @@ struct ActionDef {
     std::string default_sec;
 };
 
+struct LanguageEntry {
+    int id;
+    const char* name;
+    const char* label;
+};
+
+const std::vector<LanguageEntry>& GetSupportedLanguages();
+const char* GetLanguageDisplayName(int id);
+
 struct GraphicsConfig {
-    std::string resolution_mode = "1080p";     // "1080p", "1440p_neo", "900p", "720p", "480p", "240p"
+    std::string resolution_mode = "1080p";     // "1080p" (normal / dual-target patch), "1440p_neo" (legacy PS4 Pro Neo), or legacy -framebuffer
+    bool framebuffer_1080 = false;             // Legacy commandline -framebuffer 1080 fallback (unused when resolution.toml manages targets)
+    std::string aspect_ratio = "16:9";         // "16:9", "16:10", "ultrawide"
+    std::string upscale_quality = "native";    // "native", "ultra_quality", "quality", "balanced", "performance", "custom", "1440p_neo"
     bool fullscreen = false;                   // RC_FULLSCREEN
     int window_width = 1280;                   // RC_WINDOW_WIDTH
     int window_height = 720;                   // RC_WINDOW_HEIGHT
-    int internal_width = 1920;                 // RC_INTERNAL_WIDTH
-    int internal_height = 1080;                // RC_INTERNAL_HEIGHT
-    bool force_60fps = false;                  // Game.Force60FPS in pkg_settings.set (default false for 30 FPS base)
+    int internal_width = 1920;                 // RC_INTERNAL_WIDTH (output/swapchain target)
+    int internal_height = 1080;                // RC_INTERNAL_HEIGHT (output/swapchain target)
+    int render_width = 1920;                   // 3D render target width (written to patches/resolution.toml when != output or custom)
+    int render_height = 1080;                  // 3D render target height (written to patches/resolution.toml when != output or custom)
+    bool force_60fps = true;                   // Game.Force60FPS in pkg_settings.set (default true for 60 FPS)
     bool motion_blur = true;                   // MotionBlurEnable in pkg_settings.set (default true)
     bool disable_bloom = false;                // -no_bloom in commandline.txt
     bool cap_texture_streaming = false;        // -disable_texture_streaming in commandline.txt
     bool skip_intro = false;                   // Comments out -legal -> #-legal in commandline.txt
-    bool use_binary_patches = false;           // --no-patches vs patches
+    bool use_binary_patches = true;            // --patches patches vs --no-patches (enabled by default)
     bool disable_vblank = false;               // RC_VBLANK_HZ=0 (event-driven PC frametime)
     int fps_limit = 0;                         // RC_FPS_LIMIT (0 = uncapped)
     std::string present_mode = "Mailbox";      // RC_PRESENT_MODE ("Mailbox" or "Fifo")
-    bool fsr3 = false;                         // RC_FSR3=1/0 (FidelityFX FSR 3.1.4 + RCAS)
+    bool fsr3 = true;                          // RC_FSR3=1/0 (FidelityFX FSR 3.1.4 + RCAS)
     int fsr3_sharpness = 50;                   // RC_FSR3_SHARPNESS (0..100, default 50)
     bool vk_backend = false;                   // RC_VK_BACKEND=1 (async VkBackend command worker thread)
     bool cp_async = false;                     // RC_CP_ASYNC=1 (async CP-Cache worker thread)
     bool precompile_shaders = true;            // RC_PRECOMPILE=1/0 (startup shader & pipeline precompile)
     bool async_shaders = true;                 // RC_ASYNC_SHADERS=1/0 (background runtime shader compile)
     bool rebuild_shader_cache_once = false;    // Transient one-shot flag -> RC_PRECOMPILE_FORCE=1 (never saved)
-    int direct_memory_gb = 5;                  // RC_DMEM_MB / 1024 (5GB base PS4, 6GB Neo, 8GB Unlocked)
-    bool unlock_alloc_limits = false;          // pkg_settings.set memory caps (SystemMemorySize 8192 MB, EnforceLimits=false, XMemGpu 3072 MB)
+    int direct_memory_gb = 5;                  // RC_DMEM_MB / 1024 (auto-managed: 5GB Base, 6GB Neo, 8GB High-Res/Patches)
+    bool unlock_alloc_limits = false;          // pkg_settings.set memory caps (auto-managed for >1080p/16:10/UW)
 };
 
 struct ControlsConfig {
@@ -78,12 +92,14 @@ struct ManualOverrideConfig {
 
 struct LauncherBehaviorConfig {
     bool close_on_game_exit = false;
+    bool intel_warning_accepted = false;
+    bool default_patches_seeded = false;
 };
 
 struct LauncherConfig {
-    int version = 1;
+    int version = 2;
     std::string game_path = "game/CUSA01073";
-    std::string preset = "1080p_30";             // Default: "1080p_30" (Original 1080p PS4 Base)
+    std::string preset = "1080p_60";             // Default: "1080p_60"
     GraphicsConfig graphics;
     ControlsConfig controls;
     AudioConfig audio;

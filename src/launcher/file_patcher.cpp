@@ -136,6 +136,7 @@ std::string FilePatcher::ComputePatchedPkgSettings(
 std::string FilePatcher::ComputePatchedCommandLine(
     const std::string& original,
     const std::string& res_mode,
+    bool framebuffer_1080,
     bool disable_bloom,
     bool cap_texture_streaming,
     bool skip_intro,
@@ -202,23 +203,27 @@ std::string FilePatcher::ComputePatchedCommandLine(
     if (res_mode == "900p") {
         output_lines.push_back("-framebuffer");
         output_lines.push_back("900");
-        out_changes.push_back("-framebuffer 900 (900p Native Resolution)");
+        out_changes.push_back("-framebuffer 900 (900p Render Scale)");
     } else if (res_mode == "720p") {
         output_lines.push_back("-framebuffer");
         output_lines.push_back("720");
-        out_changes.push_back("-framebuffer 720 (720p Native Resolution / Deck)");
+        out_changes.push_back("-framebuffer 720 (720p Render Scale)");
     } else if (res_mode == "480p") {
         output_lines.push_back("-framebuffer");
         output_lines.push_back("480");
-        out_changes.push_back("-framebuffer 480 (480p Native Resolution)");
+        out_changes.push_back("-framebuffer 480 (480p Render Scale)");
     } else if (res_mode == "240p") {
         output_lines.push_back("-framebuffer");
         output_lines.push_back("240");
-        out_changes.push_back("-framebuffer 240 (240p Retro Resolution)");
+        out_changes.push_back("-framebuffer 240 (240p Render Scale)");
     } else if (res_mode == "1440p_neo") {
-        out_changes.push_back("Neo Pro Mode (1440p -> 2160p reprojection via GPU)");
+        out_changes.push_back("PS4 Pro / Neo Mode (1440p -> 2160p)");
+    } else if (res_mode == "1080p" && framebuffer_1080) {
+        output_lines.push_back("-framebuffer");
+        output_lines.push_back("1080");
+        out_changes.push_back("-framebuffer 1080 (1080p Render Scale)");
     } else {
-        out_changes.push_back("1080p Standard Framebuffer");
+        out_changes.push_back("Native Framebuffer (Matches Swapchain)");
     }
 
     if (disable_bloom) {
@@ -382,12 +387,16 @@ bool FilePatcher::SyncFromCommandLine(
     }
 
     std::string parsed_res = config.graphics.resolution_mode;
+    bool parsed_fb_1080 = false;
     if (fb_value == "900") parsed_res = "900p";
     else if (fb_value == "720") parsed_res = "720p";
     else if (fb_value == "480") parsed_res = "480p";
     else if (fb_value == "240") parsed_res = "240p";
     else if (fb_value == "1080") {
-        if (parsed_res != "1440p_neo") parsed_res = "1080p";
+        if (parsed_res != "1440p_neo") {
+            parsed_res = "1080p";
+            parsed_fb_1080 = true;
+        }
     } else if (fb_value.empty()) {
         if (parsed_res == "900p" || parsed_res == "720p" || parsed_res == "480p" || parsed_res == "240p") {
             parsed_res = "1080p";
@@ -398,6 +407,12 @@ bool FilePatcher::SyncFromCommandLine(
         config.graphics.resolution_mode = parsed_res;
         changed = true;
         if (out_notes) out_notes->push_back("resolution_mode=" + parsed_res);
+    }
+
+    if (config.graphics.framebuffer_1080 != parsed_fb_1080) {
+        config.graphics.framebuffer_1080 = parsed_fb_1080;
+        changed = true;
+        if (out_notes) out_notes->push_back(std::string("framebuffer_1080=") + (parsed_fb_1080 ? "true" : "false"));
     }
 
     if (config.graphics.disable_bloom != has_no_bloom) {
@@ -475,7 +490,7 @@ std::vector<FileModificationPreview> FilePatcher::GeneratePreview(
         if (orig.empty()) {
             orig = "-archive asset_archive/toc\n-warn review\n-legal\n-sku eu\n";
         }
-        p.content_preview = ComputePatchedCommandLine(orig, config.graphics.resolution_mode, config.graphics.disable_bloom, config.graphics.cap_texture_streaming, config.graphics.skip_intro, p.changes_applied);
+        p.content_preview = ComputePatchedCommandLine(orig, config.graphics.resolution_mode, config.graphics.framebuffer_1080, config.graphics.disable_bloom, config.graphics.cap_texture_streaming, config.graphics.skip_intro, p.changes_applied);
         previews.push_back(p);
     }
 

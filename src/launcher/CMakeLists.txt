@@ -10,6 +10,16 @@ set(LAUNCHER_SOURCES
     main.cpp
     ui.cpp
     ui_theme.cpp
+    ui_widgets.cpp
+    ui_modals.cpp
+    ui_resolution.cpp
+    ui_tab_play.cpp
+    ui_tab_settings.cpp
+    ui_tab_patches.cpp
+    ui_tab_controls.cpp
+    ui_tab_trophies.cpp
+    ui_tab_manual.cpp
+    ui_tab_setup.cpp
     config.cpp
     file_patcher.cpp
     launcher_process.cpp

@@ -1,0 +1,410 @@
+#include "ui.h"
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace rc {
+
+namespace {
+
+constexpr const char* kPatchResolution = "resolution.toml";
+constexpr const char* kPatchAspect16_10 = "aspect_16_10.toml";
+constexpr const char* kPatchUltrawide = "ultrawide.toml";
+constexpr const char* kPatchFpsTarget = "fps_target.toml";
+constexpr const char* kPatchBinkTearingFix = "bink_tearing_fix.toml";
+constexpr const char* kPatchDlcBouncer = "dlc_bouncer.toml";
+
+int Align4Clamped(int v, int min_v, int max_v) {
+    const int aligned = ((std::max(0, v) + 2) / 4) * 4;
+    if (max_v < min_v) return max_v;
+    return std::clamp(aligned, min_v, max_v);
+}
+
+bool ParseIntStrict(std::string_view text, int& out_val) {
+    if (text.empty()) return false;
+    int val = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    auto [ptr, ec] = std::from_chars(begin, end, val);
+    if (ec != std::errc{} || ptr != end || val <= 0) {
+        return false;
+    }
+    out_val = val;
+    return true;
+}
+
+const PatchCardInfo* FindPatchCard(const std::vector<PatchCardInfo>& patches, std::string_view filename) {
+    for (const auto& patch : patches) {
+        if (patch.filename == filename) {
+            return &patch;
+        }
+    }
+    return nullptr;
+}
+
+bool HasPatchAvailable(const std::vector<PatchCardInfo>& patches,
+                       const std::filesystem::path& app_dir,
+                       std::string_view filename) {
+    if (FindPatchCard(patches, filename) != nullptr) {
+        return true;
+    }
+    std::error_code ec;
+    return std::filesystem::exists(app_dir / "patches" / filename, ec);
+}
+
+int ReadPatchIntParam(const std::vector<PatchCardInfo>& patches,
+                      std::string_view filename,
+                      std::string_view param_name,
+                      int fallback) {
+    const PatchCardInfo* patch = FindPatchCard(patches, filename);
+    if (!patch) return fallback;
+    for (const auto& param : patch->params) {
+        if (param.name == param_name) {
+            int val = 0;
+            if (ParseIntStrict(param.current_value, val)) {
+                return val;
+            }
+            return fallback;
+        }
+    }
+    return fallback;
+}
+
+const char* AspectModeToString(AspectMode aspect) {
+    switch (aspect) {
+        case AspectMode::Aspect16_10: return "16:10";
+        case AspectMode::Ultrawide:   return "ultrawide";
+        case AspectMode::Aspect16_9:
+        default:                    return "16:9";
+    }
+}
+
+} // namespace
+
+void LauncherUI::SeedDefaultPatchesIfFirstRun() {
+    if (config_.launcher.default_patches_seeded) {
+        return;
+    }
+
+    for (const char* default_patch : {kPatchBinkTearingFix, kPatchDlcBouncer}) {
+        if (HasPatchAvailable(loaded_patches_, app_dir_, default_patch)) {
+            EnsurePatchActive(default_patch, true);
+        }
+    }
+
+    config_.graphics.use_binary_patches = true;
+    config_.launcher.default_patches_seeded = true;
+    SaveActivePatches();
+    SaveConfig();
+}
+
+bool LauncherUI::EnsurePatchActive(const std::string& filename, bool active) {
+    bool changed = false;
+    if (active) {
+        changed = active_patch_filenames_.insert(filename).second;
+    } else {
+        changed = (active_patch_filenames_.erase(filename) > 0);
+    }
+
+    for (auto& patch : loaded_patches_) {
+        if (patch.filename == filename) {
+            if (patch.is_active != active) {
+                patch.is_active = active;
+                changed = true;
+            }
+            break;
+        }
+    }
+    return changed;
+}
+
+bool LauncherUI::SetPatchPresetParam(const std::string& filename,
+                                     const std::string& param_name,
+                                     const std::string& opt_key) {
+    for (auto& patch : loaded_patches_) {
+        if (patch.filename != filename) continue;
+        for (auto& param : patch.params) {
+            if (param.name != param_name) continue;
+            if (!param.options.empty() && param.options.find(opt_key) == param.options.end()) {
+                return false;
+            }
+            param.current_value = opt_key;
+            UpdatePatchParamInFile(patch.file_path, param.name, opt_key);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool LauncherUI::SetPatchIntParam(const std::string& filename,
+                                  const std::string& param_name,
+                                  int val) {
+    for (auto& patch : loaded_patches_) {
+        if (patch.filename != filename) continue;
+        for (auto& param : patch.params) {
+            if (param.name != param_name) continue;
+            param.current_value = std::to_string(val);
+            UpdatePatchParamInFile(patch.file_path, param.name, param.current_value);
+            return true;
+        }
+    }
+    return false;
+}
+
+std::pair<int, int> LauncherUI::ComputeScaledRenderSize(int output_w, int output_h, const std::string& tier) {
+    auto scale_pair = [output_w, output_h](float rw_raw, float rh_raw) -> std::pair<int, int> {
+        const int rw = Align4Clamped(static_cast<int>(std::lround(rw_raw)), 320, output_w);
+        const int rh = Align4Clamped(static_cast<int>(std::lround(rh_raw)), 180, output_h);
+        return {rw, rh};
+    };
+
+    if (tier == "ultra_quality") {
+        return scale_pair(output_w * 0.77f, output_h * 0.77f);
+    }
+    if (tier == "quality") {
+        return scale_pair(output_w / 1.5f, output_h / 1.5f);
+    }
+    if (tier == "balanced") {
+        return scale_pair(output_w / 1.7f, output_h / 1.7f);
+    }
+    if (tier == "performance") {
+        return scale_pair(output_w / 2.0f, output_h / 2.0f);
+    }
+    if (tier == "1440p_neo") {
+        return {2560, 1440};
+    }
+    return {output_w, output_h};
+}
+
+void LauncherUI::RecomputeAutomaticMemory() {
+    const bool aspect_patch_active =
+        config_.graphics.use_binary_patches &&
+        (active_patch_filenames_.count(kPatchAspect16_10) > 0 ||
+         active_patch_filenames_.count(kPatchUltrawide) > 0);
+
+    const bool high_res =
+        config_.graphics.internal_width > 1920 ||
+        config_.graphics.internal_height > 1080 ||
+        config_.graphics.render_width > 1920 ||
+        config_.graphics.render_height > 1080;
+
+    if (aspect_patch_active || high_res) {
+        if (config_.graphics.resolution_mode == "1440p_neo") {
+            config_.graphics.unlock_alloc_limits = false;
+            config_.graphics.direct_memory_gb = 6;
+        } else {
+            config_.graphics.unlock_alloc_limits = true;
+            config_.graphics.direct_memory_gb = 8;
+        }
+    } else if (config_.graphics.resolution_mode == "1440p_neo") {
+        config_.graphics.unlock_alloc_limits = false;
+        config_.graphics.direct_memory_gb = 6;
+    } else {
+        config_.graphics.unlock_alloc_limits = false;
+        config_.graphics.direct_memory_gb = 5;
+    }
+}
+
+ActiveResolutionInfo LauncherUI::GetActiveResolutionInfo() const {
+    ActiveResolutionInfo info;
+    auto is_patch_active = [this](const char* filename) {
+        return config_.graphics.use_binary_patches &&
+               active_patch_filenames_.count(filename) > 0;
+    };
+
+    if (is_patch_active(kPatchAspect16_10)) {
+        info.aspect = AspectMode::Aspect16_10;
+    } else if (is_patch_active(kPatchUltrawide)) {
+        info.aspect = AspectMode::Ultrawide;
+    } else if (config_.graphics.aspect_ratio == "16:10") {
+        info.aspect = AspectMode::Aspect16_10;
+    } else if (config_.graphics.aspect_ratio == "ultrawide") {
+        info.aspect = AspectMode::Ultrawide;
+    } else {
+        info.aspect = AspectMode::Aspect16_9;
+    }
+
+    info.is_neo = (config_.graphics.resolution_mode == "1440p_neo");
+    info.uses_patch = is_patch_active(kPatchResolution);
+    info.upscale_tier = config_.graphics.upscale_quality.empty()
+        ? std::string("native")
+        : config_.graphics.upscale_quality;
+
+    const int fallback_ow = (config_.graphics.internal_width > 0) ? config_.graphics.internal_width : 1920;
+    const int fallback_oh = (config_.graphics.internal_height > 0) ? config_.graphics.internal_height : 1080;
+    const int fallback_rw = (config_.graphics.render_width > 0) ? config_.graphics.render_width : fallback_ow;
+    const int fallback_rh = (config_.graphics.render_height > 0) ? config_.graphics.render_height : fallback_oh;
+
+    if (info.uses_patch) {
+        info.output_w = ReadPatchIntParam(loaded_patches_, kPatchResolution, "output_width", fallback_ow);
+        info.output_h = ReadPatchIntParam(loaded_patches_, kPatchResolution, "output_height", fallback_oh);
+        info.render_w = ReadPatchIntParam(loaded_patches_, kPatchResolution, "render_width", fallback_rw);
+        info.render_h = ReadPatchIntParam(loaded_patches_, kPatchResolution, "render_height", fallback_rh);
+    } else if (info.is_neo) {
+        info.output_w = 3840;
+        info.output_h = 2160;
+        info.render_w = 2560;
+        info.render_h = 1440;
+    } else {
+        info.output_w = fallback_ow;
+        info.output_h = fallback_oh;
+        info.render_w = fallback_rw;
+        info.render_h = fallback_rh;
+    }
+
+    return info;
+}
+
+void LauncherUI::ApplyDisplayResolution(AspectMode aspect, int output_w, int output_h,
+                                        const std::string& tier,
+                                        int custom_render_w, int custom_render_h) {
+    output_w = Align4Clamped(output_w, 640, 7680);
+    output_h = Align4Clamped(output_h, 360, 4320);
+
+    config_.graphics.aspect_ratio = AspectModeToString(aspect);
+    config_.graphics.internal_width = output_w;
+    config_.graphics.internal_height = output_h;
+    config_.graphics.upscale_quality = tier.empty() ? std::string("native") : tier;
+
+    if (tier == "1440p_neo" && aspect == AspectMode::Aspect16_9 &&
+        output_w == 3840 && output_h == 2160) {
+        config_.graphics.resolution_mode = "1440p_neo";
+        config_.graphics.framebuffer_1080 = false;
+        config_.graphics.render_width = 2560;
+        config_.graphics.render_height = 1440;
+        EnsurePatchActive(kPatchResolution, false);
+        EnsurePatchActive(kPatchAspect16_10, false);
+        EnsurePatchActive(kPatchUltrawide, false);
+    } else {
+        config_.graphics.resolution_mode = "1080p";
+        config_.graphics.framebuffer_1080 = false;
+
+        int rw = output_w;
+        int rh = output_h;
+        if (tier == "custom" && custom_render_w > 0 && custom_render_h > 0) {
+            rw = Align4Clamped(custom_render_w, 320, output_w);
+            rh = Align4Clamped(custom_render_h, 180, output_h);
+        } else {
+            const auto scaled = ComputeScaledRenderSize(output_w, output_h, tier);
+            rw = scaled.first;
+            rh = scaled.second;
+        }
+
+        config_.graphics.render_width = rw;
+        config_.graphics.render_height = rh;
+
+        if (aspect == AspectMode::Aspect16_10) {
+            EnsurePatchActive(kPatchAspect16_10, true);
+            EnsurePatchActive(kPatchUltrawide, false);
+        } else if (aspect == AspectMode::Ultrawide) {
+            EnsurePatchActive(kPatchUltrawide, true);
+            EnsurePatchActive(kPatchAspect16_10, false);
+        } else {
+            EnsurePatchActive(kPatchAspect16_10, false);
+            EnsurePatchActive(kPatchUltrawide, false);
+        }
+
+        const bool needs_res_patch =
+            (aspect != AspectMode::Aspect16_9) ||
+            (output_w != 1920) || (output_h != 1080) ||
+            (rw != output_w) || (rh != output_h);
+
+        EnsurePatchActive(kPatchResolution, needs_res_patch);
+
+        SetPatchIntParam(kPatchResolution, "output_width", output_w);
+        SetPatchIntParam(kPatchResolution, "output_height", output_h);
+        SetPatchIntParam(kPatchResolution, "render_width", rw);
+        SetPatchIntParam(kPatchResolution, "render_height", rh);
+
+        if (needs_res_patch) {
+            config_.graphics.use_binary_patches = true;
+        }
+    }
+
+    RecomputeAutomaticMemory();
+    SaveActivePatches();
+    ApplyGameFilesPatch(false);
+    UpdateManualCommandFromConfig();
+    SaveConfig();
+}
+
+void LauncherUI::ApplySmartPreset(const std::string& preset_id) {
+    config_.ApplyPreset(preset_id);
+
+    for (const char* default_patch : {kPatchBinkTearingFix, kPatchDlcBouncer}) {
+        if (HasPatchAvailable(loaded_patches_, app_dir_, default_patch)) {
+            EnsurePatchActive(default_patch, true);
+        }
+    }
+    EnsurePatchActive(kPatchFpsTarget, false);
+
+    if (config_.preset == "deck_800p") {
+        ApplyDisplayResolution(AspectMode::Aspect16_10, 1280, 800, "native");
+    } else if (config_.preset == "1440p_60") {
+        ApplyDisplayResolution(AspectMode::Aspect16_9, 2560, 1440, "quality");
+    } else if (config_.preset == "4k_pro_60") {
+        ApplyDisplayResolution(AspectMode::Aspect16_9, 3840, 2160, "quality");
+    } else {
+        ApplyDisplayResolution(AspectMode::Aspect16_9, 1920, 1080, "native");
+    }
+}
+
+std::string LauncherUI::DetectSmartPreset() const {
+    const std::string base = config_.DetectMatchingPreset();
+    if (base.empty()) {
+        return "";
+    }
+
+    if (active_patch_filenames_.count(kPatchFpsTarget) > 0) {
+        return "";
+    }
+
+    const bool res_active = active_patch_filenames_.count(kPatchResolution) > 0;
+    const bool a16_10_active = active_patch_filenames_.count(kPatchAspect16_10) > 0;
+    const bool uw_active = active_patch_filenames_.count(kPatchUltrawide) > 0;
+    const ActiveResolutionInfo res = GetActiveResolutionInfo();
+
+    if (base == "deck_800p") {
+        if (!a16_10_active || !res_active || uw_active) return "";
+        if (res.output_w != 1280 || res.output_h != 800 ||
+            res.render_w != 1280 || res.render_h != 800) {
+            return "";
+        }
+        return base;
+    }
+
+    if (base == "1080p_60") {
+        if (res_active || a16_10_active || uw_active) return "";
+        if (res.output_w != 1920 || res.output_h != 1080 ||
+            res.render_w != 1920 || res.render_h != 1080) {
+            return "";
+        }
+        return base;
+    }
+
+    if (base == "1440p_60") {
+        if (!res_active || a16_10_active || uw_active) return "";
+        if (res.output_w != 2560 || res.output_h != 1440 ||
+            res.render_w != 1708 || res.render_h != 960) {
+            return "";
+        }
+        return base;
+    }
+
+    if (base == "4k_pro_60") {
+        if (!res_active || a16_10_active || uw_active) return "";
+        if (res.output_w != 3840 || res.output_h != 2160 ||
+            res.render_w != 2560 || res.render_h != 1440) {
+            return "";
+        }
+        return base;
+    }
+
+    return "";
+}
+
+} // namespace rc

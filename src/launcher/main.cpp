@@ -220,6 +220,10 @@ int main(int argc, char* argv[]) {
 
         const SDL_WindowFlags win_flags = SDL_GetWindowFlags(window);
         const bool proc_running = launcher.IsProcessRunning();
+        if (launcher.ShouldExitRequested()) {
+            running = false;
+            break;
+        }
         if (!proc_running && launcher.ShouldCloseAfterGameExit()) {
             running = false;
             break;
@@ -292,8 +296,8 @@ int main(int argc, char* argv[]) {
         SDL_SetRenderDrawColorFloat(renderer, bg_content.x, bg_content.y, bg_content.z, 1.0f);
         SDL_RenderClear(renderer);
 
-        const float header_h = 56.0f * ui_scale;
-        const float sidebar_w = 220.0f * ui_scale;
+        const float header_h = rc::UITheme::HeaderHeight(ui_scale);
+        const float sidebar_w = rc::UITheme::SidebarWidth(ui_scale);
         SDL_SetRenderDrawColorFloat(renderer, bg_sidebar.x, bg_sidebar.y, bg_sidebar.z, 1.0f);
         const SDL_FRect header_rect = {0.0f, 0.0f, io.DisplaySize.x, header_h};
         SDL_RenderFillRect(renderer, &header_rect);

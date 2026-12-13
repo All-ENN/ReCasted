@@ -1,37 +1,11 @@
 [meta]
 title = "Ultrawide (21:9 / 32:9)"
 author = "ALR Labs"
-description = "Removes pillarboxing, unlocks the gameplay aspect ratio clamp, resizes internal G-Buffers, switches camera projection and aim rays from Vert- to Hor+, and centers/proportional-scales Bink cutscenes with black pillarboxes on 21:9, 24:10, and 32:9 ultrawide displays."
-version = "1.1.0"
+description = "Adds 21:9 / 32:9 ultrawide support (pillarbox/aspect-clamp bypass, Hor+ camera projection and aim rays, and proportional Bink cutscene centering). Pairs with Resolution & Upscale Targets."
+version = "2.0.0"
 builds = ["CUSA01073", "CUSA01047"]
-requires = ["unlock_alloc_limits"]
-incompatible = ["resolution.toml", "aspect_16_10.toml", "neo_mode"]
-
-[param.resolution]
-type = "preset"
-label = "Aspect Preset"
-default = "3440x1440 (21:9)"
-value = "3440x1440 (21:9)"
-
-[param.resolution.options."2560x1080 (21:9)"]
-label = "2560x1080 (21:9)"
-constants = { width = 2560, height = 1080 }
-
-[param.resolution.options."3440x1440 (21:9)"]
-label = "3440x1440 (21:9)"
-constants = { width = 3440, height = 1440 }
-
-[param.resolution.options."3840x1440 (24:10)"]
-label = "3840x1440 (24:10)"
-constants = { width = 3840, height = 1440 }
-
-[param.resolution.options."3840x1080 (32:9)"]
-label = "3840x1080 (32:9)"
-constants = { width = 3840, height = 1080 }
-
-[param.resolution.options."5120x1440 (32:9)"]
-label = "5120x1440 (32:9)"
-constants = { width = 5120, height = 1440 }
+requires = ["resolution.toml"]
+incompatible = ["aspect_16_10.toml", "neo_mode"]
 
 [[patch]]
 name = "letterbox_bypass"
@@ -48,22 +22,6 @@ pattern = "8D 51 FF 83 FA 02 77 50"
 offset = 6
 expect = "77 50"
 write = "EB 50"
-
-[[patch]]
-name = "gbuffer_resolution_unlock"
-# address = 0x16ee204 (CUSA01073 reference)
-pattern = "48 0F 45 50 10 B8 04 00 00 00"
-offset = 0
-expect = "48 0F 45 50 10"
-write = "48 8B 10 90 90"
-
-[[patch]]
-name = "swapchain_dimensions"
-# address = 0x184a9f2 (CUSA01073 reference)
-pattern = "72 0E 48 B8 00 0F 00 00 70 08 00 00"
-offset = 0
-expect = "72 0E 48 B8 00 0F 00 00 70 08 00 00"
-write = { hex = "90 90 48 B8", u32_pair = ["{width}", "{height}"] }
 
 # ==============================================================================
 # Hor+ Ultrawide Camera Projection & Aim Ray Scaling (21:9 / 32:9)

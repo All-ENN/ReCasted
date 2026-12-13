@@ -16,6 +16,9 @@ public:
     static void ApplyStyle(float scale = 1.0f);
     static void LoadFonts(ImGuiIO& io, float scale = 1.0f);
 
+    static float HeaderHeight(float scale = 1.0f) { return 56.0f * scale; }
+    static float SidebarWidth(float scale = 1.0f) { return 216.0f * scale; }
+
     // Exact palette matching external/launcher/style.css
     static ImVec4 BgWindow()         { return ImVec4(0.094f, 0.094f, 0.094f, 1.00f); } // #181818
     static ImVec4 BgSidebar()        { return ImVec4(0.125f, 0.125f, 0.125f, 1.00f); } // #202020
@@ -25,6 +28,8 @@ public:
     static ImVec4 BgInput()          { return ImVec4(0.106f, 0.106f, 0.106f, 1.00f); } // #1b1b1b
     static ImVec4 BgInputHover()     { return ImVec4(0.200f, 0.200f, 0.200f, 1.00f); } // #333333
     static ImVec4 BgConsole()        { return ImVec4(0.071f, 0.071f, 0.071f, 1.00f); } // #121212
+    static ImVec4 BgRedAlert()       { return ImVec4(0.145f, 0.067f, 0.067f, 1.00f); } // #251111
+    static ImVec4 BgCyanTint()       { return ImVec4(0.078f, 0.157f, 0.184f, 1.00f); } // #14282f
 
     static ImVec4 BorderDim()        { return ImVec4(0.220f, 0.220f, 0.220f, 1.00f); } // #383838
     static ImVec4 BorderBright()     { return ImVec4(0.306f, 0.306f, 0.306f, 1.00f); } // #4e4e4e

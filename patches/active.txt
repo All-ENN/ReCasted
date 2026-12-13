@@ -1,1 +1,5 @@
-# ReCasted Active Patches
+# ReCasted active patches list
+# Managed automatically by ReCasted Launcher
+bink_tearing_fix.toml
+dlc_bouncer.toml
+resolution.toml
