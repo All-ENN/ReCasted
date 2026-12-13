@@ -92,14 +92,14 @@ ControlsConfig::ControlsConfig() {
 
 const std::vector<ActionDef>& ControlsConfig::GetActionDefinitions() {
     static const std::vector<ActionDef> defs = {
-        {"circle", "Fire Weapon", "Circle", "Left Ctrl", "Mouse Left"},
-        {"r1", "Heli-Pack / Long Jump", "R1", "Left Shift", ""},
-        {"square", "Wrench Melee / Interact", "Square", "F", ""},
-        {"r2", "Fire Weapon (Alt / Trigger)", "R2", "E", "Mouse X1"},
+        {"circle", "Fire Weapon (Alt)", "Circle", "Left Ctrl", "Mouse Left"},
+        {"r1", "Heli-Pack / Ship Roll Right", "R1", "Left Shift", ""},
+        {"square", "Wrench Melee / Throw", "Square", "F", ""},
+        {"r2", "Fire Weapon", "R2", "E", "Mouse X1"},
         {"l2", "Aim / Lock-Strafe", "L2", "R", "Mouse Right"},
-        {"l1", "Strafe", "L1", "X", "Mouse X2"},
+        {"l1", "Ship Roll Left (Flight)", "L1", "X", "Mouse X2"},
         {"cross", "Jump / Glide", "Cross", "Space", ""},
-        {"triangle", "Weapon Wheel", "Triangle", "Q", ""},
+        {"triangle", "Weapon Wheel / Interact", "Triangle", "Q", ""},
         {"move_up", "Move Forward", "LS Up", "W", ""},
         {"move_down", "Move Backward", "LS Down", "S", ""},
         {"move_left", "Move Left", "LS Left", "A", ""},
@@ -109,9 +109,9 @@ const std::vector<ActionDef>& ControlsConfig::GetActionDefinitions() {
         {"down", "Quick Select Down", "D-Pad Down", "3", "Wheel Down"},
         {"left", "Quick Select Left", "D-Pad Left", "4", ""},
         {"options", "Pause / Game Menu", "Options", "Return", "Escape"},
-        {"touchpad", "Map / Gadgetron Menu", "Touchpad", "Tab", ""},
-        {"l3", "Crouch / First-Person View", "L3", "Z", ""},
-        {"r3", "Center Camera", "R3", "C", "Mouse Middle"}
+        {"touchpad", "Map / Menu", "Touchpad", "Tab", ""},
+        {"l3", "Unused (L3)", "L3", "Z", ""},
+        {"r3", "Scope Zoom / Target Lock-On", "R3", "C", "Mouse Middle"}
     };
     return defs;
 }
@@ -137,9 +137,30 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.resolution_mode = "1080p";
         graphics.framebuffer_1080 = false;
         graphics.aspect_ratio = "16:9";
-        graphics.upscale_quality = "quality";
+        graphics.upscale_quality = "native";
         graphics.internal_width = 3840;
         graphics.internal_height = 2160;
+        graphics.render_width = 3840;
+        graphics.render_height = 2160;
+        graphics.force_60fps = true;
+        graphics.fps_target = 60;
+        graphics.disable_vblank = false;
+        graphics.fps_limit = 60;
+        graphics.motion_blur = true;
+        graphics.disable_bloom = false;
+        graphics.cap_texture_streaming = false;
+        graphics.use_binary_patches = true;
+        graphics.fsr3 = false;
+        graphics.unlock_alloc_limits = true;
+        graphics.direct_memory_gb = 8;
+    } else if (name == "1440p_60") {
+        preset = "1440p_60";
+        graphics.resolution_mode = "1080p";
+        graphics.framebuffer_1080 = false;
+        graphics.aspect_ratio = "16:9";
+        graphics.upscale_quality = "native";
+        graphics.internal_width = 2560;
+        graphics.internal_height = 1440;
         graphics.render_width = 2560;
         graphics.render_height = 1440;
         graphics.force_60fps = true;
@@ -150,28 +171,7 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.disable_bloom = false;
         graphics.cap_texture_streaming = false;
         graphics.use_binary_patches = true;
-        graphics.fsr3 = true;
-        graphics.unlock_alloc_limits = true;
-        graphics.direct_memory_gb = 8;
-    } else if (name == "1440p_60") {
-        preset = "1440p_60";
-        graphics.resolution_mode = "1080p";
-        graphics.framebuffer_1080 = false;
-        graphics.aspect_ratio = "16:9";
-        graphics.upscale_quality = "quality";
-        graphics.internal_width = 2560;
-        graphics.internal_height = 1440;
-        graphics.render_width = 1708;
-        graphics.render_height = 960;
-        graphics.force_60fps = true;
-        graphics.fps_target = 60;
-        graphics.disable_vblank = false;
-        graphics.fps_limit = 60;
-        graphics.motion_blur = true;
-        graphics.disable_bloom = false;
-        graphics.cap_texture_streaming = false;
-        graphics.use_binary_patches = true;
-        graphics.fsr3 = true;
+        graphics.fsr3 = false;
         graphics.unlock_alloc_limits = true;
         graphics.direct_memory_gb = 8;
     } else if (name == "1080p_60" || name == "p1080_60" || name == "1080p_30" || name == "vanilla") {
@@ -192,7 +192,7 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.disable_bloom = false;
         graphics.cap_texture_streaming = false;
         graphics.use_binary_patches = true;
-        graphics.fsr3 = true;
+        graphics.fsr3 = false;
         graphics.unlock_alloc_limits = false;
         graphics.direct_memory_gb = 5;
     } else if (name == "deck_800p" || name == "deck_720" || name == "deck_30") {
@@ -232,12 +232,12 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         graphics.aspect_ratio == "16:9" &&
         graphics.internal_width == 3840 &&
         graphics.internal_height == 2160 &&
-        graphics.render_width == 2560 &&
-        graphics.render_height == 1440 &&
+        graphics.render_width == 3840 &&
+        graphics.render_height == 2160 &&
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
-        graphics.fsr3) {
+        !graphics.fsr3) {
         return "4k_pro_60";
     }
 
@@ -245,12 +245,12 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         graphics.aspect_ratio == "16:9" &&
         graphics.internal_width == 2560 &&
         graphics.internal_height == 1440 &&
-        graphics.render_width == 1708 &&
-        graphics.render_height == 960 &&
+        graphics.render_width == 2560 &&
+        graphics.render_height == 1440 &&
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
-        graphics.fsr3) {
+        !graphics.fsr3) {
         return "1440p_60";
     }
 
@@ -263,7 +263,7 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
-        graphics.fsr3) {
+        !graphics.fsr3) {
         return "1080p_60";
     }
 
@@ -275,7 +275,8 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         graphics.render_height == 800 &&
         !graphics.force_60fps &&
         !graphics.motion_blur &&
-        graphics.disable_bloom) {
+        graphics.disable_bloom &&
+        !graphics.fsr3) {
         return "deck_800p";
     }
 

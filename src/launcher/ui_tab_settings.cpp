@@ -431,12 +431,14 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::TableNextRow(0, 0.0f);
         ImGui::TableSetColumnIndex(0);
         {
+            bool disable_motion_blur = !config_.graphics.motion_blur;
             bool mb_changed = false;
             rc::ui::RenderSettingRowCheckbox(
-                "Motion Blur",
-                "Smooth camera blur during fast movement.",
-                "##MotionBlur", &config_.graphics.motion_blur, nullptr, &mb_changed);
+                "Disable Motion Blur",
+                "Turns off camera motion blur (improves clarity and small performance gain).",
+                "##DisableMotionBlur", &disable_motion_blur, nullptr, &mb_changed);
             if (mb_changed) {
+                config_.graphics.motion_blur = !disable_motion_blur;
                 changed = true;
                 file_changed = true;
             }

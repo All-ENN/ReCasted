@@ -94,12 +94,15 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     }
 
     auto info = CheckGameIntegrity(config_.game_path);
-    if (info.has_core) {
-        process_manager_.AppendLog("[" + t + "] Checking " + config_.game_path + ": gamecore.so detected (Ready to launch).");
-    } else if (info.has_eboot) {
+    if (info.is_ready()) {
+        process_manager_.AppendLog("[" + t + "] Checking " + config_.game_path + ": gamecore.so and assets detected (Ready to launch).");
+    } else if (info.has_eboot && info.has_asset_archive) {
         process_manager_.AppendLog("[" + t + "] Checking " + config_.game_path + ": eboot.bin detected. Preparation required in Game Setup.");
+    } else if (info.has_eboot && !info.has_asset_archive) {
+        process_manager_.AppendLog("[" + t + "] Warning: asset_archive/ missing in " + config_.game_path + ". Use 'Game Setup' tab to check game files.");
     } else {
-        process_manager_.AppendLog("[" + t + "] Warning: Game files not found in " + config_.game_path + ". Use 'Game Setup' tab to locate game.");
+        const std::string path_label = info.path_configured ? config_.game_path : "<Not set>";
+        process_manager_.AppendLog("[" + t + "] Warning: Game files not found in " + path_label + ". Use 'Game Setup' tab to locate game.");
     }
 
     const ActiveResolutionInfo res = GetActiveResolutionInfo();
@@ -279,50 +282,61 @@ std::vector<std::string> LauncherUI::DetectGameInstallations() {
 }
 
 GameIntegrityInfo LauncherUI::CheckGameIntegrity(const std::filesystem::path& path, bool force_refresh) {
-    const std::filesystem::path resolved = path.is_absolute() ? path : (app_dir_ / path);
+    const std::string raw_path = path.string();
+    const bool has_non_space = std::any_of(raw_path.begin(), raw_path.end(), [](unsigned char c) {
+        return !std::isspace(c);
+    });
+    const std::filesystem::path resolved = has_non_space
+        ? (path.is_absolute() ? path : (app_dir_ / path))
+        : std::filesystem::path();
+    const std::string cache_key = has_non_space ? resolved.string() : std::string();
+
     static std::string s_cached_integrity_key;
     static auto s_last_integrity_scan = std::chrono::steady_clock::time_point::min();
     static GameIntegrityInfo s_cached_integrity;
     const auto now_scan = std::chrono::steady_clock::now();
-    if (!force_refresh && s_cached_integrity_key == resolved.string() &&
+    if (!force_refresh && s_cached_integrity_key == cache_key &&
         std::chrono::duration_cast<std::chrono::milliseconds>(now_scan - s_last_integrity_scan).count() < 1000) {
         return s_cached_integrity;
     }
 
     GameIntegrityInfo info;
+    info.path_configured = has_non_space;
     info.resolved_path = resolved;
     std::error_code ec;
-    info.folder_exists = std::filesystem::exists(info.resolved_path, ec) && std::filesystem::is_directory(info.resolved_path, ec);
+    info.folder_exists = has_non_space &&
+                         std::filesystem::exists(info.resolved_path, ec) &&
+                         std::filesystem::is_directory(info.resolved_path, ec);
 
     if (info.folder_exists) {
         auto eboot_path = info.resolved_path / "eboot.bin";
         info.has_eboot = std::filesystem::exists(eboot_path, ec);
         if (info.has_eboot) info.eboot_size = std::filesystem::file_size(eboot_path, ec);
 
-        auto core_path = app_dir_ / "gamecore.so";
-        if (!std::filesystem::exists(core_path, ec)) {
-            core_path = app_dir_ / "out" / "rcps4-build" / "gamecore.so";
-            if (!std::filesystem::exists(core_path, ec)) {
-                core_path = info.resolved_path / "gamecore.so";
-            }
-        }
-        info.has_core = std::filesystem::exists(core_path, ec);
-        if (info.has_core) info.core_size = std::filesystem::file_size(core_path, ec);
-
-        auto content_path = app_dir_ / "content.bin";
-        if (!std::filesystem::exists(content_path, ec)) {
-            content_path = app_dir_ / "out" / "rcps4-build" / "content.bin";
-            if (!std::filesystem::exists(content_path, ec)) {
-                content_path = info.resolved_path / "content.bin";
-            }
-        }
-        info.has_content = std::filesystem::exists(content_path, ec);
-        if (info.has_content) info.content_size = std::filesystem::file_size(content_path, ec);
-
         info.has_asset_archive = std::filesystem::exists(info.resolved_path / "asset_archive", ec);
         info.has_pkg_settings = std::filesystem::exists(info.resolved_path / "pkg_settings.set", ec);
         info.has_commandline = std::filesystem::exists(info.resolved_path / "commandline.txt", ec);
     }
+
+    auto core_path = app_dir_ / "gamecore.so";
+    if (!std::filesystem::exists(core_path, ec)) {
+        core_path = app_dir_ / "out" / "rcps4-build" / "gamecore.so";
+        if (!std::filesystem::exists(core_path, ec) && info.folder_exists) {
+            core_path = info.resolved_path / "gamecore.so";
+        }
+    }
+    info.has_core = std::filesystem::exists(core_path, ec);
+    if (info.has_core) info.core_size = std::filesystem::file_size(core_path, ec);
+
+    auto content_path = app_dir_ / "content.bin";
+    if (!std::filesystem::exists(content_path, ec)) {
+        content_path = app_dir_ / "out" / "rcps4-build" / "content.bin";
+        if (!std::filesystem::exists(content_path, ec) && info.folder_exists) {
+            content_path = info.resolved_path / "content.bin";
+        }
+    }
+    info.has_content = std::filesystem::exists(content_path, ec);
+    if (info.has_content) info.content_size = std::filesystem::file_size(content_path, ec);
 
     static std::string s_cached_path;
     static auto s_last_trophy_scan = std::chrono::steady_clock::time_point::min();
@@ -363,7 +377,7 @@ GameIntegrityInfo LauncherUI::CheckGameIntegrity(const std::filesystem::path& pa
     info.trophy_icons_count = s_cached_trophy_count;
     info.has_trophies = (s_cached_trophy_count >= rc::trophy::TOTAL_TROPHIES);
 
-    s_cached_integrity_key = resolved.string();
+    s_cached_integrity_key = cache_key;
     s_last_integrity_scan = std::chrono::steady_clock::now();
     s_cached_integrity = info;
     return info;
@@ -406,12 +420,14 @@ void LauncherUI::SetGamePath(const std::string& path) {
     process_manager_.AppendLog("[" + t + "] [Launcher] Selected game folder: " + path);
 
     auto info = CheckGameIntegrity(path, true);
-    if (info.has_core) {
-        process_manager_.AppendLog("[" + t + "] [Launcher] Verified: gamecore.so is present (" + std::to_string(info.core_size / (1024 * 1024)) + " MB) - ready to play!");
+    if (info.is_ready()) {
+        process_manager_.AppendLog("[" + t + "] [Launcher] Verified: gamecore.so and assets present (" + std::to_string(info.core_size / (1024 * 1024)) + " MB) - ready to play!");
+    } else if (info.has_eboot && !info.has_asset_archive) {
+        process_manager_.AppendLog("[" + t + "] [Launcher Warning] Detected eboot.bin, but asset_archive/ is missing in '" + info.resolved_path.string() + "'.");
     } else if (info.has_eboot) {
         process_manager_.AppendLog("[" + t + "] [Launcher] Detected eboot.bin (" + std::to_string(info.eboot_size / (1024 * 1024)) + " MB). Native image preparation required.");
     } else {
-        process_manager_.AppendLog("[" + t + "] [Launcher Warning] Neither gamecore.so nor eboot.bin found in '" + info.resolved_path.string() + "'.");
+        process_manager_.AppendLog("[" + t + "] [Launcher Warning] Game files (eboot.bin) not found in '" + info.resolved_path.string() + "'.");
     }
 }
 
@@ -651,13 +667,19 @@ bool LauncherUI::LaunchGame() {
 
     auto game_info = CheckGameIntegrity(config_.game_path, true);
 
-    if (!game_info.has_core) {
-        if (game_info.has_eboot) {
+    if (!game_info.is_ready()) {
+        if (!game_info.path_configured) {
+            process_manager_.AppendLog("[" + t + "] [ERROR] Target game path is not set.");
+            process_manager_.AppendLog("[" + t + "] Please select your game directory (CUSA01073 / CUSA01047) in the 'Game Setup' tab.");
+        } else if (!game_info.folder_exists || !game_info.has_eboot) {
+            process_manager_.AppendLog("[" + t + "] [ERROR] Game files (eboot.bin) not found in '" + config_.game_path + "'.");
+            process_manager_.AppendLog("[" + t + "] Please select your game directory (CUSA01073 / CUSA01047) in the 'Game Setup' tab.");
+        } else if (!game_info.has_asset_archive) {
+            process_manager_.AppendLog("[" + t + "] [ERROR] Game assets (asset_archive/) not found in '" + config_.game_path + "'.");
+            process_manager_.AppendLog("[" + t + "] Make sure you selected the full game dump folder in the 'Game Setup' tab.");
+        } else {
             process_manager_.AppendLog("[" + t + "] [WARNING] gamecore.so not found! Game must be prepared from eboot.bin first.");
             process_manager_.AppendLog("[" + t + "] Switching to 'Game Setup' tab. Click 'PREPARE GAME NOW' to build native image.");
-        } else {
-            process_manager_.AppendLog("[" + t + "] [ERROR] Game files not found in '" + config_.game_path + "'.");
-            process_manager_.AppendLog("[" + t + "] Please select your game directory (CUSA01073 / CUSA01047) in the 'Game Setup' tab.");
         }
         current_tab_ = LauncherTab::GameSetup;
         return false;
@@ -680,11 +702,15 @@ bool LauncherUI::LaunchGame() {
         process_manager_.AppendLog("[" + t + "] [Manual Override] Custom command line active; launcher environment overrides bypassed.");
     } else {
         const ActiveResolutionInfo res = GetActiveResolutionInfo();
+        const bool is_native_render = (res.render_w == res.output_w && res.render_h == res.output_h);
+        const char* aa_tag = config_.graphics.fsr3
+            ? " [FSR 3.1.4]"
+            : (is_native_render ? " [Native TAA]" : " [Engine IGTI]");
         process_manager_.AppendLog(
             "[" + t + "] [Display] Render " + std::to_string(res.render_w) + "x" + std::to_string(res.render_h) +
             " -> Output " + std::to_string(res.output_w) + "x" + std::to_string(res.output_h) +
             (res.is_neo ? " (PS4 Pro / Neo)" : "") +
-            (config_.graphics.fsr3 ? " [FSR 3.1.4]" : "")
+            aa_tag
         );
         process_manager_.AppendLog("[" + t + "] [Memory] Auto budget: " + std::to_string(config_.graphics.direct_memory_gb) + " GiB" +
                                    (config_.graphics.unlock_alloc_limits ? " (Allocation limits unlocked)" : " (Standard PS4 caps)"));

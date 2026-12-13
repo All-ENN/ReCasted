@@ -413,9 +413,9 @@ void LauncherUI::ApplySmartPreset(const std::string& preset_id) {
     if (config_.preset == "deck_800p") {
         ApplyDisplayResolution(AspectMode::Aspect16_10, 1280, 800, "native");
     } else if (config_.preset == "1440p_60") {
-        ApplyDisplayResolution(AspectMode::Aspect16_9, 2560, 1440, "quality");
+        ApplyDisplayResolution(AspectMode::Aspect16_9, 2560, 1440, "native");
     } else if (config_.preset == "4k_pro_60") {
-        ApplyDisplayResolution(AspectMode::Aspect16_9, 3840, 2160, "quality");
+        ApplyDisplayResolution(AspectMode::Aspect16_9, 3840, 2160, "native");
     } else {
         ApplyDisplayResolution(AspectMode::Aspect16_9, 1920, 1080, "native");
     }
@@ -446,7 +446,7 @@ std::string LauncherUI::DetectSmartPreset() const {
     }
 
     if (base == "1080p_60") {
-        if (res_active || a16_10_active || uw_active) return "";
+        if (a16_10_active || uw_active) return "";
         if (res.output_w != 1920 || res.output_h != 1080 ||
             res.render_w != 1920 || res.render_h != 1080) {
             return "";
@@ -457,7 +457,7 @@ std::string LauncherUI::DetectSmartPreset() const {
     if (base == "1440p_60") {
         if (!res_active || a16_10_active || uw_active) return "";
         if (res.output_w != 2560 || res.output_h != 1440 ||
-            res.render_w != 1708 || res.render_h != 960) {
+            res.render_w != 2560 || res.render_h != 1440) {
             return "";
         }
         return base;
@@ -466,7 +466,7 @@ std::string LauncherUI::DetectSmartPreset() const {
     if (base == "4k_pro_60") {
         if (!res_active || a16_10_active || uw_active) return "";
         if (res.output_w != 3840 || res.output_h != 2160 ||
-            res.render_w != 2560 || res.render_h != 1440) {
+            res.render_w != 3840 || res.render_h != 2160) {
             return "";
         }
         return base;

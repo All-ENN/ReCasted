@@ -71,25 +71,25 @@ void LauncherUI::RenderPlayTab() {
             "deck_800p",
             "Steam Deck 800p",
             "1280x800 (16:10 Native) \xC2\xB7 30 FPS\nLow power, Blur & Bloom off",
-            "Preset applied: Steam Deck 800p (1280x800 16:10 Native, 30 FPS, Blur & Bloom off)."
+            "Preset applied: Steam Deck 800p (1280x800 16:10 Native, 30 FPS, Native TAA, Blur & Bloom off)."
         },
         {
             "1080p_60",
             "Standard 1080p",
-            "1920x1080 Native \xC2\xB7 60 FPS\nFSR 3.1.4 Native AA",
-            "Preset applied: Standard 1080p (1920x1080 Native, 60 FPS, FSR 3.1.4 Native AA)."
+            "1920x1080 Native \xC2\xB7 60 FPS\nNative TAA \xC2\xB7 Balanced PC default",
+            "Preset applied: Standard 1080p (1920x1080 Native, 60 FPS, Native TAA)."
         },
         {
             "1440p_60",
             "High 1440p",
-            "1708x960 -> 1440p FSR 3.1.4 \xC2\xB7 60 FPS\nQuality upscaling & smooth speed",
-            "Preset applied: High 1440p (1708x960 -> 1440p FSR 3.1.4, 60 FPS)."
+            "2560x1440 Native \xC2\xB7 60 FPS\nNative TAA \xC2\xB7 Crisp 1440p output",
+            "Preset applied: High 1440p (2560x1440 Native, 60 FPS, Native TAA)."
         },
         {
             "4k_pro_60",
             "Ultra 4K",
-            "1440p -> 4K FSR 3.1.4 \xC2\xB7 60 FPS\nSharp 4K output with FSR upscaling",
-            "Preset applied: Ultra 4K (1440p -> 4K FSR 3.1.4, 60 FPS)."
+            "3840x2160 Native \xC2\xB7 60 FPS\nNative TAA \xC2\xB7 Full 4K output",
+            "Preset applied: Ultra 4K (3840x2160 Native, 60 FPS, Native TAA)."
         }
     };
 
@@ -153,7 +153,10 @@ void LauncherUI::RenderPlayTab() {
     // 2. Active Profile Summary Strip + Target Game Bar
     const ActiveResolutionInfo res_info = GetActiveResolutionInfo();
     const int active_fps = GetActiveFpsTarget();
-    const std::string aa_str = config_.graphics.fsr3 ? "FSR 3.1.4" : "Native TAA";
+    const bool is_native_render = (res_info.render_w == res_info.output_w && res_info.render_h == res_info.output_h);
+    const std::string aa_str = is_native_render
+        ? (config_.graphics.fsr3 ? "FSR 3.1.4 Native AA" : "Native TAA")
+        : (config_.graphics.fsr3 ? "FSR 3.1.4 Upscaling" : "Engine IGTI Upscaling");
     std::string fps_str = std::to_string(active_fps) + " FPS";
     if (config_.graphics.fps_limit > 0 && config_.graphics.fps_limit != active_fps) {
         fps_str += " (Cap: " + std::to_string(config_.graphics.fps_limit) + ")";
@@ -195,15 +198,23 @@ void LauncherUI::RenderPlayTab() {
     ImGui::PopStyleColor();
 
     ImGui::SameLine(0, 0);
-    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
-    ImGui::TextUnformatted(config_.game_path.c_str());
-    ImGui::PopStyleColor();
+    if (game_info.path_configured) {
+        ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextPrimary());
+        ImGui::TextUnformatted(config_.game_path.c_str());
+        ImGui::PopStyleColor();
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorRed());
+        ImGui::TextUnformatted("Not set");
+        ImGui::PopStyleColor();
+    }
 
     ImGui::SameLine(0, 8.0f * scale_);
-    if (game_info.has_core) {
+    if (game_info.is_ready()) {
         rc::ui::DrawBadge("Ready", IM_COL32(20, 46, 26, 255), IM_COL32(63, 185, 80, 200), IM_COL32(63, 185, 80, 255));
-    } else if (game_info.has_eboot) {
+    } else if (game_info.has_eboot && game_info.has_asset_archive) {
         rc::ui::DrawBadge("Needs Setup", IM_COL32(56, 36, 8, 255), IM_COL32(255, 140, 0, 220), IM_COL32(255, 160, 36, 255));
+    } else if (game_info.has_eboot && !game_info.has_asset_archive) {
+        rc::ui::DrawBadge("Missing Assets", IM_COL32(52, 20, 20, 255), IM_COL32(248, 81, 73, 220), IM_COL32(248, 81, 73, 255));
     } else {
         rc::ui::DrawBadge("Missing", IM_COL32(52, 20, 20, 255), IM_COL32(248, 81, 73, 220), IM_COL32(248, 81, 73, 255));
     }

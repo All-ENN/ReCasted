@@ -126,22 +126,31 @@ void LauncherUI::RenderGameSetupTab() {
 
     // Top Header & Action Row
     ImGui::BeginGroup();
-    if (info.has_core) {
+    if (info.is_ready()) {
         ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorGreen());
         ImGui::TextUnformatted("Ready - Game files prepared");
         ImGui::PopStyleColor();
         if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
         ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
-        ImGui::TextUnformatted("Native executable image (gamecore.so) is present and ready to launch.");
+        ImGui::TextUnformatted("Native executable image (gamecore.so) and game assets are present and ready to launch.");
         ImGui::PopStyleColor();
         if (LauncherFonts::Small) ImGui::PopFont();
-    } else if (info.has_eboot) {
+    } else if (info.has_eboot && info.has_asset_archive) {
         ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorOrange());
         ImGui::TextUnformatted("Needs Preparation - eboot.bin detected");
         ImGui::PopStyleColor();
         if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
         ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
         ImGui::TextUnformatted("Click PREPARE GAME NOW to build the native game image before launching.");
+        ImGui::PopStyleColor();
+        if (LauncherFonts::Small) ImGui::PopFont();
+    } else if (info.has_eboot && !info.has_asset_archive) {
+        ImGui::PushStyleColor(ImGuiCol_Text, UITheme::ColorRed());
+        ImGui::TextUnformatted("Missing Assets - asset_archive/ not found");
+        ImGui::PopStyleColor();
+        if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+        ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
+        ImGui::TextUnformatted("eboot.bin is present, but asset_archive/ is missing in the selected folder.");
         ImGui::PopStyleColor();
         if (LauncherFonts::Small) ImGui::PopFont();
     } else {
@@ -256,7 +265,7 @@ void LauncherUI::RenderGameSetupTab() {
 
         RowStatus("Game Folder", info.folder_exists ? "Ready" : "Missing",
                   info.folder_exists ? UITheme::ColorGreen() : UITheme::ColorRed(),
-                  info.resolved_path.string().c_str());
+                  info.path_configured ? info.resolved_path.string().c_str() : "Not set");
 
         std::string eboot_str = info.has_eboot
             ? ("eboot.bin " + std::to_string(info.eboot_size / (1024 * 1024)) + " MB")
@@ -267,7 +276,7 @@ void LauncherUI::RenderGameSetupTab() {
         const char* bin_status = (info.has_core && info.has_eboot)
             ? "Ready"
             : (info.has_eboot ? "Needs Preparation" : "Missing");
-        ImVec4 bin_col = info.has_core ? UITheme::ColorGreen()
+        ImVec4 bin_col = (info.has_core && info.has_eboot) ? UITheme::ColorGreen()
                                        : (info.has_eboot ? UITheme::ColorOrange() : UITheme::ColorRed());
         RowStatus("Executable Binaries", bin_status, bin_col, (eboot_str + " | " + core_str).c_str());
 

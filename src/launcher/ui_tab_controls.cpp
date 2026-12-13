@@ -289,8 +289,8 @@ void LauncherUI::RenderControlsTab() {
 
     // Interactive Keybindings Table
     if (ImGui::BeginTable("KeymapTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 220.0f * scale_);
-        ImGui::TableSetupColumn("PS4 Input", ImGuiTableColumnFlags_WidthFixed, 180.0f * scale_);
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 255.0f * scale_);
+        ImGui::TableSetupColumn("PS4 Input", ImGuiTableColumnFlags_WidthFixed, 140.0f * scale_);
         ImGui::TableSetupColumn("Primary Key / Button", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Secondary Key / Button", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Clear", ImGuiTableColumnFlags_WidthFixed, 50.0f * scale_);

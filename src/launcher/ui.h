@@ -79,6 +79,7 @@ struct PatchCardInfo {
 
 struct GameIntegrityInfo {
     std::filesystem::path resolved_path;
+    bool path_configured{false};
     bool folder_exists{false};
     bool has_eboot{false};
     uintmax_t eboot_size{0};
@@ -91,6 +92,10 @@ struct GameIntegrityInfo {
     bool has_commandline{false};
     bool has_trophies{false};
     int trophy_icons_count{0};
+
+    bool is_ready() const {
+        return path_configured && folder_exists && has_eboot && has_asset_archive && has_core;
+    }
 };
 
 class LauncherUI {
