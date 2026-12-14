@@ -294,14 +294,30 @@ void LauncherUI::RenderSettingsTab() {
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
 
     {
-        const bool is_native = (res.render_w == res.output_w && res.render_h == res.output_h);
+        if (res.patch_fallback) {
+            const std::string warn_body =
+                res.fallback_reason +
+                ". Selected targets (" + std::to_string(res.render_w) + "x" + std::to_string(res.render_h) +
+                " -> " + std::to_string(res.output_w) + "x" + std::to_string(res.output_h) +
+                ") cannot apply; the game will fall back to stock 1920x1080 until patches/ is updated or Game Patches is enabled.";
+            rc::ui::DrawCalloutBanner(
+                "ResolutionPatchWarningCallout",
+                "Patch Fallback Active: Running at Stock 1920x1080",
+                warn_body.c_str(),
+                UITheme::BgRedAlert(),
+                UITheme::ColorRed(),
+                UITheme::ColorRed());
+            ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+        }
+
+        const bool is_native = (res.effective_render_w == res.effective_output_w && res.effective_render_h == res.effective_output_h);
         const char* pipeline_mode = is_native
             ? (config_.graphics.fsr3 ? "FSR 3.1.4 Native AA" : "Native TAA")
             : (config_.graphics.fsr3 ? "FSR 3.1.4 Upscaling" : "Engine IGTI Upscaling");
 
         const std::string callout_title =
-            "Active Pipeline: Render " + std::to_string(res.render_w) + "x" + std::to_string(res.render_h) +
-            "  -->  Output " + std::to_string(res.output_w) + "x" + std::to_string(res.output_h) +
+            "Active Pipeline: Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +
+            "  -->  Output " + std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
             "  (" + pipeline_mode + ")";
         const std::string callout_body =
             "Memory budget: " + std::to_string(config_.graphics.direct_memory_gb) +
@@ -389,6 +405,33 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::EndTable();
     }
     ImGui::PopStyleVar();
+
+    {
+        std::string fps_warn;
+        std::string fps_file_detail;
+        if (HasFpsPatchFallback(&fps_warn)) {
+            ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+            rc::ui::DrawCalloutBanner(
+                "FrameratePatchWarningCallout",
+                "High-FPS Target Inactive (Capped to 60 FPS)",
+                fps_warn.c_str(),
+                UITheme::BgRedAlert(),
+                UITheme::ColorRed(),
+                UITheme::ColorRed());
+        } else if (CheckManagedPatchState("fps_target.toml", &fps_file_detail) != ManagedPatchState::Ready) {
+            ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+            const std::string body =
+                fps_file_detail + ". Target Framerate stops 90-240 FPS will clamp to 60 FPS until patches/fps_target.toml is restored.";
+            rc::ui::DrawCalloutBanner(
+                "FrameratePatchUnavailableCallout",
+                "High-FPS Targets (90-240 FPS) Unavailable",
+                body.c_str(),
+                UITheme::BgCardSub(),
+                UITheme::ColorOrange(),
+                UITheme::ColorOrange());
+        }
+    }
+
     rc::ui::EndSectionPanel();
 
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
@@ -419,6 +462,7 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::EndTable();
     }
     ImGui::PopStyleVar();
+
     rc::ui::EndSectionPanel();
 
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
@@ -625,6 +669,7 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::EndTable();
     }
     ImGui::PopStyleVar();
+
     rc::ui::EndSectionPanel();
 
     if (changed) {

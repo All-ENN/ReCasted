@@ -68,11 +68,13 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     RefreshTrophies();
     RefreshPatches();
     SeedDefaultPatchesIfFirstRun();
-    if (config_.graphics.use_binary_patches && active_patch_filenames_.count("fps_target.toml") > 0) {
+    if (config_.graphics.use_binary_patches &&
+        active_patch_filenames_.count("fps_target.toml") > 0 &&
+        CheckManagedPatchState("fps_target.toml") == ManagedPatchState::Ready) {
         config_.graphics.force_60fps = true;
         config_.graphics.disable_vblank = true;
         config_.graphics.fps_target = GetActiveFpsTarget();
-    } else {
+    } else if (config_.graphics.fps_target < 90) {
         config_.graphics.fps_target = config_.graphics.force_60fps ? 60 : 30;
     }
     RecomputeAutomaticMemory();
@@ -115,11 +117,18 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
 
     process_manager_.AppendLog(
         "[" + t + "] Profile: " + preset_desc +
-        " | Render " + std::to_string(res.render_w) + "x" + std::to_string(res.render_h) +
-        " -> Output " + std::to_string(res.output_w) + "x" + std::to_string(res.output_h) +
+        " | Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +
+        " -> Output " + std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
         (config_.graphics.fsr3 ? " (FSR 3.1.4)" : "") +
         " | Memory: " + std::to_string(config_.graphics.direct_memory_gb) + " GiB (Auto)."
     );
+    if (res.patch_fallback) {
+        process_manager_.AppendLog("[" + t + "] [WARNING] Display fallback active (" + res.fallback_reason + ") - running at 1920x1080.");
+    }
+    std::string fps_warn;
+    if (HasFpsPatchFallback(&fps_warn)) {
+        process_manager_.AppendLog("[" + t + "] [WARNING] " + fps_warn);
+    }
 }
 
 LauncherUI::~LauncherUI() {
@@ -555,7 +564,7 @@ void LauncherUI::RenderHeader(float width, float height) {
     // Subtle right-side build/status pill
     const ActiveResolutionInfo res = GetActiveResolutionInfo();
     const int active_fps = GetActiveFpsTarget();
-    std::string status_txt = std::to_string(res.output_w) + "x" + std::to_string(res.output_h) +
+    std::string status_txt = std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
                              "  |  " + std::to_string(active_fps) + " FPS" +
                              (config_.graphics.fsr3 ? "  |  FSR 3.1" : "");
     if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
@@ -702,16 +711,23 @@ bool LauncherUI::LaunchGame() {
         process_manager_.AppendLog("[" + t + "] [Manual Override] Custom command line active; launcher environment overrides bypassed.");
     } else {
         const ActiveResolutionInfo res = GetActiveResolutionInfo();
-        const bool is_native_render = (res.render_w == res.output_w && res.render_h == res.output_h);
+        const bool is_native_render = (res.effective_render_w == res.effective_output_w && res.effective_render_h == res.effective_output_h);
         const char* aa_tag = config_.graphics.fsr3
             ? " [FSR 3.1.4]"
             : (is_native_render ? " [Native TAA]" : " [Engine IGTI]");
         process_manager_.AppendLog(
-            "[" + t + "] [Display] Render " + std::to_string(res.render_w) + "x" + std::to_string(res.render_h) +
-            " -> Output " + std::to_string(res.output_w) + "x" + std::to_string(res.output_h) +
+            "[" + t + "] [Display] Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +
+            " -> Output " + std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
             (res.is_neo ? " (PS4 Pro / Neo)" : "") +
             aa_tag
         );
+        if (res.patch_fallback) {
+            process_manager_.AppendLog("[" + t + "] [Launcher Warning] Display fallback active (" + res.fallback_reason + ") - game will run at 1920x1080.");
+        }
+        std::string fps_warn;
+        if (HasFpsPatchFallback(&fps_warn)) {
+            process_manager_.AppendLog("[" + t + "] [Launcher Warning] " + fps_warn);
+        }
         process_manager_.AppendLog("[" + t + "] [Memory] Auto budget: " + std::to_string(config_.graphics.direct_memory_gb) + " GiB" +
                                    (config_.graphics.unlock_alloc_limits ? " (Allocation limits unlocked)" : " (Standard PS4 caps)"));
     }
@@ -845,14 +861,16 @@ void LauncherUI::SaveActivePatches() {
     af << "# ReCasted active patches list\n";
     af << "# Managed automatically by ReCasted Launcher\n";
     for (const auto& name : active_patch_filenames_) {
+        bool exists = false;
         bool locked = false;
         for (const auto& patch : loaded_patches_) {
             if (patch.filename == name) {
+                exists = true;
                 locked = patch.is_locked;
                 break;
             }
         }
-        if (!locked) {
+        if (exists && !locked) {
             af << name << "\n";
         }
     }
@@ -1021,6 +1039,7 @@ void LauncherUI::RefreshPatches() {
             if (auto meta = tbl["meta"].as_table()) {
                 if (auto t = (*meta)["title"].value<std::string>()) patch.title = *t;
                 if (auto a = (*meta)["author"].value<std::string>()) patch.author = *a;
+                if (auto v = (*meta)["version"].value<std::string>()) patch.version = *v;
                 if (auto d = (*meta)["description"].value<std::string>()) patch.description = *d;
                 else if (auto n = (*meta)["note"].value<std::string>()) patch.description = *n;
 

@@ -153,7 +153,7 @@ void LauncherUI::RenderPlayTab() {
     // 2. Active Profile Summary Strip + Target Game Bar
     const ActiveResolutionInfo res_info = GetActiveResolutionInfo();
     const int active_fps = GetActiveFpsTarget();
-    const bool is_native_render = (res_info.render_w == res_info.output_w && res_info.render_h == res_info.output_h);
+    const bool is_native_render = (res_info.effective_render_w == res_info.effective_output_w && res_info.effective_render_h == res_info.effective_output_h);
     const std::string aa_str = is_native_render
         ? (config_.graphics.fsr3 ? "FSR 3.1.4 Native AA" : "Native TAA")
         : (config_.graphics.fsr3 ? "FSR 3.1.4 Upscaling" : "Engine IGTI Upscaling");
@@ -163,12 +163,15 @@ void LauncherUI::RenderPlayTab() {
     } else if (config_.graphics.fps_limit == 0 && active_fps >= 60) {
         fps_str += " (Uncapped)";
     }
-    const std::string summary_str =
-        "Render: " + std::to_string(res_info.render_w) + "x" + std::to_string(res_info.render_h) +
-        " -> Output: " + std::to_string(res_info.output_w) + "x" + std::to_string(res_info.output_h) +
+    std::string summary_str =
+        "Render: " + std::to_string(res_info.effective_render_w) + "x" + std::to_string(res_info.effective_render_h) +
+        " -> Output: " + std::to_string(res_info.effective_output_w) + "x" + std::to_string(res_info.effective_output_h) +
         "  |  " + aa_str +
         "  |  " + fps_str +
         "  |  Memory: " + std::to_string(config_.graphics.direct_memory_gb) + " GiB (Auto)";
+    if (res_info.patch_fallback) {
+        summary_str += "  [Fallback]";
+    }
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgCardSub());
     ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
@@ -187,6 +190,27 @@ void LauncherUI::RenderPlayTab() {
     ImGui::PopStyleColor(2);
 
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    std::string fps_fallback_reason;
+    const bool fps_fallback = HasFpsPatchFallback(&fps_fallback_reason);
+    if (res_info.patch_fallback || fps_fallback) {
+        std::string warn_body;
+        if (res_info.patch_fallback) {
+            warn_body += "Display: " + res_info.fallback_reason + " (running at 1920x1080).";
+        }
+        if (fps_fallback) {
+            if (!warn_body.empty()) warn_body += "\n";
+            warn_body += "Framerate: " + fps_fallback_reason;
+        }
+        rc::ui::DrawCalloutBanner(
+            "PlayPatchWarningCallout",
+            "Active settings require missing, outdated, or disabled patches",
+            warn_body.c_str(),
+            UITheme::BgRedAlert(),
+            UITheme::ColorRed(),
+            UITheme::ColorRed());
+        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+    }
 
     // Target Game Quick Status Bar
     const GameIntegrityInfo game_info = CheckGameIntegrity(config_.game_path);

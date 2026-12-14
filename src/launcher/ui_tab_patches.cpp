@@ -113,6 +113,22 @@ void LauncherUI::RenderPatchesTab() {
 
     rc::ui::EndSectionPanel();
 
+    const auto builtin_issues = GetManagedPatchDiagnostics(false);
+    if (!builtin_issues.empty()) {
+        ImGui::Dummy(ImVec2(0, 10.0f * scale_));
+        std::string issue_text = "Some built-in patches required by Settings/Presets are missing or outdated in patches/:";
+        for (const auto& issue : builtin_issues) {
+            issue_text += "\n  - " + issue.detail + " -> affects " + issue.feature_label;
+        }
+        rc::ui::DrawCalloutBanner(
+            "BuiltInPatchesMissingCallout",
+            "Built-In System Patches Missing or Outdated",
+            issue_text.c_str(),
+            UITheme::BgRedAlert(),
+            UITheme::ColorRed(),
+            UITheme::ColorRed());
+    }
+
     ImGui::Dummy(ImVec2(0, 10.0f * scale_));
 
     // Evaluate dynamic locks before counting or rendering

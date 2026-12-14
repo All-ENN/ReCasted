@@ -46,6 +46,49 @@ const PatchCardInfo* FindPatchCard(const std::vector<PatchCardInfo>& patches, st
     return nullptr;
 }
 
+const PatchParam* FindPatchParam(const PatchCardInfo* patch, std::string_view param_name) {
+    if (!patch) return nullptr;
+    for (const auto& param : patch->params) {
+        if (param.name == param_name) {
+            return &param;
+        }
+    }
+    return nullptr;
+}
+
+bool IsVersionAtLeast(std::string_view version, int req_major, int req_minor, int req_patch) {
+    if (version.empty()) return false;
+    int parts[3] = {0, 0, 0};
+    size_t idx = 0;
+    size_t pos = 0;
+    while (idx < 3 && pos < version.size()) {
+        size_t dot = version.find('.', pos);
+        std::string_view seg = (dot == std::string_view::npos)
+            ? version.substr(pos)
+            : version.substr(pos, dot - pos);
+        if (seg.empty()) return false;
+        int v = 0;
+        const char* begin = seg.data();
+        const char* end = begin + seg.size();
+        auto [ptr, ec] = std::from_chars(begin, end, v);
+        if (ec != std::errc{} || v < 0) return false;
+        parts[idx++] = v;
+        if (dot == std::string_view::npos) break;
+        pos = dot + 1;
+    }
+    if (parts[0] != req_major) return parts[0] > req_major;
+    if (parts[1] != req_minor) return parts[1] > req_minor;
+    return parts[2] >= req_patch;
+}
+
+bool HasIncompatibleSetting(const PatchCardInfo* patch, std::string_view key) {
+    if (!patch) return false;
+    for (const auto& inc : patch->incompatible_settings) {
+        if (inc == key) return true;
+    }
+    return false;
+}
+
 bool HasPatchAvailable(const std::vector<PatchCardInfo>& patches,
                        const std::filesystem::path& app_dir,
                        std::string_view filename) {
@@ -92,9 +135,125 @@ bool LauncherUI::IsLauncherManagedPatch(std::string_view filename) {
            filename == kPatchFpsTarget;
 }
 
+ManagedPatchState LauncherUI::CheckManagedPatchState(std::string_view filename, std::string* out_detail) const {
+    auto set_detail = [out_detail](const std::string& msg) {
+        if (out_detail) *out_detail = msg;
+    };
+
+    const PatchCardInfo* patch = FindPatchCard(loaded_patches_, filename);
+    if (!patch) {
+        std::error_code ec;
+        const bool exists_on_disk = std::filesystem::exists(app_dir_ / "patches" / filename, ec);
+        if (exists_on_disk) {
+            set_detail("Failed to parse patches/" + std::string(filename));
+            return ManagedPatchState::Outdated;
+        }
+        set_detail("Missing patches/" + std::string(filename));
+        return ManagedPatchState::Missing;
+    }
+
+    if (filename == kPatchResolution) {
+        const bool has_params =
+            FindPatchParam(patch, "output_width") != nullptr &&
+            FindPatchParam(patch, "output_height") != nullptr &&
+            FindPatchParam(patch, "render_width") != nullptr &&
+            FindPatchParam(patch, "render_height") != nullptr;
+        if (!has_params || !IsVersionAtLeast(patch->version, 2, 0, 0)) {
+            set_detail("Outdated patches/resolution.toml (requires v2.0.0+ with output/render targets)");
+            return ManagedPatchState::Outdated;
+        }
+    } else if (filename == kPatchAspect16_10) {
+        if (!IsVersionAtLeast(patch->version, 2, 0, 0) || HasIncompatibleSetting(patch, kPatchResolution)) {
+            set_detail("Outdated patches/aspect_16_10.toml (requires v2.0.0+ compatible with resolution.toml)");
+            return ManagedPatchState::Outdated;
+        }
+    } else if (filename == kPatchUltrawide) {
+        if (!IsVersionAtLeast(patch->version, 2, 0, 0) || HasIncompatibleSetting(patch, kPatchResolution)) {
+            set_detail("Outdated patches/ultrawide.toml (requires v2.0.0+ compatible with resolution.toml)");
+            return ManagedPatchState::Outdated;
+        }
+    } else if (filename == kPatchFpsTarget) {
+        if (FindPatchParam(patch, "fps") == nullptr) {
+            set_detail("Outdated patches/fps_target.toml (missing 'fps' preset parameter)");
+            return ManagedPatchState::Outdated;
+        }
+    }
+
+    set_detail("");
+    return ManagedPatchState::Ready;
+}
+
+std::vector<ManagedPatchDiagnostic> LauncherUI::GetManagedPatchDiagnostics(bool only_required_by_active_config) const {
+    std::vector<ManagedPatchDiagnostic> issues;
+    auto check_one = [this, &issues](const char* filename, const char* feature_label) {
+        std::string detail;
+        ManagedPatchState st = CheckManagedPatchState(filename, &detail);
+        if (st != ManagedPatchState::Ready) {
+            issues.push_back({filename, feature_label, st, std::move(detail)});
+        }
+    };
+
+    if (!only_required_by_active_config) {
+        check_one(kPatchResolution, "Resolution & Upscale Targets (v2.0.0+)");
+        check_one(kPatchAspect16_10, "16:10 Aspect & Cutscene Fixes (v2.0.0+)");
+        check_one(kPatchUltrawide, "Ultrawide 21:9 / 32:9 (v2.0.0+)");
+        check_one(kPatchFpsTarget, "High-FPS Targets (90-240 FPS)");
+        return issues;
+    }
+
+    AspectMode aspect = AspectMode::Aspect16_9;
+    if (config_.graphics.aspect_ratio == "16:10") aspect = AspectMode::Aspect16_10;
+    else if (config_.graphics.aspect_ratio == "ultrawide") aspect = AspectMode::Ultrawide;
+
+    const bool is_neo = (config_.graphics.resolution_mode == "1440p_neo");
+    const int ow = (config_.graphics.internal_width > 0) ? config_.graphics.internal_width : 1920;
+    const int oh = (config_.graphics.internal_height > 0) ? config_.graphics.internal_height : 1080;
+    const int rw = (config_.graphics.render_width > 0) ? config_.graphics.render_width : ow;
+    const int rh = (config_.graphics.render_height > 0) ? config_.graphics.render_height : oh;
+    const bool needs_res_patch =
+        (!is_neo) &&
+        ((aspect != AspectMode::Aspect16_9) || (ow != 1920) || (oh != 1080) || (rw != ow) || (rh != oh));
+
+    if (needs_res_patch) {
+        check_one(kPatchResolution, "Custom Resolution / Upscaling");
+    }
+    if (aspect == AspectMode::Aspect16_10) {
+        check_one(kPatchAspect16_10, "16:10 Aspect Ratio");
+    } else if (aspect == AspectMode::Ultrawide) {
+        check_one(kPatchUltrawide, "Ultrawide (21:9 / 32:9)");
+    }
+    if (config_.graphics.fps_target >= 90) {
+        check_one(kPatchFpsTarget, "90-240 FPS Target");
+    }
+    return issues;
+}
+
+bool LauncherUI::HasFpsPatchFallback(std::string* out_reason) const {
+    if (config_.graphics.fps_target < 90) {
+        if (out_reason) out_reason->clear();
+        return false;
+    }
+    if (!config_.graphics.use_binary_patches) {
+        if (out_reason) {
+            *out_reason = "Game Patches switch is disabled; 90-240 FPS patch is inactive and framerate is capped at 60 FPS.";
+        }
+        return true;
+    }
+    std::string detail;
+    if (CheckManagedPatchState(kPatchFpsTarget, &detail) != ManagedPatchState::Ready) {
+        if (out_reason) {
+            *out_reason = detail + "; framerate is capped at 60 FPS.";
+        }
+        return true;
+    }
+    if (out_reason) out_reason->clear();
+    return false;
+}
+
 int LauncherUI::GetActiveFpsTarget() const {
     if (config_.graphics.use_binary_patches &&
-        active_patch_filenames_.count(kPatchFpsTarget) > 0) {
+        active_patch_filenames_.count(kPatchFpsTarget) > 0 &&
+        CheckManagedPatchState(kPatchFpsTarget) == ManagedPatchState::Ready) {
         const PatchCardInfo* fps_patch = FindPatchCard(loaded_patches_, kPatchFpsTarget);
         if (fps_patch) {
             for (const auto& param : fps_patch->params) {
@@ -120,6 +279,15 @@ void LauncherUI::ApplyFpsTarget(int target_fps, bool sync_fps_limit) {
         if (diff < best_diff) {
             best_diff = diff;
             snapped = kStops[i];
+        }
+    }
+
+    if (snapped >= 90) {
+        std::string detail;
+        if (CheckManagedPatchState(kPatchFpsTarget, &detail) != ManagedPatchState::Ready) {
+            process_manager_.AppendLog("[" + GetCurrentTimeString() + "] [Launcher Warning] Cannot enable " +
+                                       std::to_string(snapped) + " FPS: " + detail + ". Falling back to 60 FPS.");
+            snapped = 60;
         }
     }
 
@@ -169,7 +337,11 @@ void LauncherUI::SeedDefaultPatchesIfFirstRun() {
 
 bool LauncherUI::EnsurePatchActive(const std::string& filename, bool active) {
     bool changed = false;
+    const PatchCardInfo* loaded = FindPatchCard(loaded_patches_, filename);
     if (active) {
+        if (!loaded) {
+            return false;
+        }
         changed = active_patch_filenames_.insert(filename).second;
     } else {
         changed = (active_patch_filenames_.erase(filename) > 0);
@@ -278,23 +450,23 @@ ActiveResolutionInfo LauncherUI::GetActiveResolutionInfo() const {
     ActiveResolutionInfo info;
     auto is_patch_active = [this](const char* filename) {
         return config_.graphics.use_binary_patches &&
-               active_patch_filenames_.count(filename) > 0;
+               active_patch_filenames_.count(filename) > 0 &&
+               FindPatchCard(loaded_patches_, filename) != nullptr;
     };
 
-    if (is_patch_active(kPatchAspect16_10)) {
-        info.aspect = AspectMode::Aspect16_10;
-    } else if (is_patch_active(kPatchUltrawide)) {
-        info.aspect = AspectMode::Ultrawide;
-    } else if (config_.graphics.aspect_ratio == "16:10") {
+    if (config_.graphics.aspect_ratio == "16:10") {
         info.aspect = AspectMode::Aspect16_10;
     } else if (config_.graphics.aspect_ratio == "ultrawide") {
+        info.aspect = AspectMode::Ultrawide;
+    } else if (is_patch_active(kPatchAspect16_10)) {
+        info.aspect = AspectMode::Aspect16_10;
+    } else if (is_patch_active(kPatchUltrawide)) {
         info.aspect = AspectMode::Ultrawide;
     } else {
         info.aspect = AspectMode::Aspect16_9;
     }
 
     info.is_neo = (config_.graphics.resolution_mode == "1440p_neo");
-    info.uses_patch = is_patch_active(kPatchResolution);
     info.upscale_tier = config_.graphics.upscale_quality.empty()
         ? std::string("native")
         : config_.graphics.upscale_quality;
@@ -304,21 +476,83 @@ ActiveResolutionInfo LauncherUI::GetActiveResolutionInfo() const {
     const int fallback_rw = (config_.graphics.render_width > 0) ? config_.graphics.render_width : fallback_ow;
     const int fallback_rh = (config_.graphics.render_height > 0) ? config_.graphics.render_height : fallback_oh;
 
+    const bool res_needed =
+        (!info.is_neo) &&
+        ((info.aspect != AspectMode::Aspect16_9) ||
+         (fallback_ow != 1920) || (fallback_oh != 1080) ||
+         (fallback_rw != fallback_ow) || (fallback_rh != fallback_oh));
+
+    const bool res_patch_ready = (CheckManagedPatchState(kPatchResolution) == ManagedPatchState::Ready);
+    info.uses_patch = res_patch_ready && is_patch_active(kPatchResolution);
+
+    if (info.is_neo) {
+        info.output_w = 3840;
+        info.output_h = 2160;
+        info.render_w = 2560;
+        info.render_h = 1440;
+        info.effective_output_w = 3840;
+        info.effective_output_h = 2160;
+        info.effective_render_w = 2560;
+        info.effective_render_h = 1440;
+        return info;
+    }
+
     if (info.uses_patch) {
         info.output_w = ReadPatchIntParam(loaded_patches_, kPatchResolution, "output_width", fallback_ow);
         info.output_h = ReadPatchIntParam(loaded_patches_, kPatchResolution, "output_height", fallback_oh);
         info.render_w = ReadPatchIntParam(loaded_patches_, kPatchResolution, "render_width", fallback_rw);
         info.render_h = ReadPatchIntParam(loaded_patches_, kPatchResolution, "render_height", fallback_rh);
-    } else if (info.is_neo) {
-        info.output_w = 3840;
-        info.output_h = 2160;
-        info.render_w = 2560;
-        info.render_h = 1440;
     } else {
         info.output_w = fallback_ow;
         info.output_h = fallback_oh;
         info.render_w = fallback_rw;
         info.render_h = fallback_rh;
+    }
+
+    std::string reason;
+    if (res_needed) {
+        if (!config_.graphics.use_binary_patches) {
+            info.patch_fallback = true;
+            reason = "Game Patches switch is disabled";
+        } else {
+            std::string detail;
+            if (CheckManagedPatchState(kPatchResolution, &detail) != ManagedPatchState::Ready) {
+                info.patch_fallback = true;
+                reason = detail;
+            } else if (!info.uses_patch) {
+                info.patch_fallback = true;
+                reason = "patches/resolution.toml is not enabled in active.txt";
+            } else if (info.aspect == AspectMode::Aspect16_10) {
+                if (CheckManagedPatchState(kPatchAspect16_10, &detail) != ManagedPatchState::Ready) {
+                    info.patch_fallback = true;
+                    reason = detail;
+                } else if (!is_patch_active(kPatchAspect16_10)) {
+                    info.patch_fallback = true;
+                    reason = "patches/aspect_16_10.toml is not enabled in active.txt";
+                }
+            } else if (info.aspect == AspectMode::Ultrawide) {
+                if (CheckManagedPatchState(kPatchUltrawide, &detail) != ManagedPatchState::Ready) {
+                    info.patch_fallback = true;
+                    reason = detail;
+                } else if (!is_patch_active(kPatchUltrawide)) {
+                    info.patch_fallback = true;
+                    reason = "patches/ultrawide.toml is not enabled in active.txt";
+                }
+            }
+        }
+    }
+
+    if (info.patch_fallback) {
+        info.fallback_reason = std::move(reason);
+        info.effective_output_w = 1920;
+        info.effective_output_h = 1080;
+        info.effective_render_w = 1920;
+        info.effective_render_h = 1080;
+    } else {
+        info.effective_output_w = info.output_w;
+        info.effective_output_h = info.output_h;
+        info.effective_render_w = info.render_w;
+        info.effective_render_h = info.render_h;
     }
 
     return info;
@@ -435,6 +669,9 @@ std::string LauncherUI::DetectSmartPreset() const {
     const bool a16_10_active = active_patch_filenames_.count(kPatchAspect16_10) > 0;
     const bool uw_active = active_patch_filenames_.count(kPatchUltrawide) > 0;
     const ActiveResolutionInfo res = GetActiveResolutionInfo();
+    if (res.patch_fallback || HasFpsPatchFallback()) {
+        return "";
+    }
 
     if (base == "deck_800p") {
         if (!a16_10_active || !res_active || uw_active) return "";

@@ -42,9 +42,28 @@ struct ActiveResolutionInfo {
     int output_h{1080};
     int render_w{1920};
     int render_h{1080};
+    int effective_output_w{1920};
+    int effective_output_h{1080};
+    int effective_render_w{1920};
+    int effective_render_h{1080};
     bool is_neo{false};
     bool uses_patch{false};
+    bool patch_fallback{false};
+    std::string fallback_reason;
     std::string upscale_tier{"native"};
+};
+
+enum class ManagedPatchState {
+    Ready,
+    Missing,
+    Outdated
+};
+
+struct ManagedPatchDiagnostic {
+    std::string filename;
+    std::string feature_label;
+    ManagedPatchState state{ManagedPatchState::Ready};
+    std::string detail;
 };
 
 struct PatchParamOption {
@@ -68,6 +87,7 @@ struct PatchCardInfo {
     std::string filename;
     std::string title;
     std::string author;
+    std::string version;
     std::string description;
     std::vector<std::string> requires_settings;
     std::vector<std::string> incompatible_settings;
@@ -205,6 +225,9 @@ private:
 
     // Patches helpers
     static bool IsLauncherManagedPatch(std::string_view filename);
+    ManagedPatchState CheckManagedPatchState(std::string_view filename, std::string* out_detail = nullptr) const;
+    std::vector<ManagedPatchDiagnostic> GetManagedPatchDiagnostics(bool only_required_by_active_config) const;
+    bool HasFpsPatchFallback(std::string* out_reason = nullptr) const;
     int GetActiveFpsTarget() const;
     void ApplyFpsTarget(int target_fps, bool sync_fps_limit = true);
     void RefreshPatches();
