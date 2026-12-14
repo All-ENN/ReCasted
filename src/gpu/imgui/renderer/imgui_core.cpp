@@ -14,6 +14,7 @@
 #include "common/embedded_font.h"
 #include "imgui/imgui_layer.h"
 #include "imgui_core.h"
+#include "common/imgui_font_fallback.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_vulkan.h"
 #include "imgui_internal.h"
@@ -82,14 +83,14 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
     font_cfg.OversampleV = 1;
     io.Fonts->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
 
-    const ImWchar* ranges = io.Fonts->GetGlyphRangesCyrillic();
     io.FontDefault = io.Fonts->AddFontFromMemoryCompressedTTF(
         roboto_medium_compressed_data,
         roboto_medium_compressed_size,
         28.0f,
         &font_cfg,
-        ranges
+        nullptr
     );
+    rc::ui::MergeSystemFallbackFonts(io, 28.0f, false);
 
     // Let the atlas size grow to the largest image the device can create,
     // floored to the power of two the packer requires.

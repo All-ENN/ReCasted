@@ -22,6 +22,7 @@ using nlohmann::json;
 
 const std::vector<LanguageEntry>& GetSupportedLanguages() {
     static const std::vector<LanguageEntry> langs = {
+        { 0,  "Japanese (0)",               "Japanese (\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E)" },
         { 1,  "English (US) (1)",           "English (United States)" },
         { 2,  "French (2)",                 "French (Fran\xC3\xA7\x61is)" },
         { 3,  "Spanish (3)",                "Spanish (Espa\xC3\xB1ol)" },
@@ -30,6 +31,9 @@ const std::vector<LanguageEntry>& GetSupportedLanguages() {
         { 6,  "Dutch (6)",                  "Dutch (Nederlands)" },
         { 7,  "Portuguese (7)",             "Portuguese (Portugu\xC3\xAA\x73)" },
         { 8,  "Russian (8)",                "Russian (\xD0\xA0\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9)" },
+        { 9,  "Korean (9)",                 "Korean (\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4)" },
+        { 10, "Chinese (Traditional) (10)", "Chinese (Traditional / \xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87)" },
+        { 11, "Chinese (Simplified) (11)",  "Chinese (Simplified / \xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87)" },
         { 12, "Finnish (12)",               "Finnish (Suomi)" },
         { 13, "Swedish (13)",               "Swedish (Svenska)" },
         { 14, "Danish (14)",                "Danish (Dansk)" },
@@ -390,10 +394,13 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             cfg.language = j["language"].get<int>();
         }
 
-        // Migrate legacy v0.1 custom language IDs to PS4 SCE IDs
-        if (cfg.language == 9)  cfg.language = 16; // Polish
-        if (cfg.language == 10) cfg.language = 7;  // Portuguese
-        if (cfg.language == 11) cfg.language = 19; // Turkish
+        // Migrate legacy v0.1 custom language IDs to PS4 SCE IDs (only for v1 configs;
+        // v2+ already uses official SCE IDs 9=Korean, 10=Trad Chinese, 11=Simp Chinese).
+        if (cfg.version < 2) {
+            if (cfg.language == 9)  cfg.language = 16; // Polish
+            if (cfg.language == 10) cfg.language = 7;  // Portuguese
+            if (cfg.language == 11) cfg.language = 19; // Turkish
+        }
 
         if (j.contains("user_dir")) {
             cfg.user_dir = j["user_dir"].get<std::string>();

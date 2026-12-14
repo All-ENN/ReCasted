@@ -1,5 +1,6 @@
 #include "ui_theme.h"
 #include "embedded_font.h"
+#include "common/imgui_font_fallback.h"
 
 namespace rc {
 
@@ -17,16 +18,15 @@ void UITheme::LoadFonts(ImGuiIO& io, float scale) {
     config.OversampleV = 2;
     config.PixelSnapH = true;
 
-    const ImWchar* ranges = io.Fonts->GetGlyphRangesCyrillic();
-
     // Regular font (crisp, readable on Steam Deck, Desktop and high-DPI 4K displays)
     LauncherFonts::Regular = io.Fonts->AddFontFromMemoryCompressedTTF(
         roboto_medium_compressed_data,
         roboto_medium_compressed_size,
         18.0f * scale,
         &config,
-        ranges
+        nullptr
     );
+    rc::ui::MergeSystemFallbackFonts(io, 18.0f * scale, true);
 
     // Title (distinct brand "ReCasted")
     LauncherFonts::Title = io.Fonts->AddFontFromMemoryCompressedTTF(
@@ -34,8 +34,9 @@ void UITheme::LoadFonts(ImGuiIO& io, float scale) {
         roboto_medium_compressed_size,
         28.0f * scale,
         &config,
-        ranges
+        nullptr
     );
+    rc::ui::MergeSystemFallbackFonts(io, 28.0f * scale, true);
 
     // Button (for LAUNCH GAME and primary action buttons)
     LauncherFonts::Button = io.Fonts->AddFontFromMemoryCompressedTTF(
@@ -43,8 +44,9 @@ void UITheme::LoadFonts(ImGuiIO& io, float scale) {
         roboto_medium_compressed_size,
         20.0f * scale,
         &config,
-        ranges
+        nullptr
     );
+    rc::ui::MergeSystemFallbackFonts(io, 20.0f * scale, true);
 
     // Small / Subtext / Log / Tables (clear, legible subtext)
     LauncherFonts::Small = io.Fonts->AddFontFromMemoryCompressedTTF(
@@ -52,8 +54,9 @@ void UITheme::LoadFonts(ImGuiIO& io, float scale) {
         roboto_medium_compressed_size,
         14.5f * scale,
         &config,
-        ranges
+        nullptr
     );
+    rc::ui::MergeSystemFallbackFonts(io, 14.5f * scale, true);
 
     // Default font for all standard ImGui widgets
     io.FontDefault = LauncherFonts::Regular;
