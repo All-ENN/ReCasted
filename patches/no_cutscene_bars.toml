@@ -1,8 +1,8 @@
 [meta]
 title = "Disable Cutscene Black Bars"
 author = "ALR Labs"
-description = "Removes horizontal cinema black bars in real-time cutscenes and scripted letterboxed gameplay moments across all aspect ratios (16:9, 16:10, 21:9/32:9), while preserving full target resolution instead of downgrading to 1920x800."
-version = "1.0.0"
+description = "Removes horizontal cinema black bars in real-time cutscenes, scripted letterboxed gameplay moments, and Scaleform flyby overlays across all aspect ratios (16:9, 16:10, 21:9/32:9), while preserving full target resolution instead of downgrading to 1920x800."
+version = "1.1.0"
 builds = ["CUSA01073", "CUSA01047"]
 
 [[patch]]
@@ -28,3 +28,15 @@ pattern = "49 89 07 80 39 00 0F 84 99 00 00 00 48 8D 05 ?? ?? ?? ?? 4C 8B B8 70 
 offset = 6
 expect = "0F 84 99 00 00 00"
 write = "E9 9A 00 00 00 90"
+
+[[patch]]
+name = "scaleform_letterbox_disable"
+# Matches the Scaleform Overlay ShowLetterbox wrapper (FUN_027d1a50, at 0x027d1a50..0x027d1a8f).
+# Replaces the function prologue 'PUSH RBP; MOV RBP, RSP' (55 48 89 E5) with 'RET; NOP; NOP; NOP' (C3 90 90 90).
+# Prevents Overlay.gfx ("ShowLetterbox") from drawing 16:9 letterbox bars during scripted flybys,
+# idle camera pans (UseLetterboxAction, FUN_01531f50), and pause/map unpause restores, which
+# otherwise render as centered 16:9 stubs on 21:9/32:9 or leave top/bottom gaps on 16:10.
+pattern = "55 48 89 E5 53 48 83 EC 78 48 8B 1D ?? ?? ?? ?? C5 F2 5A C9 C5 FA 5A C0 C5 E9 76 D2 48 8D 35 ?? ?? ?? ?? 48 8D 55 90 B9 02 00 00 00 45 31 C0 45 31 C9 48 8B 03 48 89 45 F0 C6 87 E8 00 00 00 01"
+offset = 0
+expect = "55 48 89 E5"
+write = "C3 90 90 90"
