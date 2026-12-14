@@ -42,6 +42,8 @@ std::vector<OutputResOption> GetOutputOptionsForAspect(AspectMode aspect) {
         default:
             return {
                 {1280, 720,  "1280x720 (720p)"},
+                {1360, 768,  "1360x768 (768p)"},
+                {1600, 900,  "1600x900 (900p)"},
                 {1920, 1080, "1920x1080 (1080p)"},
                 {2560, 1440, "2560x1440 (1440p)"},
                 {3840, 2160, "3840x2160 (4K)"}

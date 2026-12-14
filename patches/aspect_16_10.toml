@@ -30,41 +30,13 @@ write = "EB 50"
 # match 16:10 without extra hooks.
 
 # ==============================================================================
-# Bink Cutscene Proportional Fit & Letterboxing (16:10, including < 1080p)
-# By default, Luna Engine Bink renderer FUN_026f7a10 (opcode 0x5d) skips scaling
-# whenever screen_w <= 1920 (cropping 1080p videos on 1280x800) and draws 16:9
-# videos top-aligned with only a bottom bar at 1920x1200.
-#
-# These rules:
-# 1. Scale video by min(screen_w / video_w, screen_h / video_h) for ALL widths
-#    (e.g., 1280x800 plays 1920x1080 videos at 1280x720; 1920x1200 at 1920x1080)
-# 2. Center video at ((screen_w - new_w) * 0.5f, (screen_h - new_h) * 0.5f)
-# 3. For opaque cutscenes (alpha_plane == NULL && alpha >= 0.999), draw black
-#    letterbox bars at the top (0, 0, sw, y) and bottom (0, y+h, sw, sh) when y > 0
+# Bink Cutscene Letterboxing (16:10)
+# Proportional scaling & centering (bink_scale_slot1_*) lives in resolution.toml
+# (required by this preset).
+# These rules draw black letterbox bars at the top (0, 0, sw, y) and bottom
+# (0, y+h, sw, sh) whenever y > 0 on opaque cutscenes (alpha_plane == NULL &&
+# alpha >= 0.999).
 # ==============================================================================
-
-[[patch]]
-name = "bink_scale_slot1_tail"
-# address = 0x026f7c04 (Ghidra VA; FUN_026f7a10, store dimensions + draw_helper)
-pattern = "89 83 E0 01 00 00 C4 C1 7A 10 0F C4 C1 7A 10 57 04 41 83 7F 14 00 48 8B 41 10"
-offset = 89
-expect = "C5 FA 59 C9 C5 FA 59 D2 C5 FA 59 E4 C5 FA 59 DB C5 FA 11 4D A8 C5 FA 11 55 A4 C5 FA 11 65 A0 C5 FA 11 5D AC EB 20 66 66 66 2E 0F 1F 84 00 00 00 00 00 C5 FA 11 65 A0 C5 FA 11 5D AC C5 FA 11 55 A4 C5 FA 11 4D A8"
-write  = "C5 F8 28 E0 C5 F9 70 F6 B1 C5 F8 13 75 A4 C5 FA 11 65 A0 C5 FA 16 E4 C5 FA 11 65 AC EB 1D C5 D8 57 E4 C5 D0 57 ED B8 00 00 80 3F C5 F9 6E F0 C5 F8 28 FE 48 89 DF E9 B7 4E FF FF 90 90 90 90 90 90 90 90 90 90 90"
-
-[[patch]]
-name = "bink_scale_slot1_rel32"
-# address = 0x026f7c00 (Ghidra VA; FUN_026f7a10, replaces RIP-rel 1/1920 constant offset)
-pattern = "89 83 E0 01 00 00 C4 C1 7A 10 0F C4 C1 7A 10 57 04 41 83 7F 14 00 48 8B 41 10"
-offset = 85
-write  = "C1 7A 7E 37"
-
-[[patch]]
-name = "bink_scale_slot1_head"
-# address = 0x026f7bab (Ghidra VA; FUN_026f7a10, computes scale = min(sw/vw, sh/vh), x, y)
-pattern = "89 83 E0 01 00 00 C4 C1 7A 10 0F C4 C1 7A 10 57 04 41 83 7F 14 00 48 8B 41 10"
-offset = 6
-expect = "C4 C1 7A 10 0F C4 C1 7A 10 57 04 41 83 7F 14 00 48 8B 41 10 C5 F8 57 C0 C5 FA 2A C0 74 17 C4 C1 7A 10 67 08 C4 C1 7A 10 5F 0C EB 18 66 0F 1F 84 00 00 00 00 00 48 89 C1 C5 F8 28 E0 48 C1 E9 20 C5 FA 2A D9 3D 81 07 00 00 7C 3A C5 FA 59 05"
-write  = "C5 FA 7E 41 10 C5 F8 5B C0 C5 F8 13 45 90 41 83 7F 14 00 74 39 C4 C1 7A 7E 67 08 C5 F8 5E D4 C5 FA 16 DA C5 EA 5D D3 C5 FA 12 D2 C5 D8 59 E2 C5 F8 5C F4 C5 E8 57 D2 C5 C8 5F F2 B8 00 00 00 3F C5 F9 6E D0 C5 FA 12 D2 C5 C8 59 F2 EB 09 C4"
 
 [[patch]]
 name = "bink_letterbox_check_tail"
