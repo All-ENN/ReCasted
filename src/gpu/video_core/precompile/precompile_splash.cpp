@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 ReCasted Contributors
+// SPDX-FileCopyrightText: Copyright 2026 ReCasted Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "video_core/precompile/precompile_splash.h"

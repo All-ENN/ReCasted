@@ -1,3 +1,4 @@
+#pragma code_page(65001)
 #include <winver.h>
 
 1 24 "rc_prepare.manifest"
@@ -15,11 +16,11 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName",      "ReCasted Project"
+            VALUE "CompanyName",      "ALR Labs"
             VALUE "FileDescription",  "ReCasted Game Boot Image Builder"
             VALUE "FileVersion",      "1.0.0.0"
             VALUE "InternalName",     "rc_prepare"
-            VALUE "LegalCopyright",   "ReCasted Contributors"
+            VALUE "LegalCopyright",   "Copyright (C) 2025-2026 ALR Labs"
             VALUE "OriginalFilename", "rc_prepare.exe"
             VALUE "ProductName",      "ReCasted"
             VALUE "ProductVersion",   "1.0.0.0"

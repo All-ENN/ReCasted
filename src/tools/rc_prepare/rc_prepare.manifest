@@ -3,7 +3,7 @@
   <assemblyIdentity
       version="1.0.0.0"
       processorArchitecture="amd64"
-      name="ReCasted.rc_prepare"
+      name="ALRLabs.ReCasted.rc_prepare"
       type="win32"/>
   <description>ReCasted Game Boot Image Builder</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -21,4 +21,10 @@
       <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
     </application>
   </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
 </assembly>

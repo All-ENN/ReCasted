@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 ReCasted Contributors
+// SPDX-FileCopyrightText: Copyright 2026 ReCasted Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Generated 64x64 antialiased open-nut glyph mask matching resources/icons/*.svg.
 #pragma once

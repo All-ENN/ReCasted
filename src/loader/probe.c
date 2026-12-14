@@ -898,6 +898,8 @@ int main(int argc, char **argv) {
         freopen("CONOUT$", "w", stderr);
         freopen("CONIN$", "r", stdin);
     }
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
     timeBeginPeriod(1);
     atexit(cleanup_timer);
     ULONG_PTR stack_low = 0, stack_high = 0;

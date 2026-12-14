@@ -79,8 +79,10 @@ for s in "$ROOT"/src/runtime/rcps4_resolve.cpp "$ROOT"/src/runtime/imports.cpp \
          "$ROOT"/src/runtime/runtime_exit_menu.cpp \
          "$ROOT"/src/loader/patch_engine.cpp; do cxxob "$s"; done
 
-if [[ ! "$BUILD_TMP/objs/runtime_icon.o" -nt "$ROOT/resources/icons/runtime.rc" || ! "$BUILD_TMP/objs/runtime_icon.o" -nt "$ROOT/resources/icons/recasted-runtime.ico" ]]; then
-    $WINDRES -I"$ROOT/resources/icons" "$ROOT/resources/icons/runtime.rc" -O coff -o "$BUILD_TMP/objs/runtime_icon.o"
+if [[ ! "$BUILD_TMP/objs/runtime_icon.o" -nt "$ROOT/resources/icons/runtime.rc" || \
+      ! "$BUILD_TMP/objs/runtime_icon.o" -nt "$ROOT/resources/icons/runtime.manifest" || \
+      ! "$BUILD_TMP/objs/runtime_icon.o" -nt "$ROOT/resources/icons/recasted-runtime.ico" ]]; then
+    $WINDRES -c 65001 -I"$ROOT/resources/icons" "$ROOT/resources/icons/runtime.rc" -O coff -o "$BUILD_TMP/objs/runtime_icon.o"
 fi
 
 echo "== Linking rcps4-probe.exe =="

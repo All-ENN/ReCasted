@@ -35,6 +35,10 @@ set(LAUNCHER_SOURCES
 
 add_executable(recasted-launcher ${LAUNCHER_SOURCES})
 
+target_link_options(recasted-launcher PRIVATE
+    $<$<NOT:$<CONFIG:Debug>>:-s>
+)
+
 target_include_directories(recasted-launcher PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${ROOT_DIR}/src
@@ -46,6 +50,9 @@ target_include_directories(recasted-launcher PRIVATE
 if (WIN32)
     target_sources(recasted-launcher PRIVATE
         "${ROOT_DIR}/resources/icons/launcher.rc"
+    )
+    set_source_files_properties("${ROOT_DIR}/resources/icons/launcher.rc" PROPERTIES
+        OBJECT_DEPENDS "${ROOT_DIR}/resources/icons/launcher.manifest;${ROOT_DIR}/resources/icons/recasted-launcher.ico"
     )
     set_target_properties(recasted-launcher PROPERTIES
         WIN32_EXECUTABLE TRUE
