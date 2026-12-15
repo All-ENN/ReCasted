@@ -1,8 +1,8 @@
 [meta]
 title = "Ultrawide (21:9 / 32:9)"
 author = "ALR Labs"
-description = "Adds 21:9 / 32:9 ultrawide support (pillarbox/aspect-clamp bypass, Hor+ camera projection and aim rays, and proportional Bink cutscene centering). Pairs with Resolution & Upscale Targets."
-version = "2.0.0"
+description = "Adds 21:9 / 32:9 ultrawide support (pillarbox/aspect-clamp bypass, Hor+ camera projection, aim rays, LOD/cull distance scaling, and proportional Bink cutscene centering). Pairs with Resolution & Upscale Targets."
+version = "2.1.0"
 builds = ["CUSA01073", "CUSA01047"]
 requires = ["resolution.toml"]
 incompatible = ["aspect_16_10.toml", "neo_mode"]
@@ -141,6 +141,27 @@ pattern = "48 8D 05 ?? ?? ?? ?? C4 C1 7A 59 1F C5 F8 10 C5 FA 5E CC C5"
 offset = 7
 expect = "C4 C1 7A 59 1F C5 F8 10"
 write  = "EB D2 C5 F8 2E E3 73 0A"
+
+[[patch]]
+name = "hor_plus_fov_lod_cull_scale"
+# address = 0x0270694c (Ghidra VA; FUN_02706930)
+# Engine computes view+0x13e0 = tan(36 deg) / tan(hfov/2) and uses it as a multiplier
+# for all LOD thresholds and draw/cull distances. Under Hor+ ultrawide (aspect > 16:9),
+# hfov widens, halving LOD and cull distances at 32:9.
+# Replace tan(hfov/2) with tan_v * min(16/9, aspect), preserving zoom scaling and <=16:9.
+pattern = "F6 83 FC 03 00 00 02 75 17 C5 FA 10 83 D8 03 00 00 C5 FA 59 05 ?? ?? ?? ?? E8 ?? ?? ?? ?? EB 08 C5 FA 10 05 ?? ?? ?? ?? C5 FA 10 0D"
+offset = 0
+expect = "F6 83 FC 03 00 00 02 75 17 C5 FA 10 83 D8 03 00 00"
+write  = "F6 83 FC 03 00 00 02 B8 00 00 80 3F C5 F9 6E C0 75 16 B8 39 8E E3 3F C5 F9 6E C8 C5 F2 5D 8B E4 03 00 00 E8 42 02 00 00"
+
+[[patch]]
+name = "hor_plus_fov_lod_cull_scale_cave"
+# address = 0x02706bb6 (10-byte alignment cave at end of FUN_02706930; +0x242 from call site)
+# vmulss xmm0, xmm1, [rbx+0x3ec] ; ret
+pattern = "C5 FA 11 83 FC 13 00 00 49 8B 06 48 3B 45 E8 75 09 48 83 C4 20 5B 41 5E 5D C3 E8 ?? ?? ?? ?? 90 90 90 90 90 90 90 90 90 90"
+offset = 31
+expect = "90 90 90 90 90 90 90 90 90 90"
+write  = "C5 F2 59 83 EC 03 00 00 C3"
 
 # ==============================================================================
 # Bink Cutscene Pillarboxing (21:9 / 32:9)
