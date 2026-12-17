@@ -499,24 +499,26 @@ static void patch_sse4a(unsigned char *image, size_t size, Segment *segments, ui
 static void patch_red_zones(unsigned char *image, size_t size,
                             const Segment *segments, uint64_t ns,
                             unsigned char *tramp_buf, size_t tramp_cap) {
-    int enabled = 0;
+    RcRedZoneMode mode = RC_REDZONE_OFF;
     const char *env = getenv("RC_RED_ZONE");
     if (env) {
-        if (!strcmp(env, "0")) enabled = 0;
-        else if (!strcmp(env, "1")) enabled = 1;
+        if (!strcmp(env, "0") || !strcmp(env, "off")) mode = RC_REDZONE_OFF;
+        else if (!strcmp(env, "1") || !strcmp(env, "frame")) mode = RC_REDZONE_FRAME;
+        else if (!strcmp(env, "legacy")) mode = RC_REDZONE_LEGACY;
     }
-    if (!enabled) {
-        printf("Red zone protection: disabled (default, set RC_RED_ZONE=1 for Intel 11th+ Gen stability).\n");
+    if (mode == RC_REDZONE_OFF) {
+        printf("Red zone protection: disabled (default, set RC_RED_ZONE=1 for Intel 11th+ Gen stability; RC_RED_ZONE=legacy for fallback-only).\n");
         return;
     }
 
+    const char *mode_name = mode == RC_REDZONE_FRAME ? "frame+fallback" : "legacy";
     for (uint64_t s = 0; s < ns; ++s) {
         if (segments[s].flags & 1) {
             uint64_t seg_addr = segments[s].address;
             uint64_t seg_size = segments[s].size;
-            printf("Red zone protection: analyzing executable segment +0x%llx (size: 0x%llx)...\n",
-                   (unsigned long long)seg_addr, (unsigned long long)seg_size);
-            if (!aot_patch_redzone(image, size, seg_addr, seg_size, tramp_buf, tramp_cap)) {
+            printf("Red zone protection (%s): analyzing executable segment +0x%llx (size: 0x%llx)...\n",
+                   mode_name, (unsigned long long)seg_addr, (unsigned long long)seg_size);
+            if (!aot_patch_redzone_mode(image, size, seg_addr, seg_size, tramp_buf, tramp_cap, mode)) {
                 fprintf(stderr, "Red zone protection: AOT analysis failed for segment +0x%llx\n",
                         (unsigned long long)seg_addr);
             }

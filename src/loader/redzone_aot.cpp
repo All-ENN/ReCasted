@@ -24,7 +24,11 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <atomic>
+#include <chrono>
 
+#if defined(_WIN32) || defined(RC_REDZONE_HOST_TEST)
 #ifdef _WIN32
 #ifndef ZYDIS_STATIC_BUILD
 #define ZYDIS_STATIC_BUILD
@@ -33,6 +37,7 @@
 #define ZYCORE_STATIC_BUILD
 #endif
 #include <windows.h>
+#endif
 #include <Zydis/Zydis.h>
 #include <fmt/format.h>
 #include "gpu/shim/xbyak/xbyak.h"
@@ -65,8 +70,11 @@ struct Decoder {
     Decoder() {
         ZydisDecoderInit(&m_decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     }
+    const ZydisDecoder* raw() const {
+        return &m_decoder;
+    }
     ZyanStatus decodeInstruction(ZydisDecodedInstruction& inst, ZydisDecodedOperand* operands,
-                                 const void* data, u64 size = 15) {
+                                 const void* data, u64 size = 15) const {
         return ZydisDecoderDecodeFull(&m_decoder, data, size, &inst, operands);
     }
 };
@@ -293,6 +301,7 @@ struct RedZonePatchResult {
     u64 function_count{};
     u64 instruction_count{};
     u64 red_zone_function_count{};
+    u64 frame_transformed_function_count{};
     u64 memory_instruction_count{};
     u64 short_memory_instruction_count{};
     u64 patched_memory_instruction_count{};
@@ -311,6 +320,7 @@ struct RedZonePatchResult {
         function_count += other.function_count;
         instruction_count += other.instruction_count;
         red_zone_function_count += other.red_zone_function_count;
+        frame_transformed_function_count += other.frame_transformed_function_count;
         memory_instruction_count += other.memory_instruction_count;
         short_memory_instruction_count += other.short_memory_instruction_count;
         patched_memory_instruction_count += other.patched_memory_instruction_count;
@@ -435,17 +445,86 @@ struct DecodedCodeInstruction {
 };
 
 struct DecodedFunction {
-    std::map<uintptr_t, DecodedCodeInstruction> instructions;
-    std::set<uintptr_t> branch_targets;
+    static constexpr size_t npos = std::numeric_limits<size_t>::max();
+
+    uintptr_t start{};
+    uintptr_t end{};
+    std::vector<DecodedCodeInstruction> instructions;
+    std::vector<uintptr_t> branch_targets;
+    std::vector<std::pair<uintptr_t, std::vector<uintptr_t>>> resolved_jump_tables;
     bool uses_red_zone{};
     bool has_indirect_branch{};
     bool requires_conservative_red_zone_tracking{};
+
+    void SortInstructions() {
+        std::sort(instructions.begin(), instructions.end(),
+                  [](const DecodedCodeInstruction& a, const DecodedCodeInstruction& b) {
+                      return a.address < b.address;
+                  });
+    }
+
+    void SortAndUniqueBranchTargets() {
+        std::sort(branch_targets.begin(), branch_targets.end());
+        branch_targets.erase(std::unique(branch_targets.begin(), branch_targets.end()),
+                             branch_targets.end());
+    }
+
+    size_t LowerBoundInstruction(uintptr_t addr) const {
+        const auto it = std::lower_bound(
+            instructions.begin(), instructions.end(), addr,
+            [](const DecodedCodeInstruction& inst, uintptr_t value) {
+                return inst.address < value;
+            });
+        if (it == instructions.end() || it->address != addr) {
+            return npos;
+        }
+        return static_cast<size_t>(std::distance(instructions.begin(), it));
+    }
+
+    const DecodedCodeInstruction* FindInstruction(uintptr_t addr) const {
+        const size_t idx = LowerBoundInstruction(addr);
+        return idx != npos ? &instructions[idx] : nullptr;
+    }
+
+    DecodedCodeInstruction* FindInstructionMut(uintptr_t addr) {
+        const size_t idx = LowerBoundInstruction(addr);
+        return idx != npos ? &instructions[idx] : nullptr;
+    }
+
+    bool HasBranchTarget(uintptr_t addr) const {
+        return std::binary_search(branch_targets.begin(), branch_targets.end(), addr);
+    }
+
+    const std::vector<uintptr_t>* FindJumpTableTargets(uintptr_t branch_addr) const {
+        for (const auto& [addr, targets] : resolved_jump_tables) {
+            if (addr == branch_addr) {
+                return &targets;
+            }
+        }
+        return nullptr;
+    }
 };
 
 struct InstructionRewrite {
     const PatchInfo* cpu_patch{};
     bool protect_red_zone{};
     bool protected_indirect_call{};
+    bool protected_indirect_jump{};
+};
+
+struct WorkerWorkspace {
+    ZydisDecoder decoder{};
+    ZydisDecoderContext ctx{};
+    std::vector<u8> visited_buf;
+    std::unordered_set<uintptr_t> visited_set;
+    std::vector<uintptr_t> blocks;
+    std::vector<uintptr_t> indirect_branches;
+    std::vector<uintptr_t> resolved_indirect_branches;
+    std::vector<RedZoneMask> live_in;
+
+    WorkerWorkspace() {
+        ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    }
 };
 
 bool IsStackPointerRegister(ZydisRegister reg) {
@@ -477,14 +556,15 @@ uintptr_t GetRelativeTarget(const DecodedCodeInstruction& decoded) {
     return 0;
 }
 
-DecodedCodeInstruction DecodeCodeInstruction(uintptr_t address, uintptr_t end) {
-    DecodedCodeInstruction decoded{.address = address};
-    const auto status = Common::Decoder::Instance()->decodeInstruction(
-        decoded.instruction, decoded.operands.data(), reinterpret_cast<void*>(address),
-        end - address);
+bool DecodeCodeInstructionFromBytes(const ZydisDecoder* decoder, const void* bytes,
+                                  size_t max_bytes, uintptr_t address,
+                                  DecodedCodeInstruction& decoded) {
+    decoded = DecodedCodeInstruction{.address = address};
+    const auto status = ZydisDecoderDecodeFull(decoder, bytes, max_bytes, &decoded.instruction,
+                                               decoded.operands.data());
     if (!ZYAN_SUCCESS(status)) {
         decoded.instruction.length = 0;
-        return decoded;
+        return false;
     }
 
     for (u8 index = 0; index < decoded.instruction.operand_count; ++index) {
@@ -584,7 +664,113 @@ DecodedCodeInstruction DecodeCodeInstruction(uintptr_t address, uintptr_t end) {
             }
         }
     }
+    return true;
+}
+
+DecodedCodeInstruction DecodeCodeInstruction(uintptr_t address, uintptr_t end,
+                                             const ZydisDecoder* decoder = Common::Decoder::Instance()->raw()) {
+    DecodedCodeInstruction decoded{};
+    DecodeCodeInstructionFromBytes(decoder, reinterpret_cast<const void*>(address), end - address,
+                                 address, decoded);
     return decoded;
+}
+
+/// Fast CFG scan using ZydisDecoderDecodeInstruction (no operand expansion).
+/// Returns true if the function must undergo full operand decoding (potential red-zone operand
+/// or indirect branch that could jump to a red-zone block); false guarantees !uses_red_zone.
+bool QuickScanFunction(uintptr_t function_start, uintptr_t function_end,
+                       uintptr_t segment_start, uintptr_t segment_end,
+                       WorkerWorkspace& ws,
+                       std::vector<uintptr_t>& out_external_targets,
+                       u64& out_instruction_count) {
+    const size_t saved_ext_count = out_external_targets.size();
+    const size_t span = function_end - function_start;
+    constexpr size_t MaxFlatVisitedSpan = 256 * 1024;
+    const bool use_flat = span <= MaxFlatVisitedSpan;
+    if (use_flat) {
+        if (ws.visited_buf.size() < span) {
+            ws.visited_buf.resize(span);
+        }
+        std::fill_n(ws.visited_buf.begin(), span, u8{0});
+    } else {
+        ws.visited_set.clear();
+    }
+
+    auto mark_visited = [&](uintptr_t addr) -> bool {
+        if (use_flat) {
+            const size_t off = addr - function_start;
+            if (ws.visited_buf[off] != 0) {
+                return false;
+            }
+            ws.visited_buf[off] = 1;
+            return true;
+        }
+        return ws.visited_set.insert(addr).second;
+    };
+
+    ws.blocks.clear();
+    ws.blocks.push_back(function_start);
+    u64 inst_count = 0;
+
+    ZydisDecodedInstruction inst{};
+    while (!ws.blocks.empty()) {
+        uintptr_t address = ws.blocks.back();
+        ws.blocks.pop_back();
+
+        while (address >= function_start && address < function_end && mark_visited(address)) {
+            const auto status = ZydisDecoderDecodeInstruction(
+                &ws.decoder, &ws.ctx, reinterpret_cast<const void*>(address),
+                function_end - address, &inst);
+            if (!ZYAN_SUCCESS(status) || inst.length == 0) {
+                break;
+            }
+            ++inst_count;
+
+            // Any ModR/M+SIB memory operand with base index 4 (RSP/R12) and negative disp
+            // could access the red zone; indirect unconditional branches could hide a jump table.
+            if ((inst.attributes & ZYDIS_ATTRIB_HAS_SIB) != 0 &&
+                inst.raw.modrm.mod != 3 &&
+                (inst.raw.sib.base & 0x7) == 4 &&
+                inst.raw.disp.size != 0 &&
+                inst.raw.disp.value < 0) {
+                out_external_targets.resize(saved_ext_count);
+                return true;
+            }
+
+            uintptr_t branch_target = 0;
+            const bool is_cond = inst.meta.category == ZYDIS_CATEGORY_COND_BR;
+            const bool is_uncond = inst.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
+            if ((is_cond || is_uncond) && inst.raw.imm[0].is_relative) {
+                branch_target = static_cast<uintptr_t>(
+                    static_cast<s64>(address) + static_cast<s64>(inst.length) +
+                    inst.raw.imm[0].value.s);
+            }
+
+            if (is_cond) {
+                if (branch_target >= function_start && branch_target < function_end) {
+                    ws.blocks.push_back(branch_target);
+                } else if (branch_target >= segment_start && branch_target < segment_end) {
+                    out_external_targets.push_back(branch_target);
+                }
+            } else if (IsControlFlowTerminator(inst)) {
+                if (is_uncond) {
+                    if (branch_target >= function_start && branch_target < function_end) {
+                        ws.blocks.push_back(branch_target);
+                    } else if (branch_target >= segment_start && branch_target < segment_end) {
+                        out_external_targets.push_back(branch_target);
+                    } else if (branch_target == 0) {
+                        out_external_targets.resize(saved_ext_count);
+                        return true;
+                    }
+                }
+                break;
+            }
+            address += inst.length;
+        }
+    }
+
+    out_instruction_count = inst_count;
+    return false;
 }
 
 bool IsSameRegister(ZydisRegister lhs, ZydisRegister rhs) {
@@ -605,134 +791,168 @@ bool WritesRegister(const DecodedCodeInstruction& decoded, ZydisRegister reg) {
 
 std::optional<std::vector<uintptr_t>> ResolveBoundedJumpTable(
     const DecodedFunction& function, uintptr_t branch_address, uintptr_t function_start,
-    uintptr_t function_end, uintptr_t segment_start, uintptr_t segment_end) {
-    const auto branch = function.instructions.find(branch_address);
-    if (branch == function.instructions.end() ||
-        branch->second.instruction.mnemonic != ZYDIS_MNEMONIC_JMP ||
-        branch->second.operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER) {
+    uintptr_t function_end, uintptr_t table_bounds_start, uintptr_t table_bounds_end) {
+    const size_t branch_idx = function.LowerBoundInstruction(branch_address);
+    if (branch_idx == DecodedFunction::npos ||
+        function.instructions[branch_idx].instruction.mnemonic != ZYDIS_MNEMONIC_JMP ||
+        function.instructions[branch_idx].operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER) {
         return std::nullopt;
     }
-    const ZydisRegister target_reg = branch->second.operands[0].reg.value;
+    const ZydisRegister target_reg = function.instructions[branch_idx].operands[0].reg.value;
 
-    const auto previous_contiguous = [&function](auto instruction) {
-        if (instruction == function.instructions.begin()) {
-            return function.instructions.end();
+    const auto previous_contiguous = [&function](size_t idx) -> size_t {
+        if (idx == 0 || idx == DecodedFunction::npos) {
+            return DecodedFunction::npos;
         }
-        const auto previous = std::prev(instruction);
-        return previous->first + previous->second.instruction.length == instruction->first
-                   ? previous
-                   : function.instructions.end();
+        const size_t prev = idx - 1;
+        return function.instructions[prev].address + function.instructions[prev].instruction.length ==
+                       function.instructions[idx].address
+                   ? prev
+                   : DecodedFunction::npos;
     };
 
     constexpr size_t MaxInterveningInstructions = 4;
-    auto add = function.instructions.end();
-    auto pattern_cursor = branch;
+    size_t add_idx = DecodedFunction::npos;
+    size_t pattern_cursor = branch_idx;
     for (size_t count = 0; count <= MaxInterveningInstructions; ++count) {
-        const auto candidate = previous_contiguous(pattern_cursor);
-        if (candidate == function.instructions.end()) {
+        const size_t candidate_idx = previous_contiguous(pattern_cursor);
+        if (candidate_idx == DecodedFunction::npos) {
             break;
         }
-        const auto& decoded = candidate->second;
+        const auto& decoded = function.instructions[candidate_idx];
         if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_ADD &&
             decoded.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
             IsSameRegister(decoded.operands[0].reg.value, target_reg) &&
             decoded.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
-            add = candidate;
+            add_idx = candidate_idx;
             break;
         }
         if (WritesRegister(decoded, target_reg) || IsControlFlowTerminator(decoded.instruction)) {
             return std::nullopt;
         }
-        pattern_cursor = candidate;
+        pattern_cursor = candidate_idx;
     }
-    if (add == function.instructions.end()) {
+    if (add_idx == DecodedFunction::npos) {
         return std::nullopt;
     }
-    const ZydisRegister table_reg = add->second.operands[1].reg.value;
+    const ZydisRegister table_reg = function.instructions[add_idx].operands[1].reg.value;
 
-    const auto load = previous_contiguous(add);
-    if (load == function.instructions.end() ||
-        load->second.instruction.mnemonic != ZYDIS_MNEMONIC_MOVSXD ||
-        load->second.operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
-        !IsSameRegister(load->second.operands[0].reg.value, target_reg) ||
-        load->second.operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY ||
-        !IsSameRegister(load->second.operands[1].mem.base, table_reg) ||
-        load->second.operands[1].mem.index == ZYDIS_REGISTER_NONE ||
-        load->second.operands[1].mem.scale != sizeof(s32)) {
+    const size_t load_idx = previous_contiguous(add_idx);
+    if (load_idx == DecodedFunction::npos ||
+        function.instructions[load_idx].instruction.mnemonic != ZYDIS_MNEMONIC_MOVSXD ||
+        function.instructions[load_idx].operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
+        !IsSameRegister(function.instructions[load_idx].operands[0].reg.value, target_reg) ||
+        function.instructions[load_idx].operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY ||
+        !IsSameRegister(function.instructions[load_idx].operands[1].mem.base, table_reg) ||
+        function.instructions[load_idx].operands[1].mem.index == ZYDIS_REGISTER_NONE ||
+        function.instructions[load_idx].operands[1].mem.scale != sizeof(s32)) {
         return std::nullopt;
     }
-    const ZydisRegister index_reg = load->second.operands[1].mem.index;
+    const auto& load_inst = function.instructions[load_idx];
+    const ZydisRegister index_reg = load_inst.operands[1].mem.index;
+    ZydisRegister tracked_index_reg = index_reg;
+
+    struct CandidateCmpBounds {
+        ZydisRegister reg{};
+        size_t table_size{};
+        uintptr_t guarded_path_start{};
+        bool is_inverted{};
+    };
+    std::vector<CandidateCmpBounds> seen_cmp_bounds;
 
     constexpr size_t MaxPatternInstructions = 64;
     std::optional<size_t> table_size;
     std::optional<uintptr_t> guarded_path_start;
     bool is_inverted = false;
-    auto cursor = load;
+    size_t cursor = load_idx;
     for (size_t count = 0; count < MaxPatternInstructions; ++count) {
         cursor = previous_contiguous(cursor);
-        if (cursor == function.instructions.end()) {
+        if (cursor == DecodedFunction::npos) {
             break;
         }
-        const auto& decoded = cursor->second;
+        const auto& decoded = function.instructions[cursor];
         if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_CMP &&
             decoded.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-            IsSameRegister(decoded.operands[0].reg.value, index_reg) &&
             decoded.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
             const uintptr_t next_address = decoded.address + decoded.instruction.length;
-            const auto bounds_branch = function.instructions.find(next_address);
-            if (bounds_branch == function.instructions.end()) {
+            const size_t bounds_branch_idx = function.LowerBoundInstruction(next_address);
+            if (bounds_branch_idx != DecodedFunction::npos) {
+                const auto& bounds_branch = function.instructions[bounds_branch_idx];
+                const s64 bound = decoded.operands[1].imm.is_signed
+                                      ? decoded.operands[1].imm.value.s
+                                      : static_cast<s64>(decoded.operands[1].imm.value.u);
+                if (bound >= 0) {
+                    std::optional<size_t> sz;
+                    uintptr_t gps{};
+                    bool inv = false;
+                    if (bounds_branch.instruction.mnemonic == ZYDIS_MNEMONIC_JNBE) {
+                        sz = static_cast<size_t>(bound) + 1;
+                        gps = next_address + bounds_branch.instruction.length;
+                    } else if (bounds_branch.instruction.mnemonic == ZYDIS_MNEMONIC_JNB) {
+                        sz = static_cast<size_t>(bound);
+                        gps = next_address + bounds_branch.instruction.length;
+                    } else if (bounds_branch.instruction.mnemonic == ZYDIS_MNEMONIC_JBE) {
+                        sz = static_cast<size_t>(bound) + 1;
+                        gps = GetRelativeTarget(bounds_branch);
+                        inv = true;
+                    } else if (bounds_branch.instruction.mnemonic == ZYDIS_MNEMONIC_JB) {
+                        sz = static_cast<size_t>(bound);
+                        gps = GetRelativeTarget(bounds_branch);
+                        inv = true;
+                    }
+                    if (sz) {
+                        const ZydisRegister cmp_reg = decoded.operands[0].reg.value;
+                        if (IsSameRegister(cmp_reg, tracked_index_reg)) {
+                            table_size = *sz;
+                            guarded_path_start = gps;
+                            is_inverted = inv;
+                            break;
+                        }
+                        // Clang may emit `mov ecx, r11d; cmp r11d, imm` (mov precedes cmp).
+                        seen_cmp_bounds.push_back(CandidateCmpBounds{cmp_reg, *sz, gps, inv});
+                    }
+                }
+            }
+            if (IsSameRegister(decoded.operands[0].reg.value, tracked_index_reg)) {
                 return std::nullopt;
             }
-            const s64 bound = decoded.operands[1].imm.is_signed
-                                  ? decoded.operands[1].imm.value.s
-                                  : static_cast<s64>(decoded.operands[1].imm.value.u);
-            if (bound < 0) {
-                return std::nullopt;
-            }
-            if (bounds_branch->second.instruction.mnemonic == ZYDIS_MNEMONIC_JNBE) {
-                table_size = static_cast<size_t>(bound) + 1;
-                guarded_path_start = next_address + bounds_branch->second.instruction.length;
-            } else if (bounds_branch->second.instruction.mnemonic == ZYDIS_MNEMONIC_JNB) {
-                table_size = static_cast<size_t>(bound);
-                guarded_path_start = next_address + bounds_branch->second.instruction.length;
-            } else if (bounds_branch->second.instruction.mnemonic == ZYDIS_MNEMONIC_JBE) {
-                table_size = static_cast<size_t>(bound) + 1;
-                guarded_path_start = GetRelativeTarget(bounds_branch->second);
-                is_inverted = true;
-            } else if (bounds_branch->second.instruction.mnemonic == ZYDIS_MNEMONIC_JB) {
-                table_size = static_cast<size_t>(bound);
-                guarded_path_start = GetRelativeTarget(bounds_branch->second);
-                is_inverted = true;
-            } else {
-                return std::nullopt;
-            }
-            break;
         }
-        if (WritesRegister(decoded, index_reg)) {
+        if (WritesRegister(decoded, tracked_index_reg)) {
+            if ((decoded.instruction.mnemonic == ZYDIS_MNEMONIC_MOV ||
+                 decoded.instruction.mnemonic == ZYDIS_MNEMONIC_MOVZX) &&
+                decoded.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                IsSameRegister(decoded.operands[0].reg.value, tracked_index_reg) &&
+                decoded.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                tracked_index_reg = decoded.operands[1].reg.value;
+                bool matched = false;
+                for (const auto& cb : seen_cmp_bounds) {
+                    if (IsSameRegister(cb.reg, tracked_index_reg)) {
+                        table_size = cb.table_size;
+                        guarded_path_start = cb.guarded_path_start;
+                        is_inverted = cb.is_inverted;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) {
+                    break;
+                }
+                continue;
+            }
             return std::nullopt;
         }
     }
     if (!table_size) {
-        // Fallback for inverted jump tables:
-        // When the compiler places the table setup out-of-line:
-        //   cmp index, max
-        //   jbe table_setup
-        //   <default block>
-        //   table_setup:
-        //     lea table, %reg
-        //     movsxd (%reg, index, 4), %target
-        //     add %reg, %target
-        //     jmp %target
-        for (const auto& [addr, decoded] : function.instructions) {
-            if (addr >= branch_address) break;
+        for (size_t idx = 0; idx < function.instructions.size(); ++idx) {
+            const auto& decoded = function.instructions[idx];
+            if (decoded.address >= branch_address) break;
             if (decoded.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
                 uintptr_t target = GetRelativeTarget(decoded);
-                if (target <= load->first && (load->first - target) <= 64) {
-                    auto it = function.instructions.find(addr);
-                    if (it != function.instructions.begin()) {
-                        auto prev = std::prev(it);
-                        const auto& cmp_dec = prev->second;
-                        if (cmp_dec.instruction.mnemonic == ZYDIS_MNEMONIC_CMP &&
+                if (target <= load_inst.address && (load_inst.address - target) <= 64) {
+                    if (idx > 0) {
+                        const auto& cmp_dec = function.instructions[idx - 1];
+                        if (cmp_dec.address + cmp_dec.instruction.length == decoded.address &&
+                            cmp_dec.instruction.mnemonic == ZYDIS_MNEMONIC_CMP &&
                             cmp_dec.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                             IsSameRegister(cmp_dec.operands[0].reg.value, index_reg) &&
                             cmp_dec.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
@@ -784,31 +1004,35 @@ std::optional<std::vector<uintptr_t>> ResolveBoundedJumpTable(
         return absolute_address;
     };
 
-    std::set<uintptr_t> table_candidates;
-    cursor = load;
+    std::vector<uintptr_t> table_candidates;
+    cursor = load_idx;
     for (size_t count = 0; count < MaxPatternInstructions; ++count) {
         cursor = previous_contiguous(cursor);
-        if (cursor == function.instructions.end()) {
+        if (cursor == DecodedFunction::npos) {
             break;
         }
-        if (!WritesRegister(cursor->second, table_reg)) {
+        const auto& cand_dec = function.instructions[cursor];
+        if (!WritesRegister(cand_dec, table_reg)) {
             continue;
         }
-        if (const auto address = decode_table_address(cursor->second)) {
-            table_candidates.insert(*address);
+        if (const auto address = decode_table_address(cand_dec)) {
+            table_candidates.push_back(*address);
         }
         break;
     }
     if (table_candidates.empty()) {
-        for (const auto& [address, decoded] : function.instructions) {
-            if (address >= branch_address) {
+        for (const auto& decoded : function.instructions) {
+            if (decoded.address >= branch_address) {
                 break;
             }
             if (const auto table_address = decode_table_address(decoded)) {
-                table_candidates.insert(*table_address);
+                table_candidates.push_back(*table_address);
             }
         }
     }
+    std::ranges::sort(table_candidates);
+    table_candidates.erase(std::ranges::unique(table_candidates).begin(), table_candidates.end());
+
     constexpr size_t MaxJumpTableEntries = 4096;
     if (*table_size == 0 || *table_size > MaxJumpTableEntries) {
         return std::nullopt;
@@ -816,8 +1040,10 @@ std::optional<std::vector<uintptr_t>> ResolveBoundedJumpTable(
 
     std::optional<std::vector<uintptr_t>> resolved_targets;
     for (const uintptr_t table_address : table_candidates) {
-        if (table_address < segment_start || table_address > segment_end ||
-            *table_size > (segment_end - table_address) / sizeof(s32)) {
+        // Jump tables often live in .rodata outside .text, so validate table_address
+        // against the full mapped module image while keeping jump targets inside the function.
+        if (table_address < table_bounds_start || table_address > table_bounds_end ||
+            *table_size > (table_bounds_end - table_address) / sizeof(s32)) {
             continue;
         }
 
@@ -851,22 +1077,52 @@ std::optional<std::vector<uintptr_t>> ResolveBoundedJumpTable(
 }
 
 DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
-                               uintptr_t segment_start, uintptr_t segment_end) {
+                               uintptr_t segment_start, uintptr_t segment_end,
+                               uintptr_t table_bounds_start, uintptr_t table_bounds_end,
+                               WorkerWorkspace& ws,
+                               std::vector<uintptr_t>& out_external_targets) {
     DecodedFunction function;
-    std::vector<uintptr_t> blocks{function_start};
-    std::unordered_set<uintptr_t> visited;
-    std::set<uintptr_t> indirect_branches;
-    std::set<uintptr_t> resolved_indirect_branches;
+    function.start = function_start;
+    function.end = function_end;
+
+    const size_t span = function_end - function_start;
+    constexpr size_t MaxFlatVisitedSpan = 256 * 1024;
+    const bool use_flat = span <= MaxFlatVisitedSpan;
+    if (use_flat) {
+        if (ws.visited_buf.size() < span) {
+            ws.visited_buf.resize(span);
+        }
+        std::fill_n(ws.visited_buf.begin(), span, u8{0});
+    } else {
+        ws.visited_set.clear();
+    }
+    auto is_visited = [&](uintptr_t addr) -> bool {
+        if (use_flat) {
+            return ws.visited_buf[addr - function_start] != 0;
+        }
+        return ws.visited_set.contains(addr);
+    };
+    auto mark_visited = [&](uintptr_t addr) {
+        if (use_flat) {
+            ws.visited_buf[addr - function_start] = 1;
+        } else {
+            ws.visited_set.insert(addr);
+        }
+    };
+
+    ws.blocks.clear();
+    ws.blocks.push_back(function_start);
+    ws.indirect_branches.clear();
+    ws.resolved_indirect_branches.clear();
 
     while (true) {
-        while (!blocks.empty()) {
-            uintptr_t address = blocks.back();
-            blocks.pop_back();
+        while (!ws.blocks.empty()) {
+            uintptr_t address = ws.blocks.back();
+            ws.blocks.pop_back();
 
-            while (address >= function_start && address < function_end &&
-                   !visited.contains(address)) {
-                visited.insert(address);
-                auto decoded = DecodeCodeInstruction(address, function_end);
+            while (address >= function_start && address < function_end && !is_visited(address)) {
+                mark_visited(address);
+                auto decoded = DecodeCodeInstruction(address, function_end, &ws.decoder);
                 if (decoded.instruction.length == 0) {
                     break;
                 }
@@ -878,22 +1134,34 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
 
                 const uintptr_t next_address = address + decoded.instruction.length;
                 const uintptr_t branch_target = GetRelativeTarget(decoded);
+                const bool is_cond = decoded.instruction.meta.category == ZYDIS_CATEGORY_COND_BR;
+                const bool is_uncond = decoded.instruction.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
                 if (branch_target >= function_start && branch_target < function_end) {
-                    function.branch_targets.insert(branch_target);
+                    function.branch_targets.push_back(branch_target);
+                } else if ((is_cond || is_uncond) &&
+                           branch_target >= segment_start && branch_target < segment_end) {
+                    out_external_targets.push_back(branch_target);
                 }
-                function.instructions.emplace(address, decoded);
+                function.instructions.push_back(decoded);
 
-                if (decoded.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
+                if (is_cond) {
                     if (branch_target >= function_start && branch_target < function_end) {
-                        blocks.push_back(branch_target);
+                        ws.blocks.push_back(branch_target);
                     }
                 } else if (IsControlFlowTerminator(decoded.instruction)) {
-                    if (decoded.instruction.meta.category == ZYDIS_CATEGORY_UNCOND_BR &&
-                        branch_target >= function_start && branch_target < function_end) {
-                        blocks.push_back(branch_target);
-                    } else if (decoded.instruction.meta.category == ZYDIS_CATEGORY_UNCOND_BR &&
-                               branch_target == 0) {
-                        indirect_branches.insert(address);
+                    if (is_uncond && branch_target >= function_start && branch_target < function_end) {
+                        ws.blocks.push_back(branch_target);
+                    } else if (is_uncond && branch_target == 0) {
+                        // Unindexed memory-indirect tail jumps (e.g. GOT/vtable jmp [rip+slot] or
+                        // jmp [rax+off]) exit the function rather than branching internally, so keep
+                        // register / indexed-table jumps in indirect_branches for table resolution.
+                        const bool is_unindexed_mem_tail =
+                            decoded.instruction.operand_count_visible >= 1 &&
+                            decoded.operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                            decoded.operands[0].mem.index == ZYDIS_REGISTER_NONE;
+                        if (!is_unindexed_mem_tail) {
+                            ws.indirect_branches.push_back(address);
+                        }
                     }
                     break;
                 }
@@ -901,21 +1169,27 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
             }
         }
 
+        function.SortInstructions();
+        function.SortAndUniqueBranchTargets();
+
         bool discovered_block = false;
-        for (const uintptr_t branch_address : indirect_branches) {
-            if (resolved_indirect_branches.contains(branch_address)) {
+        for (const uintptr_t branch_address : ws.indirect_branches) {
+            if (std::ranges::find(ws.resolved_indirect_branches, branch_address) !=
+                ws.resolved_indirect_branches.end()) {
                 continue;
             }
             const auto targets = ResolveBoundedJumpTable(function, branch_address, function_start,
-                                                         function_end, segment_start, segment_end);
+                                                         function_end, table_bounds_start,
+                                                         table_bounds_end);
             if (!targets) {
                 continue;
             }
-            resolved_indirect_branches.insert(branch_address);
+            ws.resolved_indirect_branches.push_back(branch_address);
+            function.resolved_jump_tables.emplace_back(branch_address, *targets);
             for (const uintptr_t target : *targets) {
-                function.branch_targets.insert(target);
-                if (!visited.contains(target)) {
-                    blocks.push_back(target);
+                function.branch_targets.push_back(target);
+                if (!is_visited(target)) {
+                    ws.blocks.push_back(target);
                     discovered_block = true;
                 }
             }
@@ -924,7 +1198,8 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
             break;
         }
     }
-    function.has_indirect_branch = indirect_branches.size() != resolved_indirect_branches.size();
+    function.has_indirect_branch =
+        ws.indirect_branches.size() != ws.resolved_indirect_branches.size();
     return function;
 }
 
@@ -943,40 +1218,38 @@ RedZoneMask TranslateRedZoneMask(const RedZoneMask& mask, s64 stack_pointer_delt
     return translated;
 }
 
-void AnalyzeRedZoneLiveness(DecodedFunction& function) {
+void AnalyzeRedZoneLiveness(DecodedFunction& function, WorkerWorkspace& ws) {
     if (!function.uses_red_zone) {
         return;
     }
 
     if (function.has_indirect_branch || function.requires_conservative_red_zone_tracking ||
         std::ranges::any_of(function.branch_targets, [&function](uintptr_t target) {
-            return !function.instructions.contains(target);
+            return function.FindInstruction(target) == nullptr;
         })) {
-        for (auto& [_, decoded] : function.instructions) {
+        for (auto& decoded : function.instructions) {
             decoded.red_zone_live.set();
         }
         return;
     }
 
-    std::vector<DecodedCodeInstruction*> instructions;
-    instructions.reserve(function.instructions.size());
-    std::map<uintptr_t, size_t> indices;
-    for (auto& [address, decoded] : function.instructions) {
-        indices.emplace(address, instructions.size());
-        instructions.push_back(&decoded);
+    const size_t count = function.instructions.size();
+    if (ws.live_in.size() < count) {
+        ws.live_in.resize(count);
     }
+    std::fill_n(ws.live_in.begin(), count, RedZoneMask{});
 
-    std::vector<RedZoneMask> live_in(instructions.size());
     bool changed;
     do {
         changed = false;
-        for (size_t reverse_index = instructions.size(); reverse_index-- > 0;) {
-            const auto& decoded = *instructions[reverse_index];
+        for (size_t reverse_index = count; reverse_index-- > 0;) {
+            const auto& decoded = function.instructions[reverse_index];
             RedZoneMask live_out;
 
             const auto add_successor = [&](uintptr_t address) {
-                if (const auto successor = indices.find(address); successor != indices.end()) {
-                    live_out |= live_in[successor->second];
+                if (const size_t succ = function.LowerBoundInstruction(address);
+                    succ != DecodedFunction::npos) {
+                    live_out |= ws.live_in[succ];
                 }
             };
 
@@ -986,7 +1259,13 @@ void AnalyzeRedZoneLiveness(DecodedFunction& function) {
                 add_successor(next_address);
                 add_successor(branch_target);
             } else if (decoded.instruction.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
-                add_successor(branch_target);
+                if (branch_target != 0) {
+                    add_successor(branch_target);
+                } else if (const auto* targets = function.FindJumpTableTargets(decoded.address)) {
+                    for (const uintptr_t target : *targets) {
+                        add_successor(target);
+                    }
+                }
             } else if (!IsControlFlowTerminator(decoded.instruction)) {
                 add_successor(next_address);
             }
@@ -997,15 +1276,15 @@ void AnalyzeRedZoneLiveness(DecodedFunction& function) {
                     : live_out;
             const RedZoneMask new_live_in =
                 decoded.red_zone_use | (translated_live_out & ~decoded.red_zone_def);
-            if (new_live_in != live_in[reverse_index]) {
-                live_in[reverse_index] = new_live_in;
+            if (new_live_in != ws.live_in[reverse_index]) {
+                ws.live_in[reverse_index] = new_live_in;
                 changed = true;
             }
         }
     } while (changed);
 
-    for (size_t index = 0; index < instructions.size(); ++index) {
-        instructions[index]->red_zone_live = live_in[index];
+    for (size_t index = 0; index < count; ++index) {
+        function.instructions[index].red_zone_live = ws.live_in[index];
     }
 }
 
@@ -1027,6 +1306,10 @@ bool EncodeRelocatedInstruction(const DecodedCodeInstruction& decoded,
                 return false;
             }
             request.operands[index].imm.u = absolute_address;
+            // Relocated trampolines lie outside rel8 reach; clear original narrow branch_type/width
+            // so ZydisEncoder widens rel8 jcc/jmp to rel32 instead of failing encoding.
+            request.branch_type = ZYDIS_BRANCH_TYPE_NONE;
+            request.branch_width = ZYDIS_BRANCH_WIDTH_NONE;
         } else if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY &&
                    (operand.mem.base == ZYDIS_REGISTER_RIP ||
                     operand.mem.base == ZYDIS_REGISTER_EIP)) {
@@ -1050,9 +1333,10 @@ bool EncodeRelocatedInstruction(const DecodedCodeInstruction& decoded,
     return true;
 }
 
-bool GenerateProtectedIndirectCall(const DecodedCodeInstruction& decoded,
-                                   Xbyak::CodeGenerator& generator) {
-    ASSERT(decoded.instruction.meta.category == ZYDIS_CATEGORY_CALL);
+bool GenerateProtectedIndirectBranch(const DecodedCodeInstruction& decoded,
+                                     Xbyak::CodeGenerator& generator, bool is_call) {
+    ASSERT(is_call ? decoded.instruction.meta.category == ZYDIS_CATEGORY_CALL
+                   : decoded.instruction.mnemonic == ZYDIS_MNEMONIC_JMP);
     const auto& target = decoded.operands[0];
     ASSERT(target.type == ZYDIS_OPERAND_TYPE_MEMORY && target.size == sizeof(uintptr_t) * CHAR_BIT);
 
@@ -1097,7 +1381,11 @@ bool GenerateProtectedIndirectCall(const DecodedCodeInstruction& decoded,
 
     generator.xchg(r11, ptr[rsp]);
     generator.lea(rsp, ptr[rsp + GuestRedZoneSize + sizeof(uintptr_t)]);
-    generator.call(ptr[rsp - GuestRedZoneSize - sizeof(uintptr_t)]);
+    if (is_call) {
+        generator.call(ptr[rsp - GuestRedZoneSize - sizeof(uintptr_t)]);
+    } else {
+        generator.jmp(ptr[rsp - GuestRedZoneSize - sizeof(uintptr_t)]);
+    }
     return true;
 }
 
@@ -1121,13 +1409,940 @@ const PatchInfo* FindMatchingPatch(const DecodedCodeInstruction& decoded) {
 
 using AddressRanges = std::vector<std::pair<uintptr_t, uintptr_t>>;
 
+namespace {
+
+struct FrameDispPatch {
+    uintptr_t instruction_addr{};
+    u8 disp_offset{};
+    u8 disp_size{}; // 8 or 32
+    s32 shifted_disp{};
+};
+
+struct FrameOutOfPlacePatch {
+    uintptr_t instruction_addr{};
+    u8 operand_index{};
+    s64 shifted_disp{};
+};
+
+void ApplyDispPatchToBytes(u8* inst_bytes, const FrameDispPatch& patch) {
+    if (patch.disp_size == 8) {
+        const s8 val = static_cast<s8>(patch.shifted_disp);
+        std::memcpy(inst_bytes + patch.disp_offset, &val, sizeof(val));
+    } else if (patch.disp_size == 32) {
+        const s32 val = patch.shifted_disp;
+        std::memcpy(inst_bytes + patch.disp_offset, &val, sizeof(val));
+    }
+}
+
+bool EncodeOutOfPlaceShiftedInstruction(const DecodedCodeInstruction& decoded,
+                                        const FrameOutOfPlacePatch& oop_patch,
+                                        Xbyak::CodeGenerator& generator) {
+    ZydisEncoderRequest request{};
+    if (!ZYAN_SUCCESS(ZydisEncoderDecodedInstructionToEncoderRequest(
+            &decoded.instruction, decoded.operands.data(),
+            decoded.instruction.operand_count_visible, &request))) {
+        return false;
+    }
+    for (u8 index = 0; index < decoded.instruction.operand_count_visible; ++index) {
+        const auto& operand = decoded.operands[index];
+        if (operand.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && operand.imm.is_relative) {
+            ZyanU64 absolute_address{};
+            if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&decoded.instruction, &operand,
+                                                       decoded.address, &absolute_address))) {
+                return false;
+            }
+            request.operands[index].imm.u = absolute_address;
+            // Relocated trampolines lie outside rel8 reach; clear original narrow branch_type/width
+            // so ZydisEncoder widens rel8 jcc/jmp to rel32 instead of failing encoding.
+            request.branch_type = ZYDIS_BRANCH_TYPE_NONE;
+            request.branch_width = ZYDIS_BRANCH_WIDTH_NONE;
+        } else if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                   (operand.mem.base == ZYDIS_REGISTER_RIP ||
+                    operand.mem.base == ZYDIS_REGISTER_EIP)) {
+            ZyanU64 absolute_address{};
+            if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&decoded.instruction, &operand,
+                                                       decoded.address, &absolute_address))) {
+                return false;
+            }
+            request.operands[index].mem.displacement = static_cast<ZyanI64>(absolute_address);
+        }
+    }
+    request.operands[oop_patch.operand_index].mem.displacement = oop_patch.shifted_disp;
+
+    std::array<u8, ZYDIS_MAX_INSTRUCTION_LENGTH> encoded{};
+    ZyanUSize encoded_size = encoded.size();
+    if (!ZYAN_SUCCESS(ZydisEncoderEncodeInstructionAbsolute(
+            &request, encoded.data(), &encoded_size,
+            reinterpret_cast<ZyanU64>(generator.getCurr())))) {
+        return false;
+    }
+    generator.db(encoded.data(), encoded_size);
+    return true;
+}
+
+bool EncodeRelocatedWithDispShift(const DecodedCodeInstruction& decoded,
+                                  const ZydisDecoder* decoder,
+                                  const FrameDispPatch* disp_patch,
+                                  const FrameOutOfPlacePatch* oop_patch,
+                                  Xbyak::CodeGenerator& generator) {
+    if (oop_patch != nullptr) {
+        return EncodeOutOfPlaceShiftedInstruction(decoded, *oop_patch, generator);
+    }
+    if (disp_patch == nullptr) {
+        return EncodeRelocatedInstruction(decoded, generator);
+    }
+    std::array<u8, ZYDIS_MAX_INSTRUCTION_LENGTH> raw_bytes{};
+    std::memcpy(raw_bytes.data(), reinterpret_cast<const void*>(decoded.address),
+                decoded.instruction.length);
+    ApplyDispPatchToBytes(raw_bytes.data(), *disp_patch);
+
+    DecodedCodeInstruction shifted{};
+    if (!DecodeCodeInstructionFromBytes(decoder, raw_bytes.data(), decoded.instruction.length,
+                                        decoded.address, shifted)) {
+        return false;
+    }
+    return EncodeRelocatedInstruction(shifted, generator);
+}
+
+enum class FrameTransformRejectReason {
+    Ok,
+    NotEligible,
+    ExternalEntry,
+    CallOrBadRsp,
+    DispSizeChanged,
+    CfgRspConflict,
+    SpanOverlapOrTooSmall,
+    TrampolineFailed,
+};
+
+struct FramePlanStats {
+    u64 applied{};
+    u64 reject_not_eligible{};
+    u64 reject_ext_entry{};
+    u64 reject_call_or_rsp{};
+    u64 reject_disp_size{};
+    u64 reject_cfg_rsp{};
+    u64 reject_span{};
+    u64 reject_trampoline{};
+};
+
+bool IsSafeRspDeltaInstruction(const DecodedCodeInstruction& decoded) {
+    if (!decoded.stack_pointer_delta.has_value()) {
+        return false;
+    }
+    // push/pop RSP exposes or overwrites RSP value in a way a shifted frame breaks;
+    // reject any explicit visible RSP operand on stack-push/pop ops.
+    if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_PUSH ||
+        decoded.instruction.mnemonic == ZYDIS_MNEMONIC_POP) {
+        for (u8 i = 0; i < decoded.instruction.operand_count_visible; ++i) {
+            if (decoded.operands[i].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                IsStackPointerRegister(decoded.operands[i].reg.value)) {
+                return false;
+            }
+            if (decoded.operands[i].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                (IsStackPointerRegister(decoded.operands[i].mem.base) ||
+                 IsStackPointerRegister(decoded.operands[i].mem.index))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* module,
+                                 const ZydisDecoder* decoder,
+                                 const std::vector<uintptr_t>& external_targets,
+                                 FrameTransformRejectReason& out_reason) {
+    out_reason = FrameTransformRejectReason::NotEligible;
+    if (!function.uses_red_zone || function.has_indirect_branch ||
+        function.requires_conservative_red_zone_tracking || function.instructions.empty()) {
+        return false;
+    }
+    if (function.instructions.front().address != function.start ||
+        function.HasBranchTarget(function.start)) {
+        return false;
+    }
+    if (std::ranges::any_of(function.branch_targets, [&function](uintptr_t target) {
+            return function.FindInstruction(target) == nullptr;
+        })) {
+        return false;
+    }
+
+    // Reject if another function jumps directly into the body (bypassing entry sub rsp).
+    const auto ext_it =
+        std::upper_bound(external_targets.begin(), external_targets.end(), function.start);
+    if (ext_it != external_targets.end() && *ext_it < function.end) {
+        out_reason = FrameTransformRejectReason::ExternalEntry;
+        return false;
+    }
+
+    // 1. Deterministic CFG rsp_depth verification and exit discovery.
+    // Must precede displacement validation so we know exact stack frame depth at every instruction.
+    const size_t n = function.instructions.size();
+    std::vector<std::optional<s64>> depth_at(n);
+    std::vector<size_t> worklist;
+    worklist.reserve(32);
+    depth_at[0] = 0;
+    worklist.push_back(0);
+
+    std::vector<size_t> exit_indices;
+    auto push_edge = [&](size_t target_idx, s64 next_depth) -> bool {
+        if (target_idx >= n || next_depth > 0) {
+            return false;
+        }
+        if (depth_at[target_idx].has_value()) {
+            return *depth_at[target_idx] == next_depth;
+        }
+        depth_at[target_idx] = next_depth;
+        worklist.push_back(target_idx);
+        return true;
+    };
+
+    while (!worklist.empty()) {
+        const size_t idx = worklist.back();
+        worklist.pop_back();
+        const auto& decoded = function.instructions[idx];
+        const s64 cur_depth = *depth_at[idx];
+        const auto cat = decoded.instruction.meta.category;
+
+        if (cat == ZYDIS_CATEGORY_RET) {
+            if (decoded.instruction.operand_count_visible != 0 || cur_depth != 0) {
+                out_reason = FrameTransformRejectReason::CfgRspConflict;
+                return false;
+            }
+            exit_indices.push_back(idx);
+            continue;
+        }
+
+        if (cat == ZYDIS_CATEGORY_UNCOND_BR) {
+            const uintptr_t target = GetRelativeTarget(decoded);
+            if (target != 0) {
+                if (target >= function.start && target < function.end) {
+                    const size_t target_idx = function.LowerBoundInstruction(target);
+                    if (target_idx == DecodedFunction::npos || !push_edge(target_idx, cur_depth)) {
+                        out_reason = FrameTransformRejectReason::CfgRspConflict;
+                        return false;
+                    }
+                } else {
+                    if (cur_depth != 0) {
+                        out_reason = FrameTransformRejectReason::CfgRspConflict;
+                        return false;
+                    }
+                    exit_indices.push_back(idx);
+                }
+            } else if (const auto* targets = function.FindJumpTableTargets(decoded.address)) {
+                for (const uintptr_t jt_target : *targets) {
+                    const size_t target_idx = function.LowerBoundInstruction(jt_target);
+                    if (target_idx == DecodedFunction::npos || !push_edge(target_idx, cur_depth)) {
+                        out_reason = FrameTransformRejectReason::CfgRspConflict;
+                        return false;
+                    }
+                }
+            } else {
+                out_reason = FrameTransformRejectReason::CfgRspConflict;
+                return false;
+            }
+            continue;
+        }
+
+        if (cat == ZYDIS_CATEGORY_COND_BR) {
+            const uintptr_t target = GetRelativeTarget(decoded);
+            if (target < function.start || target >= function.end) {
+                out_reason = FrameTransformRejectReason::CfgRspConflict;
+                return false;
+            }
+            const size_t target_idx = function.LowerBoundInstruction(target);
+            const uintptr_t fallthrough = decoded.address + decoded.instruction.length;
+            if (target_idx == DecodedFunction::npos || idx + 1 >= n ||
+                function.instructions[idx + 1].address != fallthrough ||
+                !push_edge(target_idx, cur_depth) || !push_edge(idx + 1, cur_depth)) {
+                out_reason = FrameTransformRejectReason::CfgRspConflict;
+                return false;
+            }
+            continue;
+        }
+
+        if (IsControlFlowTerminator(decoded.instruction)) {
+            continue;
+        }
+
+        const s64 next_depth = cur_depth + decoded.stack_pointer_delta.value_or(0);
+        const uintptr_t next_addr = decoded.address + decoded.instruction.length;
+        if (idx + 1 >= n || function.instructions[idx + 1].address != next_addr ||
+            !push_edge(idx + 1, next_depth)) {
+            out_reason = FrameTransformRejectReason::CfgRspConflict;
+            return false;
+        }
+    }
+
+    if (exit_indices.empty()) {
+        out_reason = FrameTransformRejectReason::CfgRspConflict;
+        return false;
+    }
+    std::ranges::sort(exit_indices);
+    exit_indices.erase(std::ranges::unique(exit_indices).begin(), exit_indices.end());
+
+    // 2. Validate instructions & collect in-place / out-of-place +128 displacement patches.
+    // Because entry `sub rsp, 128` sits ABOVE prologue pushes/sub-rsp allocations:
+    //   - Zone 1 [0 .. frame_bytes): active saved registers / local sub-rsp frame (never shift!).
+    //   - Zone 2 [frame_bytes .. frame_bytes + 128): dedicated 128-byte Red Zone pad.
+    //   - Zone 3 [frame_bytes + 128 .. +inf): return address + caller stack arguments.
+    // Reject if any [rsp + disp] reads/writes Zone 1 or overlaps across zones when shifted +128.
+    std::vector<FrameDispPatch> disp_patches;
+    std::vector<FrameOutOfPlacePatch> oop_patches;
+    disp_patches.reserve(16);
+
+    for (size_t idx = 0; idx < n; ++idx) {
+        const auto& decoded = function.instructions[idx];
+        const auto& inst = decoded.instruction;
+        if (inst.meta.category == ZYDIS_CATEGORY_CALL || decoded.replaces_stack_pointer ||
+            (decoded.changes_stack_pointer && !decoded.stack_pointer_delta.has_value()) ||
+            inst.mnemonic == ZYDIS_MNEMONIC_ENTER || inst.mnemonic == ZYDIS_MNEMONIC_LEAVE) {
+            out_reason = FrameTransformRejectReason::CallOrBadRsp;
+            return false;
+        }
+
+        // Reject reading/writing RSP as a general register operand (e.g. mov rbp, rsp).
+        const bool is_ret = inst.meta.category == ZYDIS_CATEGORY_RET;
+        const bool is_safe_rsp_delta = IsSafeRspDeltaInstruction(decoded);
+        for (u8 i = 0; i < inst.operand_count; ++i) {
+            const auto& op = decoded.operands[i];
+            if (op.type == ZYDIS_OPERAND_TYPE_REGISTER && IsStackPointerRegister(op.reg.value)) {
+                if (!is_ret && !is_safe_rsp_delta) {
+                    out_reason = FrameTransformRejectReason::CallOrBadRsp;
+                    return false;
+                }
+            }
+        }
+
+        // Skip lea rsp, [rsp + imm] (it only updates RSP relatively and needs no disp shift).
+        const bool is_lea_rsp = inst.mnemonic == ZYDIS_MNEMONIC_LEA &&
+                                inst.operand_count_visible >= 2 &&
+                                decoded.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                                IsStackPointerRegister(decoded.operands[0].reg.value);
+
+        for (u8 i = 0; i < inst.operand_count_visible; ++i) {
+            const auto& op = decoded.operands[i];
+            if (op.type != ZYDIS_OPERAND_TYPE_MEMORY) {
+                continue;
+            }
+            if (IsStackPointerRegister(op.mem.index)) {
+                out_reason = FrameTransformRejectReason::CallOrBadRsp;
+                return false;
+            }
+            if (!IsStackPointerRegister(op.mem.base) || is_lea_rsp) {
+                continue;
+            }
+
+            if (!depth_at[idx].has_value() || *depth_at[idx] > 0) {
+                out_reason = FrameTransformRejectReason::CfgRspConflict;
+                return false;
+            }
+            const s64 frame_bytes = -(*depth_at[idx]);
+            const s64 access_bytes = std::max<s64>(op.size / 8, 1);
+            const s64 orig_disp = op.mem.disp.value;
+            if (orig_disp < 0) {
+                // Shifted red-zone access must land cleanly inside Zone 2 without touching Zone 1.
+                if (orig_disp + static_cast<s64>(GuestRedZoneSize) < frame_bytes ||
+                    orig_disp + access_bytes > 0) {
+                    out_reason = FrameTransformRejectReason::CallOrBadRsp;
+                    return false;
+                }
+            } else {
+                // Positive [rsp + disp] is only safe if strictly in caller stack args above ret_addr.
+                if (orig_disp < frame_bytes + static_cast<s64>(sizeof(u64))) {
+                    out_reason = FrameTransformRejectReason::CallOrBadRsp;
+                    return false;
+                }
+            }
+
+            const s64 shifted = orig_disp + static_cast<s64>(GuestRedZoneSize);
+            if (shifted < std::numeric_limits<s32>::min() ||
+                shifted > std::numeric_limits<s32>::max()) {
+                out_reason = FrameTransformRejectReason::DispSizeChanged;
+                return false;
+            }
+
+            bool in_place_ok =
+                inst.encoding != ZYDIS_INSTRUCTION_ENCODING_EVEX &&
+                (inst.raw.disp.size == 8 || inst.raw.disp.size == 32) &&
+                inst.raw.disp.value == orig_disp &&
+                static_cast<size_t>(inst.raw.disp.offset) + inst.raw.disp.size / 8 <= inst.length;
+            if (in_place_ok && inst.raw.disp.size == 8) {
+                in_place_ok = shifted >= std::numeric_limits<s8>::min() &&
+                              shifted <= std::numeric_limits<s8>::max();
+            }
+
+            if (in_place_ok) {
+                FrameDispPatch patch{
+                    .instruction_addr = decoded.address,
+                    .disp_offset = inst.raw.disp.offset,
+                    .disp_size = inst.raw.disp.size,
+                    .shifted_disp = static_cast<s32>(shifted),
+                };
+                std::array<u8, ZYDIS_MAX_INSTRUCTION_LENGTH> test_bytes{};
+                std::memcpy(test_bytes.data(), reinterpret_cast<const void*>(decoded.address),
+                            inst.length);
+                ApplyDispPatchToBytes(test_bytes.data(), patch);
+                DecodedCodeInstruction verify_inst{};
+                if (DecodeCodeInstructionFromBytes(decoder, test_bytes.data(), inst.length,
+                                                   decoded.address, verify_inst) &&
+                    verify_inst.instruction.length == inst.length &&
+                    verify_inst.operands[i].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                    IsStackPointerRegister(verify_inst.operands[i].mem.base) &&
+                    verify_inst.operands[i].mem.disp.value == shifted) {
+                    disp_patches.push_back(patch);
+                    continue;
+                }
+            }
+
+            // Cannot patch in-place (e.g. [rsp] or [rsp + >=0]): plan trampoline relocation.
+            // Verify upfront that ZydisEncoder can encode the shifted instruction cleanly.
+            Xbyak::CodeGenerator dummy_chk(64);
+            FrameOutOfPlacePatch oop_patch{
+                .instruction_addr = decoded.address,
+                .operand_index = i,
+                .shifted_disp = shifted,
+            };
+            if (!EncodeOutOfPlaceShiftedInstruction(decoded, oop_patch, dummy_chk)) {
+                out_reason = FrameTransformRejectReason::DispSizeChanged;
+                return false;
+            }
+            oop_patches.push_back(oop_patch);
+        }
+    }
+
+    // 3. Plan entry span (>= NearJumpSize), exit spans (+ optional rel32 redirects / relay),
+    // and relocation spans for any out-of-place [rsp + >=0] instructions.
+    struct Span {
+        std::vector<const DecodedCodeInstruction*> instructions;
+        uintptr_t patch_start{};
+        uintptr_t continuation{};
+        size_t patch_size{};
+    };
+
+    Span entry_span{.patch_start = function.start, .continuation = function.start};
+    for (size_t idx = 0; idx < n && entry_span.patch_size < NearJumpSize; ++idx) {
+        const auto& dec = function.instructions[idx];
+        if (dec.address != entry_span.continuation) {
+            out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+            return false;
+        }
+        if (idx != 0 && function.HasBranchTarget(dec.address)) {
+            out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+            return false;
+        }
+        if (IsControlFlowTerminator(dec.instruction) ||
+            dec.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
+            out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+            return false;
+        }
+        entry_span.instructions.push_back(&dec);
+        entry_span.patch_size += dec.instruction.length;
+        entry_span.continuation += dec.instruction.length;
+    }
+    if (entry_span.patch_size < NearJumpSize) {
+        out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+        return false;
+    }
+
+    struct IncomingRel32Redirect {
+        uintptr_t inst_addr{};
+        u8 imm_offset{};
+        u8 inst_len{};
+    };
+    struct PlannedExit {
+        Span span;
+        std::optional<Span> relay_host;
+        std::vector<IncomingRel32Redirect> redirects;
+        size_t exit_trampoline_offset{};
+        size_t ret_trampoline_offset{};
+        size_t host_trampoline_offset{};
+    };
+
+    std::vector<std::pair<uintptr_t, uintptr_t>> reserved_ranges;
+    std::vector<std::pair<uintptr_t, uintptr_t>> non_overwrite_protected;
+    reserved_ranges.emplace_back(entry_span.patch_start, entry_span.continuation);
+    auto overlaps_any = [](const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges,
+                           uintptr_t s, uintptr_t e) -> bool {
+        return std::ranges::any_of(ranges, [s, e](const auto& r) {
+            return s < r.second && r.first < e;
+        });
+    };
+    auto overlaps_reserved = [&](uintptr_t s, uintptr_t e) -> bool {
+        return overlaps_any(reserved_ranges, s, e) || overlaps_any(non_overwrite_protected, s, e);
+    };
+
+    auto try_find_relay_host = [&](const Span& short_span) -> std::optional<Span> {
+        constexpr s64 ShortMin = std::numeric_limits<s8>::min();
+        constexpr s64 ShortMax = std::numeric_limits<s8>::max();
+        const s64 min_host =
+            static_cast<s64>(short_span.patch_start) + ShortJumpSize - NearJumpSize + ShortMin;
+        const s64 max_host =
+            static_cast<s64>(short_span.patch_start) + ShortJumpSize - NearJumpSize + ShortMax;
+
+        for (size_t hi = 0; hi < n; ++hi) {
+            const auto& h_start = function.instructions[hi];
+            if (static_cast<s64>(h_start.address) < min_host) continue;
+            if (static_cast<s64>(h_start.address) > max_host) break;
+
+            Span host{.patch_start = h_start.address, .continuation = h_start.address};
+            for (size_t hj = hi; hj < n && host.patch_size < NearJumpSize * 2; ++hj) {
+                const auto& hd = function.instructions[hj];
+                if (hd.address != host.continuation) {
+                    host.instructions.clear();
+                    break;
+                }
+                if (hj != hi && function.HasBranchTarget(hd.address)) {
+                    host.instructions.clear();
+                    break;
+                }
+                if (overlaps_reserved(hd.address, hd.address + hd.instruction.length)) {
+                    host.instructions.clear();
+                    break;
+                }
+                host.instructions.push_back(&hd);
+                host.patch_size += hd.instruction.length;
+                host.continuation += hd.instruction.length;
+                if (host.patch_size < NearJumpSize * 2 &&
+                    (IsControlFlowTerminator(hd.instruction) ||
+                     hd.instruction.meta.category == ZYDIS_CATEGORY_COND_BR)) {
+                    host.instructions.clear();
+                    break;
+                }
+            }
+            if (host.instructions.empty() || host.patch_size < NearJumpSize * 2) {
+                continue;
+            }
+            const uintptr_t relay_addr = host.patch_start + NearJumpSize;
+            const s64 disp = static_cast<s64>(relay_addr) -
+                             static_cast<s64>(short_span.patch_start + ShortJumpSize);
+            if (disp >= ShortMin && disp <= ShortMax) {
+                return host;
+            }
+        }
+        return std::nullopt;
+    };
+
+    std::vector<PlannedExit> planned_exits;
+    planned_exits.reserve(exit_indices.size());
+
+    for (const size_t exit_idx : exit_indices) {
+        const auto& exit_dec = function.instructions[exit_idx];
+        if (overlaps_reserved(exit_dec.address, exit_dec.address + exit_dec.instruction.length)) {
+            out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+            return false;
+        }
+
+        auto collect_exit_backward = [&](bool allow_skip_ret_target,
+                                         bool allow_cond_br) -> Span {
+            Span s{
+                .instructions = {&exit_dec},
+                .patch_start = exit_dec.address,
+                .continuation = exit_dec.address + exit_dec.instruction.length,
+                .patch_size = exit_dec.instruction.length,
+            };
+            size_t cur_idx = exit_idx;
+            while (s.patch_size < NearJumpSize && cur_idx > 0) {
+                if (!(allow_skip_ret_target && cur_idx == exit_idx) &&
+                    function.HasBranchTarget(s.patch_start)) {
+                    break;
+                }
+                const size_t prev_idx = cur_idx - 1;
+                const auto& prev = function.instructions[prev_idx];
+                if (prev.address + prev.instruction.length != s.patch_start ||
+                    overlaps_reserved(prev.address, prev.address + prev.instruction.length) ||
+                    IsControlFlowTerminator(prev.instruction) ||
+                    (!allow_cond_br && prev.instruction.meta.category == ZYDIS_CATEGORY_COND_BR)) {
+                    break;
+                }
+                s.instructions.insert(s.instructions.begin(), &prev);
+                s.patch_start = prev.address;
+                s.patch_size += prev.instruction.length;
+                cur_idx = prev_idx;
+            }
+            return s;
+        };
+
+        Span exit_span = collect_exit_backward(false, false);
+        std::vector<IncomingRel32Redirect> redirects;
+
+        if (exit_span.patch_size < ShortJumpSize &&
+            exit_dec.instruction.meta.category == ZYDIS_CATEGORY_RET &&
+            function.HasBranchTarget(exit_dec.address)) {
+            // E.g. `je ret_lbl ... jne loop; ret`: redirect incoming rel32 jumps to
+            // exit_trampoline_ret, freeing backward sweep across `ret` (and `COND_BR`).
+            bool can_redirect_all = true;
+            std::vector<IncomingRel32Redirect> candidate_redirects;
+            for (const auto& inst : function.instructions) {
+                const auto cat = inst.instruction.meta.category;
+                if (cat != ZYDIS_CATEGORY_COND_BR && cat != ZYDIS_CATEGORY_UNCOND_BR) {
+                    continue;
+                }
+                if (GetRelativeTarget(inst) != exit_dec.address) {
+                    continue;
+                }
+                if (overlaps_reserved(inst.address, inst.address + inst.instruction.length) ||
+                    !inst.instruction.raw.imm[0].is_relative ||
+                    inst.instruction.raw.imm[0].size != 32 ||
+                    static_cast<size_t>(inst.instruction.raw.imm[0].offset) + 4 >
+                        inst.instruction.length) {
+                    can_redirect_all = false;
+                    break;
+                }
+                candidate_redirects.push_back(IncomingRel32Redirect{
+                    .inst_addr = inst.address,
+                    .imm_offset = inst.instruction.raw.imm[0].offset,
+                    .inst_len = inst.instruction.length,
+                });
+            }
+            if (can_redirect_all && !candidate_redirects.empty()) {
+                Span widened = collect_exit_backward(true, true);
+                bool overlaps_redirect = std::ranges::any_of(
+                    candidate_redirects, [&widened](const IncomingRel32Redirect& r) {
+                        return r.inst_addr < widened.continuation &&
+                               widened.patch_start < r.inst_addr + r.inst_len;
+                    });
+                if (!overlaps_redirect && widened.patch_size >= ShortJumpSize) {
+                    exit_span = std::move(widened);
+                    redirects = std::move(candidate_redirects);
+                }
+            }
+        }
+
+        if (exit_span.patch_size < ShortJumpSize) {
+            out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+            return false;
+        }
+
+        reserved_ranges.emplace_back(exit_span.patch_start, exit_span.continuation);
+        for (const auto& r : redirects) {
+            non_overwrite_protected.emplace_back(r.inst_addr, r.inst_addr + r.inst_len);
+        }
+
+        PlannedExit pe{
+            .span = std::move(exit_span),
+            .redirects = std::move(redirects),
+        };
+        if (pe.span.patch_size < NearJumpSize) {
+            pe.relay_host = try_find_relay_host(pe.span);
+            if (!pe.relay_host) {
+                out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                return false;
+            }
+            reserved_ranges.emplace_back(pe.relay_host->patch_start, pe.relay_host->continuation);
+        }
+        planned_exits.push_back(std::move(pe));
+    }
+
+    // Plan relocation spans for any remaining out-of-place [rsp + disp] sites not inside entry/exit.
+    struct PlannedOopSpan {
+        Span span;
+        std::optional<Span> relay_host;
+        size_t tramp_offset{};
+        size_t host_tramp_offset{};
+    };
+    std::vector<PlannedOopSpan> planned_oop_spans;
+    for (const auto& oop : oop_patches) {
+        const uintptr_t site = oop.instruction_addr;
+        if (overlaps_reserved(site, site + 1)) {
+            continue;
+        }
+        const size_t site_idx = function.LowerBoundInstruction(site);
+        ASSERT(site_idx != DecodedFunction::npos);
+        const auto& site_dec = function.instructions[site_idx];
+
+        std::optional<Span> selected;
+        // Try forward >= NearJumpSize
+        {
+            Span fwd{.patch_start = site, .continuation = site};
+            for (size_t idx = site_idx; idx < n && fwd.patch_size < NearJumpSize; ++idx) {
+                const auto& dec = function.instructions[idx];
+                if (dec.address != fwd.continuation ||
+                    (idx != site_idx && function.HasBranchTarget(dec.address)) ||
+                    overlaps_reserved(dec.address, dec.address + dec.instruction.length) ||
+                    dec.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
+                    fwd.instructions.clear();
+                    break;
+                }
+                fwd.instructions.push_back(&dec);
+                fwd.patch_size += dec.instruction.length;
+                fwd.continuation += dec.instruction.length;
+                if (fwd.patch_size < NearJumpSize && IsControlFlowTerminator(dec.instruction)) {
+                    fwd.instructions.clear();
+                    break;
+                }
+            }
+            if (!fwd.instructions.empty() && fwd.patch_size >= NearJumpSize) {
+                selected = std::move(fwd);
+            }
+        }
+        // Try backward >= NearJumpSize
+        if (!selected) {
+            Span bwd{
+                .instructions = {&site_dec},
+                .patch_start = site,
+                .continuation = site + site_dec.instruction.length,
+                .patch_size = site_dec.instruction.length,
+            };
+            size_t cur = site_idx;
+            while (bwd.patch_size < NearJumpSize && cur > 0) {
+                if (function.HasBranchTarget(bwd.patch_start)) {
+                    break;
+                }
+                const size_t prev_idx = cur - 1;
+                const auto& prev = function.instructions[prev_idx];
+                if (prev.address + prev.instruction.length != bwd.patch_start ||
+                    overlaps_reserved(prev.address, prev.address + prev.instruction.length) ||
+                    IsControlFlowTerminator(prev.instruction) ||
+                    prev.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
+                    break;
+                }
+                bwd.instructions.insert(bwd.instructions.begin(), &prev);
+                bwd.patch_start = prev.address;
+                bwd.patch_size += prev.instruction.length;
+                cur = prev_idx;
+            }
+            if (bwd.patch_size >= NearJumpSize) {
+                selected = std::move(bwd);
+            }
+        }
+
+        if (selected) {
+            reserved_ranges.emplace_back(selected->patch_start, selected->continuation);
+            planned_oop_spans.push_back(PlannedOopSpan{.span = std::move(*selected)});
+        } else if (site_dec.instruction.length >= ShortJumpSize) {
+            Span short_span{
+                .instructions = {&site_dec},
+                .patch_start = site,
+                .continuation = site + site_dec.instruction.length,
+                .patch_size = site_dec.instruction.length,
+            };
+            reserved_ranges.emplace_back(short_span.patch_start, short_span.continuation);
+            auto relay = try_find_relay_host(short_span);
+            if (!relay) {
+                out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                return false;
+            }
+            reserved_ranges.emplace_back(relay->patch_start, relay->continuation);
+            planned_oop_spans.push_back(
+                PlannedOopSpan{.span = std::move(short_span), .relay_host = std::move(relay)});
+        } else {
+            out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+            return false;
+        }
+    }
+
+    auto find_disp_patch = [&disp_patches](uintptr_t addr) -> const FrameDispPatch* {
+        for (const auto& p : disp_patches) {
+            if (p.instruction_addr == addr) return &p;
+        }
+        return nullptr;
+    };
+    auto find_oop_patch = [&oop_patches](uintptr_t addr) -> const FrameOutOfPlacePatch* {
+        for (const auto& p : oop_patches) {
+            if (p.instruction_addr == addr) return &p;
+        }
+        return nullptr;
+    };
+
+    // 4. Emit all trampolines first (atomic rollback if anything fails).
+    const size_t tramp_rollback = module->trampoline_gen.getSize();
+    if (module->trampoline_exhausted) {
+        out_reason = FrameTransformRejectReason::TrampolineFailed;
+        return false;
+    }
+
+    size_t entry_tramp_offset{};
+    try {
+        entry_tramp_offset = module->trampoline_gen.getSize();
+        module->trampoline_gen.sub(rsp, static_cast<int>(GuestRedZoneSize));
+        for (const auto* dec : entry_span.instructions) {
+            if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
+                                              find_oop_patch(dec->address),
+                                              module->trampoline_gen)) {
+                module->trampoline_gen.setSize(tramp_rollback);
+                out_reason = FrameTransformRejectReason::TrampolineFailed;
+                return false;
+            }
+        }
+        module->trampoline_gen.jmp(reinterpret_cast<void*>(entry_span.continuation));
+
+        for (auto& pe : planned_exits) {
+            pe.exit_trampoline_offset = module->trampoline_gen.getSize();
+            const size_t pre_exit_count = pe.span.instructions.size() - 1;
+            for (size_t i = 0; i < pre_exit_count; ++i) {
+                const auto* dec = pe.span.instructions[i];
+                if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
+                                                  find_oop_patch(dec->address),
+                                                  module->trampoline_gen)) {
+                    module->trampoline_gen.setSize(tramp_rollback);
+                    out_reason = FrameTransformRejectReason::TrampolineFailed;
+                    return false;
+                }
+            }
+            pe.ret_trampoline_offset = module->trampoline_gen.getSize();
+            const auto* exit_dec = pe.span.instructions.back();
+            module->trampoline_gen.add(rsp, static_cast<int>(GuestRedZoneSize));
+            if (exit_dec->instruction.meta.category == ZYDIS_CATEGORY_RET) {
+                module->trampoline_gen.ret();
+            } else {
+                const uintptr_t tail_target = GetRelativeTarget(*exit_dec);
+                module->trampoline_gen.jmp(reinterpret_cast<void*>(tail_target));
+            }
+
+            // Ensure incoming rel32 redirects fit signed 32-bit reach from `.text`.
+            const uintptr_t ret_tramp_addr =
+                reinterpret_cast<uintptr_t>(module->trampoline_gen.getCode() +
+                                            pe.ret_trampoline_offset);
+            for (const auto& r : pe.redirects) {
+                const s64 delta = static_cast<s64>(ret_tramp_addr) -
+                                  static_cast<s64>(r.inst_addr + r.inst_len);
+                if (delta < std::numeric_limits<s32>::min() ||
+                    delta > std::numeric_limits<s32>::max()) {
+                    module->trampoline_gen.setSize(tramp_rollback);
+                    out_reason = FrameTransformRejectReason::TrampolineFailed;
+                    return false;
+                }
+            }
+
+            if (pe.relay_host) {
+                pe.host_trampoline_offset = module->trampoline_gen.getSize();
+                for (const auto* dec : pe.relay_host->instructions) {
+                    if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
+                                                      find_oop_patch(dec->address),
+                                                      module->trampoline_gen)) {
+                        module->trampoline_gen.setSize(tramp_rollback);
+                        out_reason = FrameTransformRejectReason::TrampolineFailed;
+                        return false;
+                    }
+                }
+                module->trampoline_gen.jmp(reinterpret_cast<void*>(pe.relay_host->continuation));
+            }
+        }
+
+        for (auto& po : planned_oop_spans) {
+            po.tramp_offset = module->trampoline_gen.getSize();
+            for (const auto* dec : po.span.instructions) {
+                if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
+                                                  find_oop_patch(dec->address),
+                                                  module->trampoline_gen)) {
+                    module->trampoline_gen.setSize(tramp_rollback);
+                    out_reason = FrameTransformRejectReason::TrampolineFailed;
+                    return false;
+                }
+            }
+            module->trampoline_gen.jmp(reinterpret_cast<void*>(po.span.continuation));
+
+            if (po.relay_host) {
+                po.host_tramp_offset = module->trampoline_gen.getSize();
+                for (const auto* dec : po.relay_host->instructions) {
+                    if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
+                                                      find_oop_patch(dec->address),
+                                                      module->trampoline_gen)) {
+                        module->trampoline_gen.setSize(tramp_rollback);
+                        out_reason = FrameTransformRejectReason::TrampolineFailed;
+                        return false;
+                    }
+                }
+                module->trampoline_gen.jmp(reinterpret_cast<void*>(po.relay_host->continuation));
+            }
+        }
+    } catch (const Xbyak::Error& error) {
+        module->trampoline_gen.setSize(tramp_rollback);
+        HandleTrampolineError(module, error);
+        out_reason = FrameTransformRejectReason::TrampolineFailed;
+        return false;
+    }
+
+    // 5. Commit phase: in-place disp patches, rel32 redirects, entry/exit/oop jumps.
+    for (const auto& patch : disp_patches) {
+        if (!overlaps_any(reserved_ranges, patch.instruction_addr, patch.instruction_addr + 1)) {
+            ApplyDispPatchToBytes(reinterpret_cast<u8*>(patch.instruction_addr), patch);
+        }
+    }
+
+    auto& patch_gen = module->patch_gen;
+    const auto* tramp_base = module->trampoline_gen.getCode();
+
+    auto commit_span_jump = [&](const Span& span, const std::optional<Span>& relay_host,
+                                const u8* target_tramp, const u8* host_tramp) {
+        if (!relay_host) {
+            patch_gen.reset();
+            patch_gen.setSize(span.patch_start - reinterpret_cast<uintptr_t>(patch_gen.getCode()));
+            patch_gen.jmp(target_tramp, Xbyak::CodeGenerator::LabelType::T_NEAR);
+            patch_gen.nop(span.patch_size - NearJumpSize);
+        } else {
+            const uintptr_t relay_addr = relay_host->patch_start + NearJumpSize;
+            patch_gen.reset();
+            patch_gen.setSize(relay_host->patch_start -
+                              reinterpret_cast<uintptr_t>(patch_gen.getCode()));
+            patch_gen.jmp(host_tramp, Xbyak::CodeGenerator::LabelType::T_NEAR);
+            patch_gen.jmp(target_tramp, Xbyak::CodeGenerator::LabelType::T_NEAR);
+            patch_gen.nop(relay_host->patch_size - NearJumpSize * 2);
+
+            patch_gen.reset();
+            patch_gen.setSize(span.patch_start - reinterpret_cast<uintptr_t>(patch_gen.getCode()));
+            patch_gen.jmp(reinterpret_cast<void*>(relay_addr),
+                          Xbyak::CodeGenerator::LabelType::T_SHORT);
+            patch_gen.nop(span.patch_size - ShortJumpSize);
+        }
+    };
+
+    patch_gen.reset();
+    patch_gen.setSize(entry_span.patch_start - reinterpret_cast<uintptr_t>(patch_gen.getCode()));
+    patch_gen.jmp(tramp_base + entry_tramp_offset, Xbyak::CodeGenerator::LabelType::T_NEAR);
+    patch_gen.nop(entry_span.patch_size - NearJumpSize);
+
+    for (const auto& pe : planned_exits) {
+        const uintptr_t ret_tramp_addr =
+            reinterpret_cast<uintptr_t>(tramp_base + pe.ret_trampoline_offset);
+        for (const auto& r : pe.redirects) {
+            const s32 new_rel32 = static_cast<s32>(
+                static_cast<s64>(ret_tramp_addr) - static_cast<s64>(r.inst_addr + r.inst_len));
+            std::memcpy(reinterpret_cast<u8*>(r.inst_addr) + r.imm_offset, &new_rel32,
+                        sizeof(new_rel32));
+        }
+        commit_span_jump(pe.span, pe.relay_host, tramp_base + pe.exit_trampoline_offset,
+                         tramp_base + pe.host_trampoline_offset);
+    }
+
+    for (const auto& po : planned_oop_spans) {
+        commit_span_jump(po.span, po.relay_host, tramp_base + po.tramp_offset,
+                         tramp_base + po.host_tramp_offset);
+    }
+
+    // 6. Static self-check: verify no remaining unpatched [rsp - disp] in the function body.
+    for (const auto& dec : function.instructions) {
+        if (overlaps_any(reserved_ranges, dec.address, dec.address + dec.instruction.length)) {
+            continue;
+        }
+        DecodedCodeInstruction check{};
+        if (!DecodeCodeInstructionFromBytes(decoder, reinterpret_cast<const void*>(dec.address),
+                                            dec.instruction.length, dec.address, check) ||
+            check.has_red_zone_operand) {
+            fprintf(stderr,
+                    "[RedZone AOT] Frame self-check failed at 0x%llx in function 0x%llx\n",
+                    static_cast<unsigned long long>(dec.address),
+                    static_cast<unsigned long long>(function.start));
+        }
+    }
+
+    out_reason = FrameTransformRejectReason::Ok;
+    return true;
+}
+
+} // namespace
+
 /// Applies the CPU patches to every function of the segment. If red_zone_protection is true,
 /// the red-zone accesses of those functions are protected as well. If covered_ranges is not
 /// null, it receives the sorted address ranges of the decoded instructions.
 static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_size,
                                                  std::span<const uintptr_t> function_starts,
                                                  bool red_zone_protection,
-                                                 AddressRanges* covered_ranges) {
+                                                 bool enable_frame_transform,
+                                                 AddressRanges* covered_ranges,
+                                                 FramePlanStats* out_frame_stats = nullptr) {
     RedZonePatchResult result{};
     auto* module = GetContainingModule(reinterpret_cast<void*>(segment_addr));
     if (module == nullptr || function_starts.empty()) {
@@ -1135,6 +2350,9 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
     }
 
     const uintptr_t segment_end = segment_addr + segment_size;
+    const uintptr_t image_start = reinterpret_cast<uintptr_t>(module->start);
+    const uintptr_t image_end = reinterpret_cast<uintptr_t>(module->end);
+
     std::vector<uintptr_t> starts;
     starts.reserve(function_starts.size());
     for (const uintptr_t start : function_starts) {
@@ -1146,24 +2364,110 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
     const auto unique_end = std::ranges::unique(starts).begin();
     starts.erase(unique_end, starts.end());
 
-    std::unique_lock lock{module->mutex};
-    for (size_t function_index = 0; function_index < starts.size(); ++function_index) {
-        const uintptr_t function_start = starts[function_index];
-        const uintptr_t function_end =
-            function_index + 1 < starts.size() ? starts[function_index + 1] : segment_end;
-        if (function_end <= function_start) {
-            continue;
-        }
+    // Phase 1: Parallel fast pre-scan + full CFG decode for red-zone functions.
+    struct IndexedFunction {
+        size_t function_index{};
+        DecodedFunction function;
+    };
+    unsigned int num_threads = std::thread::hardware_concurrency();
+    if (num_threads == 0) {
+        num_threads = 4;
+    }
+    num_threads = std::min<unsigned int>(num_threads, 16);
+    if (starts.size() < 256) {
+        num_threads = 1;
+    }
 
-        ++result.function_count;
-        auto function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
-        if (red_zone_protection) {
-            AnalyzeRedZoneLiveness(function);
+    std::vector<std::vector<IndexedFunction>> thread_functions(num_threads);
+    std::vector<std::vector<uintptr_t>> thread_ext_targets(num_threads);
+    std::vector<RedZonePatchResult> thread_stats(num_threads);
+    std::atomic<size_t> next_index{0};
+    const bool need_all_decoded = (covered_ranges != nullptr);
+
+    auto worker_fn = [&](unsigned int tid) {
+        WorkerWorkspace ws;
+        auto& out_funcs = thread_functions[tid];
+        auto& out_ext = thread_ext_targets[tid];
+        auto& stats = thread_stats[tid];
+
+        constexpr size_t ChunkSize = 32;
+        while (true) {
+            const size_t chunk_start = next_index.fetch_add(ChunkSize, std::memory_order_relaxed);
+            if (chunk_start >= starts.size()) {
+                break;
+            }
+            const size_t chunk_end = std::min(chunk_start + ChunkSize, starts.size());
+            for (size_t fi = chunk_start; fi < chunk_end; ++fi) {
+                const uintptr_t function_start = starts[fi];
+                const uintptr_t function_end =
+                    fi + 1 < starts.size() ? starts[fi + 1] : segment_end;
+                if (function_end <= function_start) {
+                    continue;
+                }
+
+                ++stats.function_count;
+                u64 quick_inst_count = 0;
+                if (!need_all_decoded &&
+                    !QuickScanFunction(function_start, function_end, segment_addr, segment_end,
+                                       ws, out_ext, quick_inst_count)) {
+                    stats.instruction_count += quick_inst_count;
+                    continue;
+                }
+
+                auto function = DecodeFunction(function_start, function_end, segment_addr,
+                                               segment_end, image_start, image_end, ws, out_ext);
+                stats.instruction_count += function.instructions.size();
+                if (red_zone_protection && function.uses_red_zone) {
+                    AnalyzeRedZoneLiveness(function, ws);
+                    out_funcs.push_back(IndexedFunction{fi, std::move(function)});
+                } else if (need_all_decoded) {
+                    out_funcs.push_back(IndexedFunction{fi, std::move(function)});
+                }
+            }
         }
-        result.instruction_count += function.instructions.size();
+    };
+
+    if (num_threads == 1) {
+        worker_fn(0);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(num_threads);
+        for (unsigned int t = 0; t < num_threads; ++t) {
+            threads.emplace_back(worker_fn, t);
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+    }
+
+    std::vector<IndexedFunction> kept_functions;
+    std::vector<uintptr_t> external_targets;
+    for (unsigned int t = 0; t < num_threads; ++t) {
+        result += thread_stats[t];
+        for (auto& fn : thread_functions[t]) {
+            kept_functions.push_back(std::move(fn));
+        }
+        external_targets.insert(external_targets.end(), thread_ext_targets[t].begin(),
+                                thread_ext_targets[t].end());
+    }
+    std::ranges::sort(kept_functions, [](const IndexedFunction& a, const IndexedFunction& b) {
+        return a.function_index < b.function_index;
+    });
+    std::ranges::sort(external_targets);
+    external_targets.erase(std::ranges::unique(external_targets).begin(), external_targets.end());
+
+    // Phase 2: Sequential patching (deterministic order, owns module->patch_gen & trampoline_gen).
+    std::unique_lock lock{module->mutex};
+    const ZydisDecoder* decoder = Common::Decoder::Instance()->raw();
+    FramePlanStats frame_stats{};
+
+    for (auto& entry : kept_functions) {
+        auto& function = entry.function;
+        const uintptr_t function_end = function.end;
+
         if (covered_ranges != nullptr) {
-            // Functions and their instructions are visited in address order.
-            for (const auto& [address, decoded] : function.instructions) {
+            for (const auto& decoded : function.instructions) {
+                const uintptr_t address = decoded.address;
                 const uintptr_t end = address + decoded.instruction.length;
                 if (!covered_ranges->empty() && address <= covered_ranges->back().second) {
                     covered_ranges->back().second = std::max(covered_ranges->back().second, end);
@@ -1173,21 +2477,45 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             }
         }
 
+        if (!red_zone_protection || !function.uses_red_zone) {
+            continue;
+        }
+        ++result.red_zone_function_count;
+        result.indirect_red_zone_function_count += function.has_indirect_branch;
+
+        if (enable_frame_transform) {
+            FrameTransformRejectReason reason{};
+            if (TryApplyFrameLevelTransform(function, module, decoder, external_targets, reason)) {
+                ++result.frame_transformed_function_count;
+                ++frame_stats.applied;
+                continue;
+            }
+            switch (reason) {
+            case FrameTransformRejectReason::NotEligible: ++frame_stats.reject_not_eligible; break;
+            case FrameTransformRejectReason::ExternalEntry: ++frame_stats.reject_ext_entry; break;
+            case FrameTransformRejectReason::CallOrBadRsp: ++frame_stats.reject_call_or_rsp; break;
+            case FrameTransformRejectReason::DispSizeChanged: ++frame_stats.reject_disp_size; break;
+            case FrameTransformRejectReason::CfgRspConflict: ++frame_stats.reject_cfg_rsp; break;
+            case FrameTransformRejectReason::SpanOverlapOrTooSmall: ++frame_stats.reject_span; break;
+            case FrameTransformRejectReason::TrampolineFailed: ++frame_stats.reject_trampoline; break;
+            case FrameTransformRejectReason::Ok: break;
+            }
+        }
+
         std::map<uintptr_t, InstructionRewrite> rewrite_sites;
 
-        // Apply existing instruction substitutions ahead of time now that only verified
-        // instruction boundaries are being visited. Short trampoline patches are combined with
-        // the relocation pass below.
-        for (auto& [address, decoded] : function.instructions) {
+        // Per-instruction fallback pass (with .rodata jump tables and indirect jmp protection).
+        for (auto& decoded : function.instructions) {
+            const uintptr_t address = decoded.address;
             const PatchInfo* matching_patch = FindMatchingPatch(decoded);
             const auto [patched, _] = TryPatch(reinterpret_cast<u8*>(address), module);
             result.inplace_cpu_patch_instruction_count += patched;
             if (IsInPlaceMemoryPatch(decoded.instruction.mnemonic)) {
                 const RedZoneMask red_zone_live = decoded.red_zone_live;
-                decoded = DecodeCodeInstruction(address, function_end);
+                decoded = DecodeCodeInstruction(address, function_end, decoder);
                 decoded.red_zone_live = red_zone_live;
             } else if (patched) {
-                decoded = DecodeCodeInstruction(address, function_end);
+                decoded = DecodeCodeInstruction(address, function_end, decoder);
                 decoded.accesses_memory = false;
             } else if (matching_patch != nullptr && matching_patch->trampoline) {
                 rewrite_sites.emplace(address, InstructionRewrite{.cpu_patch = matching_patch});
@@ -1195,40 +2523,48 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             }
         }
 
-        if (red_zone_protection && function.uses_red_zone) {
-            ++result.red_zone_function_count;
-            result.indirect_red_zone_function_count += function.has_indirect_branch;
-            for (const auto& [address, decoded] : function.instructions) {
-                if (!decoded.accesses_memory || !decoded.red_zone_live.any() ||
-                    rewrite_sites.contains(address)) {
-                    continue;
-                }
-                ++result.memory_instruction_count;
-                if (decoded.instruction.length < NearJumpSize) {
-                    ++result.short_memory_instruction_count;
-                }
-                if (decoded.instruction.meta.category == ZYDIS_CATEGORY_CALL &&
-                    decoded.operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
-                    decoded.operands[0].size == sizeof(uintptr_t) * CHAR_BIT &&
-                    !IsStackPointerRegister(decoded.operands[0].mem.base) &&
-                    !IsStackPointerRegister(decoded.operands[0].mem.index)) {
-                    rewrite_sites[address] = {
-                        .protect_red_zone = true,
-                        .protected_indirect_call = true,
-                    };
-                    continue;
-                }
-                if (decoded.uses_stack_pointer && !decoded.replaces_stack_pointer) {
-                    ++result.stack_dependent_memory_instruction_count;
-                    continue;
-                }
-                if (decoded.instruction.meta.category == ZYDIS_CATEGORY_CALL ||
-                    IsControlFlowTerminator(decoded.instruction)) {
-                    ++result.control_flow_memory_instruction_count;
-                    continue;
-                }
-                rewrite_sites[address].protect_red_zone = true;
+        for (const auto& decoded : function.instructions) {
+            const uintptr_t address = decoded.address;
+            if (!decoded.accesses_memory || !decoded.red_zone_live.any() ||
+                rewrite_sites.contains(address)) {
+                continue;
             }
+            ++result.memory_instruction_count;
+            if (decoded.instruction.length < NearJumpSize) {
+                ++result.short_memory_instruction_count;
+            }
+            if (decoded.instruction.meta.category == ZYDIS_CATEGORY_CALL &&
+                decoded.operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                decoded.operands[0].size == sizeof(uintptr_t) * CHAR_BIT &&
+                !IsStackPointerRegister(decoded.operands[0].mem.base) &&
+                !IsStackPointerRegister(decoded.operands[0].mem.index)) {
+                rewrite_sites[address] = {
+                    .protect_red_zone = true,
+                    .protected_indirect_call = true,
+                };
+                continue;
+            }
+            if (decoded.instruction.mnemonic == ZYDIS_MNEMONIC_JMP &&
+                decoded.operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                decoded.operands[0].size == sizeof(uintptr_t) * CHAR_BIT &&
+                !IsStackPointerRegister(decoded.operands[0].mem.base) &&
+                !IsStackPointerRegister(decoded.operands[0].mem.index)) {
+                rewrite_sites[address] = {
+                    .protect_red_zone = true,
+                    .protected_indirect_jump = true,
+                };
+                continue;
+            }
+            if (decoded.uses_stack_pointer && !decoded.replaces_stack_pointer) {
+                ++result.stack_dependent_memory_instruction_count;
+                continue;
+            }
+            if (decoded.instruction.meta.category == ZYDIS_CATEGORY_CALL ||
+                IsControlFlowTerminator(decoded.instruction)) {
+                ++result.control_flow_memory_instruction_count;
+                continue;
+            }
+            rewrite_sites[address].protect_red_zone = true;
         }
         if (rewrite_sites.empty()) {
             continue;
@@ -1247,21 +2583,31 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                 return std::nullopt;
             }
             try {
+                bool terminated = false;
                 for (const auto* decoded : span.instructions) {
                     const auto rewrite = rewrite_sites.find(decoded->address);
                     const bool protected_indirect_call =
                         rewrite != rewrite_sites.end() && rewrite->second.protected_indirect_call;
+                    const bool protected_indirect_jump =
+                        rewrite != rewrite_sites.end() && rewrite->second.protected_indirect_jump;
                     const bool protect_red_zone = rewrite != rewrite_sites.end() &&
                                                   rewrite->second.protect_red_zone &&
-                                                  !protected_indirect_call;
+                                                  !protected_indirect_call &&
+                                                  !protected_indirect_jump;
                     if (protect_red_zone) {
                         module->trampoline_gen.lea(rsp, ptr[rsp - GuestRedZoneSize]);
                     }
                     if (protected_indirect_call) {
-                        if (!GenerateProtectedIndirectCall(*decoded, module->trampoline_gen)) {
+                        if (!GenerateProtectedIndirectBranch(*decoded, module->trampoline_gen, true)) {
                             module->trampoline_gen.setSize(trampoline_offset);
                             return std::nullopt;
                         }
+                    } else if (protected_indirect_jump) {
+                        if (!GenerateProtectedIndirectBranch(*decoded, module->trampoline_gen, false)) {
+                            module->trampoline_gen.setSize(trampoline_offset);
+                            return std::nullopt;
+                        }
+                        terminated = true;
                     } else if (rewrite != rewrite_sites.end() &&
                                rewrite->second.cpu_patch != nullptr) {
                         rewrite->second.cpu_patch->generator(
@@ -1275,7 +2621,9 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                         module->trampoline_gen.lea(rsp, ptr[rsp + GuestRedZoneSize]);
                     }
                 }
-                module->trampoline_gen.jmp(reinterpret_cast<void*>(span.continuation));
+                if (!terminated) {
+                    module->trampoline_gen.jmp(reinterpret_cast<void*>(span.continuation));
+                }
             } catch (const Xbyak::Error& error) {
                 module->trampoline_gen.setSize(trampoline_offset);
                 if (HandleTrampolineError(module, error)) {
@@ -1316,19 +2664,18 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             const auto collect_forward_span = [&]() -> std::optional<RelocationSpan> {
                 RelocationSpan span{.patch_start = site, .continuation = site};
                 while (span.patch_size < NearJumpSize) {
-                    const auto decoded_it = function.instructions.find(span.continuation);
-                    if (decoded_it == function.instructions.end() ||
+                    const auto* decoded = function.FindInstruction(span.continuation);
+                    if (decoded == nullptr ||
                         (span.continuation != site &&
-                         function.branch_targets.contains(span.continuation))) {
+                         function.HasBranchTarget(span.continuation))) {
                         return std::nullopt;
                     }
 
-                    const auto& decoded = decoded_it->second;
-                    span.instructions.push_back(&decoded);
-                    span.patch_size += decoded.instruction.length;
-                    span.continuation += decoded.instruction.length;
+                    span.instructions.push_back(decoded);
+                    span.patch_size += decoded->instruction.length;
+                    span.continuation += decoded->instruction.length;
                     if (span.patch_size < NearJumpSize &&
-                        IsControlFlowTerminator(decoded.instruction)) {
+                        IsControlFlowTerminator(decoded->instruction)) {
                         return std::nullopt;
                     }
                 }
@@ -1336,42 +2683,44 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             };
 
             const auto collect_backward_span = [&]() -> std::optional<RelocationSpan> {
-                const auto site_instruction = function.instructions.find(site);
-                ASSERT(site_instruction != function.instructions.end());
+                const size_t site_idx = function.LowerBoundInstruction(site);
+                ASSERT(site_idx != DecodedFunction::npos);
+                const auto& site_dec = function.instructions[site_idx];
                 RelocationSpan span{
-                    .instructions = {&site_instruction->second},
+                    .instructions = {&site_dec},
                     .patch_start = site,
-                    .continuation = site + site_instruction->second.instruction.length,
-                    .patch_size = site_instruction->second.instruction.length,
+                    .continuation = site + site_dec.instruction.length,
+                    .patch_size = site_dec.instruction.length,
                 };
 
+                size_t cur_idx = site_idx;
                 while (span.patch_size < NearJumpSize) {
-                    const auto previous_end = function.instructions.lower_bound(span.patch_start);
-                    if (previous_end == function.instructions.begin() ||
-                        function.branch_targets.contains(span.patch_start)) {
+                    if (cur_idx == 0 || function.HasBranchTarget(span.patch_start)) {
                         return std::nullopt;
                     }
 
-                    const auto previous = std::prev(previous_end);
-                    const auto& decoded = previous->second;
-                    if (previous->first + decoded.instruction.length != span.patch_start ||
-                        previous->first < covered_until ||
+                    const size_t prev_idx = cur_idx - 1;
+                    const auto& decoded = function.instructions[prev_idx];
+                    if (decoded.address + decoded.instruction.length != span.patch_start ||
+                        decoded.address < covered_until ||
                         IsControlFlowTerminator(decoded.instruction)) {
                         return std::nullopt;
                     }
 
                     span.instructions.insert(span.instructions.begin(), &decoded);
-                    span.patch_start = previous->first;
+                    span.patch_start = decoded.address;
                     span.patch_size += decoded.instruction.length;
+                    cur_idx = prev_idx;
                 }
                 return span;
             };
 
             std::optional<RelocationSpan> selected_span;
             std::optional<size_t> trampoline_offset;
-            const auto& site_instruction = function.instructions.at(site);
+            const auto* site_instruction = function.FindInstruction(site);
+            ASSERT(site_instruction != nullptr);
             const bool can_relocate_neighbors = !function.has_indirect_branch;
-            if (can_relocate_neighbors || site_instruction.instruction.length >= NearJumpSize) {
+            if (can_relocate_neighbors || site_instruction->instruction.length >= NearJumpSize) {
                 auto forward_span = collect_forward_span();
                 if (forward_span) {
                     trampoline_offset = emit_span(*forward_span);
@@ -1433,19 +2782,19 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                 continue;
             }
 
-            const auto site_instruction = function.instructions.find(site);
-            ASSERT(site_instruction != function.instructions.end());
+            const auto* site_instruction = function.FindInstruction(site);
+            ASSERT(site_instruction != nullptr);
             if (function.has_indirect_branch ||
-                site_instruction->second.instruction.length < ShortJumpSize) {
+                site_instruction->instruction.length < ShortJumpSize) {
                 record_unsupported(site);
                 continue;
             }
 
             const RelocationSpan site_span{
-                .instructions = {&site_instruction->second},
+                .instructions = {site_instruction},
                 .patch_start = site,
-                .continuation = site + site_instruction->second.instruction.length,
-                .patch_size = site_instruction->second.instruction.length,
+                .continuation = site + site_instruction->instruction.length,
+                .patch_size = site_instruction->instruction.length,
             };
             const size_t trampoline_start = module->trampoline_gen.getSize();
             const auto site_trampoline_offset = emit_span(site_span);
@@ -1484,7 +2833,7 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             }
 
             const auto find_host = [&](uintptr_t short_jump_address) {
-                std::pair<std::optional<RelocationSpan>, std::optional<size_t>> result;
+                std::pair<std::optional<RelocationSpan>, std::optional<size_t>> host_result;
                 const s64 minimum_host = static_cast<s64>(short_jump_address) +
                                          static_cast<s64>(ShortJumpSize) -
                                          static_cast<s64>(NearJumpSize) + ShortJumpMin;
@@ -1492,26 +2841,30 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                                          static_cast<s64>(ShortJumpSize) -
                                          static_cast<s64>(NearJumpSize) + ShortJumpMax;
 
-                auto candidate = function.instructions.lower_bound(
-                    static_cast<uintptr_t>(std::max<s64>(minimum_host, 0)));
-                for (; candidate != function.instructions.end() &&
-                       static_cast<s64>(candidate->first) <= maximum_host;
-                     ++candidate) {
-                    RelocationSpan span{.patch_start = candidate->first,
-                                        .continuation = candidate->first};
+                const uintptr_t min_addr = static_cast<uintptr_t>(std::max<s64>(minimum_host, 0));
+                auto cand_it = std::lower_bound(
+                    function.instructions.begin(), function.instructions.end(), min_addr,
+                    [](const DecodedCodeInstruction& inst, uintptr_t v) {
+                        return inst.address < v;
+                    });
+                for (; cand_it != function.instructions.end() &&
+                       static_cast<s64>(cand_it->address) <= maximum_host;
+                     ++cand_it) {
+                    RelocationSpan span{.patch_start = cand_it->address,
+                                        .continuation = cand_it->address};
                     while (span.patch_size < NearJumpSize * 2) {
-                        const auto instruction = function.instructions.find(span.continuation);
-                        if (instruction == function.instructions.end() ||
+                        const auto* instruction = function.FindInstruction(span.continuation);
+                        if (instruction == nullptr ||
                             (span.continuation != span.patch_start &&
-                             function.branch_targets.contains(span.continuation))) {
+                             function.HasBranchTarget(span.continuation))) {
                             span.instructions.clear();
                             break;
                         }
-                        span.instructions.push_back(&instruction->second);
-                        span.patch_size += instruction->second.instruction.length;
-                        span.continuation += instruction->second.instruction.length;
+                        span.instructions.push_back(instruction);
+                        span.patch_size += instruction->instruction.length;
+                        span.continuation += instruction->instruction.length;
                         if (span.patch_size < NearJumpSize * 2 &&
-                            IsControlFlowTerminator(instruction->second.instruction)) {
+                            IsControlFlowTerminator(instruction->instruction)) {
                             span.instructions.clear();
                             break;
                         }
@@ -1534,11 +2887,11 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                     if (!offset) {
                         continue;
                     }
-                    result.first = std::move(span);
-                    result.second = offset;
+                    host_result.first = std::move(span);
+                    host_result.second = offset;
                     break;
                 }
-                return result;
+                return host_result;
             };
 
             auto [host_span, host_trampoline_offset] = find_host(site);
@@ -1658,18 +3011,14 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             patched_spans.emplace_back(site_span.patch_start, site_span.continuation);
         }
     }
+    if (out_frame_stats != nullptr) {
+        *out_frame_stats = frame_stats;
+    }
     return result;
-}
-
-// --- Verbatim from external/shadPS4/src/core/cpu_patches.cpp (lines 2632..2635) ---
-RedZonePatchResult PatchRedZoneMemoryInstructions(u64 segment_addr, u64 segment_size,
-                                                  std::span<const uintptr_t> function_starts) {
-    return PatchSegmentStatically(segment_addr, segment_size, function_starts, true, nullptr);
 }
 
 static std::once_flag init_flag;
 static void PatchesInit() {}
-// --- Verbatim from external/shadPS4/src/core/cpu_patches.cpp (lines 2703..2712) ---
 void RegisterPatchModule(void* module_ptr, u64 module_size, void* trampoline_area_ptr,
                          u64 trampoline_area_size) {
     std::call_once(init_flag, PatchesInit);
@@ -1681,80 +3030,95 @@ void RegisterPatchModule(void* module_ptr, u64 module_size, void* trampoline_are
                                           trampoline_area_size));
 }
 
+static size_t CollectSegmentFunctionStarts(const unsigned char* image, size_t image_size,
+                                           uintptr_t seg_start, uintptr_t seg_end,
+                                           std::vector<uintptr_t>& out_starts) {
+    out_starts.clear();
+    if (!image || image_size < 16) return 0;
 
-static const unsigned char* FindEhFrameHdr(const unsigned char *image, size_t image_size) {
-    if (!image || image_size < 16) return nullptr;
+    const uintptr_t image_end = reinterpret_cast<uintptr_t>(image + image_size);
+    size_t matched_tables = 0;
+    std::vector<uintptr_t> tmp_starts;
+
     for (size_t offset = 0; offset + 16 <= image_size; offset += 4) {
-        if (image[offset] == 0x01 &&
-            image[offset + 1] == 0x1b &&
-            image[offset + 2] == 0x03 &&
-            image[offset + 3] == 0x3b) {
-
-            uintptr_t hdr_start = reinterpret_cast<uintptr_t>(image + offset);
-            uintptr_t hdr_end = reinterpret_cast<uintptr_t>(image + image_size);
-            Dwarf::EHHeaderInfo info{};
-            if (Dwarf::DecodeEHHdr(hdr_start, hdr_end, info)) {
-                if (info.fde_count > 100 && info.fde_count < 1000000) {
-                    return image + offset;
-                }
+        if (image[offset] != 0x01 || image[offset + 1] != 0x1b ||
+            image[offset + 2] != 0x03 || image[offset + 3] != 0x3b) {
+            continue;
+        }
+        const uintptr_t hdr_start = reinterpret_cast<uintptr_t>(image + offset);
+        Dwarf::EHHeaderInfo info{};
+        if (!Dwarf::DecodeEHHdr(hdr_start, image_end, info) ||
+            info.fde_count == 0 || info.fde_count >= 1000000) {
+            continue;
+        }
+        if (!Dwarf::DecodeEHHdrTable(info, image_end, tmp_starts) || tmp_starts.empty()) {
+            continue;
+        }
+        size_t in_seg = 0;
+        for (const uintptr_t fn : tmp_starts) {
+            if (fn >= seg_start && fn < seg_end) {
+                ++in_seg;
             }
         }
+        if (in_seg < std::min<size_t>(tmp_starts.size(), 4)) {
+            continue;
+        }
+        printf("[RedZone AOT] Found .eh_frame_hdr at image +0x%llx (%zu functions registered, %zu in segment)\n",
+               (unsigned long long)offset, tmp_starts.size(), in_seg);
+        out_starts.insert(out_starts.end(), tmp_starts.begin(), tmp_starts.end());
+        ++matched_tables;
     }
-    return nullptr;
+    return matched_tables;
 }
 
-#endif // _WIN32
+#endif // _WIN32 || RC_REDZONE_HOST_TEST
 
-extern "C" bool aot_patch_redzone(unsigned char *image, size_t image_size,
-                                  uint64_t text_vaddr, uint64_t text_size,
-                                  unsigned char *tramp_buf, size_t tramp_cap) {
-#ifdef _WIN32
+extern "C" bool aot_patch_redzone_mode(unsigned char *image, size_t image_size,
+                                        uint64_t text_vaddr, uint64_t text_size,
+                                        unsigned char *tramp_buf, size_t tramp_cap,
+                                        RcRedZoneMode mode) {
+#if defined(_WIN32) || defined(RC_REDZONE_HOST_TEST)
+    if (mode == RC_REDZONE_OFF) {
+        return true;
+    }
     if (!image || image_size == 0 || text_size == 0 || !tramp_buf || tramp_cap == 0) {
         fprintf(stderr, "[RedZone AOT] Invalid parameters\n");
         return false;
     }
 
-    const unsigned char *eh_hdr = FindEhFrameHdr(image, image_size);
-    if (!eh_hdr) {
-        fprintf(stderr, "[RedZone AOT] .eh_frame_hdr pattern not found in image\n");
-        return false;
-    }
-
-    uintptr_t eh_hdr_start = reinterpret_cast<uintptr_t>(eh_hdr);
-    uintptr_t eh_hdr_end = reinterpret_cast<uintptr_t>(image + image_size);
-
-    Dwarf::EHHeaderInfo hdr_info{};
-    if (!Dwarf::DecodeEHHdr(eh_hdr_start, eh_hdr_end, hdr_info)) {
-        fprintf(stderr, "[RedZone AOT] Failed to decode .eh_frame_hdr at image +0x%llx\n",
-                (unsigned long long)(eh_hdr - image));
-        return false;
-    }
+    const uint64_t seg_start = reinterpret_cast<uint64_t>(image + text_vaddr);
+    const uint64_t seg_end = seg_start + text_size;
 
     std::vector<uintptr_t> function_starts;
-    if (!Dwarf::DecodeEHHdrTable(hdr_info, eh_hdr_end, function_starts)) {
-        fprintf(stderr, "[RedZone AOT] Failed to decode EH table (fde_count: %zu)\n", hdr_info.fde_count);
+    if (CollectSegmentFunctionStarts(image, image_size, seg_start, seg_end, function_starts) == 0) {
+        fprintf(stderr, "[RedZone AOT] No matching .eh_frame_hdr found for segment +0x%llx (size 0x%llx)\n",
+                (unsigned long long)text_vaddr, (unsigned long long)text_size);
         return false;
     }
 
-    printf("[RedZone AOT] Found .eh_frame_hdr at image +0x%llx (%zu functions registered in DWARF EH table)\n",
-           (unsigned long long)(eh_hdr - image), function_starts.size());
-
-    static bool s_module_registered = false;
-    if (!s_module_registered) {
+    if (GetContainingModule(image) == nullptr) {
         RegisterPatchModule(image, image_size, tramp_buf, tramp_cap);
-        s_module_registered = true;
     }
 
-    uint64_t seg_start = reinterpret_cast<uint64_t>(image + text_vaddr);
-    RedZonePatchResult res = PatchRedZoneMemoryInstructions(seg_start, text_size, function_starts);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool enable_frame = (mode == RC_REDZONE_FRAME);
+    FramePlanStats frame_stats{};
+    RedZonePatchResult res = PatchSegmentStatically(
+        seg_start, text_size, function_starts, true, enable_frame, nullptr, &frame_stats);
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
 
     auto* module = GetContainingModule(reinterpret_cast<void*>(seg_start));
     size_t tramp_used = module ? module->trampoline_gen.getSize() : 0;
-    printf("[RedZone AOT] Static patching complete: %llu functions scanned (%llu red-zone functions), "
-           "%llu / %llu memory accesses protected (%llu short, %llu stack-dep, %llu control-flow, %llu unrelocatable), "
+    printf("[RedZone AOT] Static patching complete in %lld ms: %llu functions scanned "
+           "(%llu red-zone, %llu frame-transformed), "
+           "%llu / %llu fallback memory accesses protected (%llu short, %llu stack-dep, %llu control-flow, %llu unrelocatable), "
            "%zu / %zu bytes trampolines used.\n",
+           static_cast<long long>(elapsed_ms),
            (unsigned long long)res.function_count,
            (unsigned long long)res.red_zone_function_count,
+           (unsigned long long)res.frame_transformed_function_count,
            (unsigned long long)res.patched_memory_instruction_count,
            (unsigned long long)res.memory_instruction_count,
            (unsigned long long)res.short_memory_instruction_count,
@@ -1762,11 +3126,31 @@ extern "C" bool aot_patch_redzone(unsigned char *image, size_t image_size,
            (unsigned long long)res.control_flow_memory_instruction_count,
            (unsigned long long)res.unrelocatable_memory_instruction_count,
            tramp_used, tramp_cap);
+    if (enable_frame) {
+        printf("[RedZone AOT] Frame transform breakdown: applied=%llu, "
+               "rejected(not_eligible=%llu, ext_entry=%llu, call_or_rsp=%llu, disp_size=%llu, "
+               "cfg_rsp=%llu, span=%llu, tramp=%llu)\n",
+               (unsigned long long)frame_stats.applied,
+               (unsigned long long)frame_stats.reject_not_eligible,
+               (unsigned long long)frame_stats.reject_ext_entry,
+               (unsigned long long)frame_stats.reject_call_or_rsp,
+               (unsigned long long)frame_stats.reject_disp_size,
+               (unsigned long long)frame_stats.reject_cfg_rsp,
+               (unsigned long long)frame_stats.reject_span,
+               (unsigned long long)frame_stats.reject_trampoline);
+    }
 
     return true;
 #else
     (void)image; (void)image_size; (void)text_vaddr; (void)text_size;
-    (void)tramp_buf; (void)tramp_cap;
+    (void)tramp_buf; (void)tramp_cap; (void)mode;
     return true;
 #endif
+}
+
+extern "C" bool aot_patch_redzone(unsigned char *image, size_t image_size,
+                                  uint64_t text_vaddr, uint64_t text_size,
+                                  unsigned char *tramp_buf, size_t tramp_cap) {
+    return aot_patch_redzone_mode(image, image_size, text_vaddr, text_size,
+                                  tramp_buf, tramp_cap, RC_REDZONE_FRAME);
 }
