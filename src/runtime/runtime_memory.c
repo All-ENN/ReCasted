@@ -576,21 +576,31 @@ extern void rcgpu_drain_stream_copies(void);
 extern void rcgpu_wait_idle(void);
 
 static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
-    if (flags & MAP_FIXED_FLAG) {
-        rcgpu_wait_idle();
-        rcgpu_drain_stream_copies();
-    }
     void *requested = out ? *out : NULL;
-    write_lock();
     uint64_t eff_align = alignment ? alignment : PAGE;
-    if ((flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE) && out && *out &&
-        !((uintptr_t)*out % PAGE) && size && !(size % PAGE) && physical >= 0 &&
-        !((uint64_t)physical % PAGE) && valid_alignment(eff_align) && !(prot & ~0x37) &&
-        direct_range_allocated((uint64_t)physical, size)) {
-        flush_unmap_outside_write_lock(0, (uintptr_t)*out, size);
+    int32_t result;
+    for (int did_wait = 0;;) {
+        write_lock();
+        if ((flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE) && out && *out &&
+            !((uintptr_t)*out % PAGE) && size && !(size % PAGE) && physical >= 0 &&
+            !((uint64_t)physical % PAGE) && valid_alignment(eff_align) && !(prot & ~0x37) &&
+            direct_range_allocated((uint64_t)physical, size)) {
+            uintptr_t addr = (uintptr_t)*out;
+            if (size <= UINTPTR_MAX - addr && overlaps(addr, addr + size, 1)) {
+                if (!did_wait) {
+                    write_unlock();
+                    rcgpu_wait_idle();
+                    rcgpu_drain_stream_copies();
+                    did_wait = 1;
+                    continue;
+                }
+                flush_unmap_outside_write_lock(0, addr, size);
+            }
+        }
+        result = map_direct_locked(out, size, prot, flags, physical, alignment);
+        write_unlock();
+        break;
     }
-    int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
-    write_unlock();
     flush_hooks();
     if (!result) printf("Runtime: mapped direct memory %p (hint %p), size=%" PRIu64 ", prot=0x%x\n", *out, requested, size, prot);
     return result;
@@ -678,19 +688,29 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
     return result;
 }
 static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
-    if (flags & MAP_FIXED_FLAG) {
-        rcgpu_wait_idle();
-        rcgpu_drain_stream_copies();
-    }
     void *requested = inout ? *inout : NULL;
-    write_lock();
-    if ((flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE) && inout && *inout &&
-        !((uintptr_t)*inout % PAGE) && size && !(size % PAGE) && !(prot & ~0x37) &&
-        flexible_bytes + size <= FLEXIBLE_SIZE) {
-        flush_unmap_outside_write_lock(0, (uintptr_t)*inout, size);
+    int32_t result;
+    for (int did_wait = 0;;) {
+        write_lock();
+        if ((flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE) && inout && *inout &&
+            !((uintptr_t)*inout % PAGE) && size && !(size % PAGE) && !(prot & ~0x37) &&
+            flexible_bytes + size <= FLEXIBLE_SIZE) {
+            uintptr_t addr = (uintptr_t)*inout;
+            if (size <= UINTPTR_MAX - addr && overlaps(addr, addr + size, 1)) {
+                if (!did_wait) {
+                    write_unlock();
+                    rcgpu_wait_idle();
+                    rcgpu_drain_stream_copies();
+                    did_wait = 1;
+                    continue;
+                }
+                flush_unmap_outside_write_lock(0, addr, size);
+            }
+        }
+        result = map_flexible_locked(inout, size, prot, flags);
+        write_unlock();
+        break;
     }
-    int32_t result=map_flexible_locked(inout,size,prot,flags);
-    write_unlock();
     flush_hooks();
     if (!result) printf("Runtime: mapped flexible memory %p (hint %p), size=%" PRIu64 ", prot=0x%x\n", *inout, requested, size, prot);
     else fprintf(stderr,"Runtime: flexible map of %" PRIu64 " bytes failed (0x%x), in use=%" PRIu64 "\n",
@@ -785,20 +805,48 @@ static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, vo
 }
 static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
     if (!entries || count<0) return INVALID;
-    rcgpu_wait_idle();
-    rcgpu_drain_stream_copies();
-    /* Early GPU unmap for batch unmap entries before host memory is altered */
-    if (hook_unmap) {
-        for (int i = 0; i < count; ++i) {
-            if (entries[i].operation == 1 && entries[i].length) {
-                uintptr_t addr = (uintptr_t)entries[i].start;
-                if (!(addr % PAGE)) hook_unmap(addr, align_up(entries[i].length, PAGE));
+    if (!count) { if (processed) *processed=0; return 0; }
+    int32_t result=0; int done=0;
+    const int allow_overwrite = (flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE);
+    for (int did_wait = 0;;) {
+        write_lock();
+        if (!did_wait) {
+            int needs_idle = 0;
+            for (int i = 0; i < count; ++i) {
+                if (entries[i].operation == 1 && entries[i].length) {
+                    needs_idle = 1;
+                    break;
+                }
+                if (allow_overwrite && (entries[i].operation == 0 || entries[i].operation == 3) &&
+                    entries[i].start && !((uintptr_t)entries[i].start % PAGE) && entries[i].length) {
+                    uintptr_t addr = (uintptr_t)entries[i].start;
+                    uint64_t len = align_up(entries[i].length, PAGE);
+                    if (len <= UINTPTR_MAX - addr && overlaps(addr, addr + len, 1)) {
+                        needs_idle = 1;
+                        break;
+                    }
+                }
+            }
+            if (needs_idle) {
+                write_unlock();
+                rcgpu_wait_idle();
+                rcgpu_drain_stream_copies();
+                /* Early GPU unmap for batch unmap entries before host memory is altered */
+                if (hook_unmap) {
+                    for (int i = 0; i < count; ++i) {
+                        if (entries[i].operation == 1 && entries[i].length) {
+                            uintptr_t addr = (uintptr_t)entries[i].start;
+                            if (!(addr % PAGE)) hook_unmap(addr, align_up(entries[i].length, PAGE));
+                        }
+                    }
+                }
+                did_wait = 1;
+                continue;
             }
         }
+        break;
     }
-    int32_t result=0; int done=0;
-    write_lock();
-    if (hook_unmap && (flags & MAP_FIXED_FLAG) && !(flags & MAP_NO_OVERWRITE)) {
+    if (hook_unmap && allow_overwrite) {
         for (int i = 0; i < count; ++i) {
             if ((entries[i].operation == 0 || entries[i].operation == 3) &&
                 entries[i].start && !((uintptr_t)entries[i].start % PAGE) && entries[i].length) {
