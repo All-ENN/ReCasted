@@ -37,6 +37,7 @@ Scheduler::Scheduler(const Instance& instance, bool async_backend)
 Scheduler::~Scheduler() {
     SyncBackendIfAny();
     priority_pending_ops_thread = {};
+    occlusion_.reset();
     cmd_stream_.reset();
 #if TRACY_GPU_ENABLED
     std::free(profiler_scope);
@@ -165,6 +166,9 @@ void Scheduler::BackendBeginRendering(const RenderState& new_state) {
     };
 
     sessions.back().primary.beginRendering(rendering_info);
+    if (occlusion_ && occlusion_->IsStarted()) {
+        occlusion_->OnBeginRenderPass(sessions.back().primary);
+    }
 }
 
 void Scheduler::BackendEndRendering() {
@@ -172,7 +176,13 @@ void Scheduler::BackendEndRendering() {
         return;
     }
     backend_is_rendering_ = false;
+    if (occlusion_ && occlusion_->IsStarted()) {
+        occlusion_->OnEndRenderPass(sessions.back().primary);
+    }
     sessions.back().primary.endRendering();
+    if (occlusion_ && occlusion_->IsStarted()) {
+        occlusion_->OnOutsideRenderPass(sessions.back().primary);
+    }
     if (prof_active_rp_ != kInvalidProfZone && prof_active_rp_ < prof_zones_.size()) [[unlikely]] {
         auto& z = prof_zones_[prof_active_rp_];
         if (z.q_end == kInvalidProfZone && prof_pool_ && !sessions.empty()) {
@@ -712,6 +722,9 @@ void Scheduler::BeginSession() {
     Check(session.primary.begin(begin_info));
 
     BeginSessionTimestamp();
+    if (occlusion_ && occlusion_->IsStarted()) {
+        occlusion_->OnOutsideRenderPass(session.primary);
+    }
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
@@ -738,6 +751,9 @@ void Scheduler::EndSession() {
     }
 
     BackendEndRendering();
+    if (occlusion_ && occlusion_->IsStarted()) {
+        pending_occl_batch_ = occlusion_->RecordResolve(session.primary);
+    }
     if (active_ts_slot_ >= 0 && ts_pool_) {
         session.primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *ts_pool_,
                                        static_cast<u32>(active_ts_slot_) * 2 + 1);
@@ -827,6 +843,13 @@ void Scheduler::BackendSubmit(SubmitInfo& info, u64 signal_value, FlushReason re
         active_ts_slot_ = -1;
     }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+    if (pending_occl_batch_) {
+        DeferPriorityOperationAt(signal_value,
+                                 [this, batch = std::move(*pending_occl_batch_)]() mutable {
+                                     occlusion_->CompleteResolve(std::move(batch));
+                                 });
+        pending_occl_batch_.reset();
+    }
 
     work_semaphore.Refresh();
     DrainTimestamps();
@@ -1129,6 +1152,23 @@ void Scheduler::ClearColorImage(vk::Image image, vk::ImageLayout layout,
     } else {
         CommandBuffer().clearColorImage(image, layout, &color, static_cast<u32>(ranges.size()),
                                         ranges.data());
+    }
+}
+
+void Scheduler::OcclusionEvent(VAddr address, u32 pairs) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushOcclusionEvent(address, pairs);
+    } else {
+        BackendOcclusionEvent(address, pairs);
+    }
+}
+
+void Scheduler::BackendOcclusionEvent(VAddr address, u32 pairs) {
+    if (!occlusion_) {
+        occlusion_ = std::make_unique<OcclusionQueries>(instance);
+    }
+    if (!sessions.empty()) {
+        occlusion_->RecordEvent(sessions.back().primary, backend_is_rendering_, address, pairs);
     }
 }
 

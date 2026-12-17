@@ -18,6 +18,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/vk_occlusion.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 #include "vulkan/vulkan.hpp"
@@ -612,6 +613,9 @@ public:
     /// Ends current rendering scope.
     void EndRendering();
 
+    /// Records a ZpassDone occlusion query counter dump at `address` for `pairs` depth blocks.
+    void OcclusionEvent(VAddr address, u32 pairs);
+
     /// Starts a new session.
     void BeginSession();
 
@@ -747,6 +751,7 @@ private:
     }
     void BackendBeginRendering(const RenderState& new_state);
     void BackendEndRendering();
+    void BackendOcclusionEvent(VAddr address, u32 pairs);
     void BackendSubmit(SubmitInfo& info, u64 signal_tick, FlushReason reason);
     void BackendProfStartFrame();
     void BackendProfEndFrame(u64 end_tick);
@@ -792,6 +797,8 @@ private:
     std::queue<PendingOp> priority_pending_ops;
     std::mutex priority_pending_ops_mutex;
     std::condition_variable_any priority_pending_ops_cv;
+    std::unique_ptr<OcclusionQueries> occlusion_{};
+    std::optional<OcclusionQueries::ResolveBatch> pending_occl_batch_{};
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;

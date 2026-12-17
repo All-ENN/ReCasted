@@ -211,7 +211,7 @@ public:
         u64 draws;            // graphics draws submitted by the guest
         u64 predicated_draws; // ... of which carry the predicate header bit
         u64 dispatches;       // compute dispatches
-        u64 occlusion_events; // ZpassDone events answered with a fake count
+        u64 occlusion_events; // ZpassDone events submitted by the guest
         u64 set_predication;  // SET_PREDICATION packets (currently ignored)
     };
     PacketStats packet_stats{};

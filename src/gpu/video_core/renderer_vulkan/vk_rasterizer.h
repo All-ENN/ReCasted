@@ -124,6 +124,8 @@ public:
     void Finish();
     void OnSubmit();
     void OnFence();
+    [[nodiscard]] bool OcclusionTranslated() const noexcept;
+    void OcclusionEvent(VAddr address, u32 pairs);
 
     // Scopes a guest-copy hold to one packet run: the caller yields to guest
     // threads between runs and the submit loop sleeps, so the hold must not

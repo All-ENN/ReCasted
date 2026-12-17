@@ -43,6 +43,7 @@ enum class CpStageOp : u16 {
     DmaFillBuffer,
     DmaCopyBuffer,
     OnFence,
+    OcclusionEvent,
     Flush,
     TickFrame,
     ScopeMarker,
@@ -260,6 +261,13 @@ struct alignas(8) CpFlushPayload {
     u8 pad[6];
 };
 static_assert(std::is_trivially_copyable_v<CpFlushPayload>);
+
+struct alignas(8) CpOcclusionEventPayload {
+    VAddr address;
+    u32 pairs;
+    u32 pad;
+};
+static_assert(std::is_trivially_copyable_v<CpOcclusionEventPayload>);
 
 struct SyncWaiter {
     std::atomic<u32> state{0}; // 0=busy, 1=waiting, 2=done

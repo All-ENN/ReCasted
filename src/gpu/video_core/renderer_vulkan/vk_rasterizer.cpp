@@ -1422,7 +1422,7 @@ void Rasterizer::OnSubmit() {
     const u64 frame = DebugState.GetFrameNum();
     // Guest packet census. Deliberately outside the skipcache gate below: it describes what the
     // title submits, not how this fork caches. A non-zero occl or setpred means the title drives
-    // the occlusion path, which shadPS4 currently answers with a fixed "visible" result.
+    // the occlusion path.
     static u64 last_packet_frame = 0;
     const bool report_telemetry = perf_log_ && frame - last_packet_frame >= 300;
     bool parked_for_telemetry = false;
@@ -2150,6 +2150,22 @@ void Rasterizer::OnFence() {
         DropCopyHold(hold_drops_wait_);
     }
     texture_cache.ProcessDownloadImages();
+}
+
+bool Rasterizer::OcclusionTranslated() const noexcept {
+    return EmulatorSettings.IsOcclusionQueriesEnabled();
+}
+
+void Rasterizer::OcclusionEvent(VAddr address, u32 pairs) {
+    if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
+        u8* dst = cp_stage_stream_->BeginPacket(CpStageOp::OcclusionEvent,
+                                                sizeof(CpOcclusionEventPayload));
+        const CpOcclusionEventPayload payload{address, pairs, 0};
+        std::memcpy(dst, &payload, sizeof(payload));
+        cp_stage_stream_->CommitPacket(!in_packet_run_);
+        return;
+    }
+    scheduler.OcclusionEvent(address, pairs);
 }
 
 void Rasterizer::EmitVramTelemetry(u64 frame) {
@@ -8186,6 +8202,12 @@ void Rasterizer::ExecuteCpStagePacket(const CpStageHeader& hdr, const u8* payloa
     }
     case CpStageOp::OnFence: {
         texture_cache.ProcessDownloadImages();
+        break;
+    }
+    case CpStageOp::OcclusionEvent: {
+        CpOcclusionEventPayload p{};
+        std::memcpy(&p, payload, sizeof(p));
+        scheduler.OcclusionEvent(p.address, p.pairs);
         break;
     }
     case CpStageOp::Flush: {

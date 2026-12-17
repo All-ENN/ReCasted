@@ -215,6 +215,11 @@ struct ProfTagRpPayload {
     u64 ps_hash;
 };
 
+struct OcclusionEventPayload {
+    VAddr address;
+    u32 pairs;
+};
+
 struct SubmitPayload {
     SubmitInfo info;
     u64 signal_tick;
@@ -1051,6 +1056,12 @@ void VkCmdStream::PushProfTagRp(u64 ps_hash) {
     CommitPacket(pending_total_);
 }
 
+void VkCmdStream::PushOcclusionEvent(VAddr address, u32 pairs) {
+    u8* out = BeginPacket(VkCmdOp::OcclusionEvent, sizeof(OcclusionEventPayload));
+    WritePOD(out, OcclusionEventPayload{address, pairs});
+    CommitPacket(pending_total_);
+}
+
 void VkCmdStream::PushSubmit(const SubmitInfo& info, u64 signal_tick, u8 reason) {
     u8* out = BeginPacket(VkCmdOp::Submit, sizeof(SubmitPayload));
     WritePOD(out, SubmitPayload{info, signal_tick, reason});
@@ -1426,6 +1437,11 @@ void VkCmdStream::ExecutePacket(const VkCmdHeader* header, const u8* payload) {
     case VkCmdOp::ProfTagRp: {
         const auto p = ReadPOD<ProfTagRpPayload>(payload);
         scheduler_.BackendProfTagRp(p.ps_hash);
+        break;
+    }
+    case VkCmdOp::OcclusionEvent: {
+        const auto p = ReadPOD<OcclusionEventPayload>(payload);
+        scheduler_.BackendOcclusionEvent(p.address, p.pairs);
         break;
     }
     case VkCmdOp::Submit: {

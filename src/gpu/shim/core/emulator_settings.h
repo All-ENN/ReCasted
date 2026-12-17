@@ -194,6 +194,7 @@ public:
     bool IsDynStateMemo() { return true; }
     bool IsRuntimeInfoStampGate() { return true; }
     bool IsOccludeAll() { static const auto value = Flag("RC_OCCLUDE_ALL", nullptr, false); return value; }
+    bool IsOcclusionQueriesEnabled() { static const auto value = Flag("RC_OCCLUSION_QUERIES", "BB_OCCLUSION_QUERIES", true); return value; }
     u32 GetFlushDrawInterval() { static const auto value = u32(Number("RC_FLUSH_DRAW_INTERVAL", "BB_FLUSH_DRAW_INTERVAL", 512)); return value; }
     bool IsPipelineKeyStampReuse() { return true; }
     bool IsShaderParamsMemo() { return true; }

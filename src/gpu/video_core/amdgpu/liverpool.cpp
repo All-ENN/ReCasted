@@ -1140,8 +1140,13 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
                 // immediately
                 regs.cp_strmout_cntl.offset_update_done = 1;
             } else if (event->event_index.Value() == EventIndex::ZpassDone) {
-                if (event->event_type.Value() == EventType::PixelPipeStatDump) {
+                if (event->event_type.Value() == EventType::PixelPipeStatDump ||
+                    event->event_type.Value() == EventType::ZpassDone) {
                     ++packet_stats.occlusion_events;
+                    if (!occlude_all_ && rasterizer && rasterizer->OcclusionTranslated()) {
+                        rasterizer->OcclusionEvent(event->Address<VAddr>(), u32(num_counter_pairs));
+                        break;
+                    }
                     static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                     static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
                     u64* results = event->Address<u64*>();
