@@ -46,7 +46,16 @@ public:
         return images_view[image_index];
     }
 
+    static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
+        .format = vk::Format::eA2B10G10R10UnormPack32,
+        .colorSpace = vk::ColorSpaceKHR::eHdr10St2084EXT,
+    };
+
     vk::SurfaceFormatKHR GetSurfaceFormat() const {
+        return needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
+    }
+
+    vk::SurfaceFormatKHR GetSDRSurfaceFormat() const {
         return surface_format;
     }
 

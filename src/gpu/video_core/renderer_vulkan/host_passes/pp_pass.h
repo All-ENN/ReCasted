@@ -20,13 +20,15 @@ public:
         u32 srgb_input = 0;
     };
 
-    void Create(vk::Device device, vk::Format surface_format);
+    void Create(vk::Device device, vk::Format surface_format,
+                vk::Format hdr_format = vk::Format::eUndefined);
 
     void Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk::Extent2D input_size,
                 Frame& output, Settings settings);
 
 private:
     vk::UniquePipeline pipeline{};
+    vk::UniquePipeline pipeline_hdr{};
     vk::UniquePipelineLayout pipeline_layout{};
     vk::UniqueDescriptorSetLayout desc_set_layout{};
     vk::UniqueSampler sampler{};

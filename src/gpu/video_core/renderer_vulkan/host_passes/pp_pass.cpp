@@ -16,7 +16,8 @@
 
 namespace Vulkan::HostPasses {
 
-void PostProcessingPass::Create(vk::Device device, const vk::Format surface_format) {
+void PostProcessingPass::Create(vk::Device device, const vk::Format surface_format,
+                                  const vk::Format hdr_format) {
     boost::container::static_vector<vk::DescriptorSetLayoutBinding, 2> bindings{
         {
             .binding = 0,
@@ -72,7 +73,7 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
     pipeline_layout =
         Check<"create pp pipeline layout">(device.createPipelineLayoutUnique(layout_info));
 
-    const std::array pp_color_formats{
+    std::array pp_color_formats{
         surface_format,
     };
     const vk::PipelineRenderingCreateInfo pipeline_rendering_ci{
@@ -167,6 +168,12 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
     pipeline = Check<"create post process pipeline">(device.createGraphicsPipelineUnique(
         /*pipeline_cache*/ {}, pipeline_info));
 
+    if (hdr_format != vk::Format::eUndefined && hdr_format != surface_format) {
+        pp_color_formats[0] = hdr_format;
+        pipeline_hdr = Check<"create post process hdr pipeline">(device.createGraphicsPipelineUnique(
+            /*pipeline_cache*/ {}, pipeline_info));
+    }
+
     // Once pipeline is compiled, we don't need the shader module anymore
     device.destroyShaderModule(vs_module);
     device.destroyShaderModule(fs_module);
@@ -232,7 +239,8 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         },
     };
 
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                        (frame.is_hdr && pipeline_hdr) ? *pipeline_hdr : *pipeline);
     // A pipeline bound outside the dedup path; the bump makes the dedup
     // treat its last bound handle as unknown.
     VideoCore::Skipcache::Framework::Instance().BumpForeignPipelineGen(0);

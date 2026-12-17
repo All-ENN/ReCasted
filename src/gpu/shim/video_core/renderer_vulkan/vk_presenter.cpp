@@ -156,7 +156,9 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 
     fsr_pass.Create(device, instance.GetAllocator(), num_images);
-    pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
+    pp_pass.Create(device, swapchain.GetSurfaceFormat().format,
+                   swapchain.HasHDR() ? Swapchain::SURFACE_FORMAT_HDR.format
+                                      : vk::Format::eUndefined);
 
     std::unique_ptr<VideoCore::Precompile::PrecompileSplashLayer> splash_layer;
     VideoCore::Precompile::PrecompileProgress* active_progress = nullptr;
@@ -243,7 +245,9 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
         vmaDestroyImage(instance.GetAllocator(), frame->image, frame->allocation);
     }
 
-    const vk::Format format = swapchain.GetSurfaceFormat().format;
+    const bool is_hdr = swapchain.GetHDR();
+    const vk::Format format =
+        is_hdr ? Swapchain::SURFACE_FORMAT_HDR.format : swapchain.GetSDRSurfaceFormat().format;
     const vk::ImageCreateInfo image_info = {
         .flags = vk::ImageCreateFlagBits::eMutableFormat,
         .imageType = vk::ImageType::e2D,
@@ -295,7 +299,7 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     frame->width = width;
     frame->height = height;
 
-    frame->is_hdr = swapchain.GetHDR();
+    frame->is_hdr = is_hdr;
 }
 
 Frame* Presenter::PrepareLastFrame() {
@@ -452,9 +456,11 @@ Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGro
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
-    pp_settings.srgb_input =
+    HostPasses::PostProcessingPass::Settings pp = pp_settings;
+    pp.hdr = frame->is_hdr ? 1u : 0u;
+    pp.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
-    pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
+    pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp);
 
     DebugState.game_resolution = {image_size.width, image_size.height};
     DebugState.output_resolution = {frame->width, frame->height};
