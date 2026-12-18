@@ -309,6 +309,7 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("aspect_ratio")) cfg.graphics.aspect_ratio = g["aspect_ratio"].get<std::string>();
             if (g.contains("upscale_quality")) cfg.graphics.upscale_quality = g["upscale_quality"].get<std::string>();
             if (g.contains("fullscreen")) cfg.graphics.fullscreen = g["fullscreen"].get<bool>();
+            if (g.contains("hdr")) cfg.graphics.hdr = g["hdr"].get<bool>();
             if (g.contains("window_width")) cfg.graphics.window_width = g["window_width"].get<int>();
             if (g.contains("window_height")) cfg.graphics.window_height = g["window_height"].get<int>();
             if (g.contains("internal_width")) cfg.graphics.internal_width = g["internal_width"].get<int>();
@@ -374,7 +375,20 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
         if (j.contains("experimental")) {
             const auto& ex = j["experimental"];
             if (ex.contains("occlude_all")) cfg.experimental.occlude_all = ex["occlude_all"].get<bool>();
-            if (ex.contains("red_zone")) cfg.experimental.red_zone = ex["red_zone"].get<bool>();
+            if (ex.contains("red_zone")) {
+                if (ex["red_zone"].is_boolean()) {
+                    cfg.experimental.red_zone_mode = ex["red_zone"].get<bool>() ? "frame" : "off";
+                } else if (ex["red_zone"].is_string()) {
+                    const std::string rz = ex["red_zone"].get<std::string>();
+                    if (rz == "legacy") {
+                        cfg.experimental.red_zone_mode = "legacy";
+                    } else if (rz == "frame" || rz == "1" || rz == "true" || rz == "on") {
+                        cfg.experimental.red_zone_mode = "frame";
+                    } else {
+                        cfg.experimental.red_zone_mode = "off";
+                    }
+                }
+            }
             if (ex.contains("sync_readbacks")) cfg.experimental.sync_readbacks = ex["sync_readbacks"].get<bool>();
         }
 
@@ -449,6 +463,7 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"aspect_ratio", graphics.aspect_ratio},
             {"upscale_quality", graphics.upscale_quality},
             {"fullscreen", graphics.fullscreen},
+            {"hdr", graphics.hdr},
             {"window_width", graphics.window_width},
             {"window_height", graphics.window_height},
             {"internal_width", graphics.internal_width},
@@ -494,7 +509,7 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
 
         j["experimental"] = {
             {"occlude_all", experimental.occlude_all},
-            {"red_zone", experimental.red_zone},
+            {"red_zone", experimental.red_zone_mode},
             {"sync_readbacks", experimental.sync_readbacks}
         };
 

@@ -183,6 +183,12 @@ void LauncherUI::RenderManualEditTab() {
             "Environment Variable", false,
             config_.graphics.fullscreen ? "RC_FULLSCREEN=1" : "(Default windowed: 0)");
 
+        // 12b. HDR Output
+        Row("HDR Output",
+            config_.graphics.hdr ? "Enabled (HDR10)" : "Disabled (Default)",
+            "Environment Variable", false,
+            config_.graphics.hdr ? "RC_HDR=1" : "(Default disabled: 0)");
+
         // 13. Window Dimensions
         std::string win_val = std::to_string(config_.graphics.window_width) + "x" + std::to_string(config_.graphics.window_height);
         std::string win_rule = "RC_WINDOW_WIDTH=" + std::to_string(config_.graphics.window_width) + ", RC_WINDOW_HEIGHT=" + std::to_string(config_.graphics.window_height);
@@ -206,16 +212,22 @@ void LauncherUI::RenderManualEditTab() {
         Row("Game Language", lang_name, "Environment Variable", false, lang_rule.c_str());
 
         // 17. Experimental Occlusion Freeze
-        Row("Occlude All Lights",
-            config_.experimental.occlude_all ? "Active (Freeze ZpassDone)" : "Disabled (Default)",
+        Row("Occlusion Queries",
+            config_.experimental.occlude_all ? "Disabled (Force Occlude All)" : "Hardware Queries (Default)",
             "Environment Variable", false,
-            config_.experimental.occlude_all ? "RC_OCCLUDE_ALL=1" : "(Default disabled: 0)");
+            config_.experimental.occlude_all ? "RC_OCCLUDE_ALL=1" : "(Default: real queries)");
 
         // 18. Experimental Red Zone AOT
-        Row("Red Zone Protection",
-            config_.experimental.red_zone ? "Active (Intel 11th+ Gen)" : "Disabled (Default, Fast)",
-            "Environment Variable", false,
-            config_.experimental.red_zone ? "RC_RED_ZONE=1" : "(Default disabled: 0)");
+        const char* rz_val = "Off (Default, Fastest)";
+        const char* rz_rule = "(Default disabled: 0)";
+        if (config_.experimental.red_zone_mode == "frame") {
+            rz_val = "Frame + Fallback (Intel 11th+ Gen)";
+            rz_rule = "RC_RED_ZONE=frame";
+        } else if (config_.experimental.red_zone_mode == "legacy") {
+            rz_val = "Legacy Only (Fallback)";
+            rz_rule = "RC_RED_ZONE=legacy";
+        }
+        Row("Red Zone Protection", rz_val, "Environment Variable", false, rz_rule);
 
         // 19. Experimental Synchronous Linear Readbacks
         Row("Synchronous Readbacks",

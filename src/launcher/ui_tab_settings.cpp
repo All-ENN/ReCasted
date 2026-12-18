@@ -75,13 +75,23 @@ void LauncherUI::RenderSettingsTab() {
     bool file_changed = false;
 
     if (ShouldShowIntelWarning()) {
-        rc::ui::DrawCalloutBanner(
-            "IntelWarningBanner",
-            "Intel CPU on Windows detected",
-            "On 11th Gen or newer Intel CPUs, enable \"Intel Red Zone Protection\" in Compatibility below if the game crashes on startup. If you see stretched geometry, enable a CPU Skinning Fix patch in the Patches tab.",
-            UITheme::BgRedAlert(),
-            UITheme::ColorRed(),
-            UITheme::ColorRed());
+        if (config_.experimental.red_zone_mode == "off") {
+            rc::ui::DrawCalloutBanner(
+                "IntelWarningBanner",
+                "Intel CPU on Windows detected",
+                "Red Zone Protection is currently Off. On 11th+ Gen Intel CPUs this can cause crashes or exploded geometry — set Protection Mode to \"Frame + Fallback\" in Intel Red Zone Protection below.",
+                UITheme::BgRedAlert(),
+                UITheme::ColorRed(),
+                UITheme::ColorRed());
+        } else {
+            rc::ui::DrawCalloutBanner(
+                "IntelWarningBanner",
+                "Intel CPU on Windows — Protection Active",
+                "Red Zone Protection is enabled below. If crashes persist, try \"Legacy Only\" — and if 3D models stretch or explode, also enable a \"[Legacy]\" CPU Skinning Fix in the Patches tab.",
+                UITheme::BgCyanTint(),
+                UITheme::BorderActive(),
+                UITheme::ColorCyan());
+        }
         ImGui::Dummy(ImVec2(0, 10.0f * scale_));
     }
 
@@ -275,16 +285,21 @@ void LauncherUI::RenderSettingsTab() {
             ImGui::TableSetColumnIndex(1);
         }
 
-        // --- CONDITIONAL ROW: Window Size (only when Windowed) ---
+        // --- ROW 4: HDR Output & Conditional Window Size ---
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        rc::ui::RenderSettingRowCheckbox(
+            "HDR Output (HDR10)",
+            "Enables HDR10 (Rec.2020 PQ) output when supported by your display and OS.",
+            "##HdrOutput", &config_.graphics.hdr, nullptr, &changed);
+
+        ImGui::TableSetColumnIndex(1);
         if (!config_.graphics.fullscreen) {
-            ImGui::TableNextRow(0, 0.0f);
-            ImGui::TableSetColumnIndex(0);
             rc::ui::RenderSettingRowResolution(
                 "Window Size",
                 "Desktop window size when running in windowed mode.",
                 "##WinW", "##WinH",
                 &config_.graphics.window_width, &config_.graphics.window_height, &changed);
-            ImGui::TableSetColumnIndex(1);
         }
 
         ImGui::EndTable();
@@ -467,7 +482,59 @@ void LauncherUI::RenderSettingsTab() {
 
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
 
-    // 3. VISUALS & SHADER CACHE
+    // 4. INTEL RED ZONE PROTECTION
+    rc::ui::BeginSectionPanel(
+        "RedZonePanel",
+        "INTEL RED ZONE PROTECTION",
+        "11th+ Gen Intel CPUs on Windows can randomly overwrite PS4 stack data (the \"Red Zone\"), causing crashes or exploded 3D models. Leave this Off on AMD or Linux.");
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("RedZoneGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        {
+            static constexpr const char* kRedZoneIds[] = {"off", "frame", "legacy"};
+            static constexpr const char* kRedZoneLabels[] = {
+                "Off (Default / AMD & Linux)",
+                "Frame + Fallback (Recommended)",
+                "Legacy Only"
+            };
+            int rz_idx = 0;
+            if (config_.experimental.red_zone_mode == "frame") rz_idx = 1;
+            else if (config_.experimental.red_zone_mode == "legacy") rz_idx = 2;
+
+            bool rz_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "Protection Mode",
+                "Auto-enabled to Frame + Fallback on Intel + Windows after accepting the warning.",
+                "##RedZoneMode", &rz_idx, kRedZoneLabels, 3, &rz_changed);
+            if (rz_changed && rz_idx >= 0 && rz_idx < 3) {
+                config_.experimental.red_zone_mode = kRedZoneIds[rz_idx];
+                changed = true;
+            }
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        ImGui::BeginGroup();
+        if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+        ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
+        ImGui::TextWrapped(
+            "Use \"Frame + Fallback\" on Intel + Windows. If issues persist, switch to \"Legacy Only\" — and if 3D models stretch or explode (not everyone gets geometry bugs, even when crashing), also enable a \"[Legacy]\" CPU Skinning Fix in the Patches tab.");
+        ImGui::PopStyleColor();
+        if (LauncherFonts::Small) ImGui::PopFont();
+        ImGui::EndGroup();
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+
+    rc::ui::EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 5. VISUALS & SHADER CACHE
     rc::ui::BeginSectionPanel("VisualsShaderPanel", "VISUALS & SHADER CACHE", nullptr);
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("VisualsShaderGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
@@ -643,28 +710,24 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::TableNextRow(0, 0.0f);
         ImGui::TableSetColumnIndex(0);
         rc::ui::RenderSettingRowCheckbox(
-            "Intel Red Zone Protection",
-            "Prevents startup crashes on 11th+ Gen Intel CPUs on Windows.",
-            "##IntelRedZone", &config_.experimental.red_zone, nullptr, &changed);
+            "Disable Occlusion Queries",
+            "Bypasses real GPU occlusion queries and forces light flares hidden (legacy ZpassDone freeze).",
+            "##DisableOcclusionQueries", &config_.experimental.occlude_all, nullptr, &changed);
 
         ImGui::TableSetColumnIndex(1);
-        rc::ui::RenderSettingRowCheckbox(
-            "Fix Light Wall-Bleed",
-            "Stops glowing lights from bleeding through walls.",
-            "##FixLightBleed", &config_.experimental.occlude_all, nullptr, &changed);
-
-        ImGui::TableNextRow(0, 0.0f);
-        ImGui::TableSetColumnIndex(0);
         rc::ui::RenderSettingRowCheckbox(
             "Safe Sync Readbacks",
             "Fallback if you see visual glitches (reduces performance).",
             "##SafeSyncReadbacks", &config_.experimental.sync_readbacks, nullptr, &changed);
 
-        ImGui::TableSetColumnIndex(1);
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
         rc::ui::RenderSettingRowCheckbox(
             "Close Launcher When Game Exits",
             "Automatically closes this launcher window after exiting the game.",
             "##CloseOnGameExit", &config_.launcher.close_on_game_exit, nullptr, &changed);
+
+        ImGui::TableSetColumnIndex(1);
 
         ImGui::EndTable();
     }

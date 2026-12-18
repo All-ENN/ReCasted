@@ -1,7 +1,7 @@
 [meta]
-title = "Fix Intel 11+ Gen / Win10 CPU Skinning Vertex Glitch (Red Zone Fix)"
+title = "[Legacy] Intel 11+ Gen / Win10 CPU Skinning Fix"
 author = "ALR Labs"
-description = "Eliminates vertex explosion and stretched geometry on Intel 11th+ Gen CPUs under Windows 10 by properly allocating stack frames in Luna Engine CPU skinning functions instead of relying on System V AMD64 Red Zone."
+description = "Legacy manual fallback for Intel 11th+ Gen CPUs under Windows when runtime Red Zone Protection is turned off or ineffective. Properly allocates stack frames in Luna Engine CPU skinning functions to fix stretched geometry."
 version = "1.0.1"
 builds = ["CUSA01073", "CUSA01047"]
 incompatible = ["skinning_redzone_fix_v2.toml"]

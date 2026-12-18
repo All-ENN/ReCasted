@@ -35,6 +35,7 @@ struct GraphicsConfig {
     std::string aspect_ratio = "16:9";         // "16:9", "16:10", "ultrawide"
     std::string upscale_quality = "native";    // "native", "ultra_quality", "quality", "balanced", "performance", "custom", "1440p_neo"
     bool fullscreen = false;                   // RC_FULLSCREEN
+    bool hdr = false;                          // RC_HDR=1/0 (HDR10 Rec.2020 PQ output)
     int window_width = 1280;                   // RC_WINDOW_WIDTH
     int window_height = 720;                   // RC_WINDOW_HEIGHT
     int internal_width = 1920;                 // RC_INTERNAL_WIDTH (output/swapchain target)
@@ -81,8 +82,8 @@ struct AudioConfig {
 };
 
 struct ExperimentalConfig {
-    bool occlude_all = false;                  // RC_OCCLUDE_ALL (freezes ZpassDone occlusion counter)
-    bool red_zone = false;                     // RC_RED_ZONE (AOT Red Zone trampolines for Intel 11th+ Gen XSTATE)
+    bool occlude_all = false;                  // RC_OCCLUDE_ALL (bypasses real occlusion queries, forces all occluded)
+    std::string red_zone_mode = "off";         // RC_RED_ZONE: "off" (0), "frame" (3-zone frame + fallback), "legacy"
     bool sync_readbacks = false;               // RC_READBACK_LINEAR_ASYNC=0 (synchronous linear readbacks)
 };
 

@@ -88,19 +88,19 @@ void LauncherUI::RenderIntelWarningModal() {
 
         ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
         ImGui::TextWrapped(
-            "11th Gen and newer Intel CPUs running on Windows can hit compatibility issues "
-            "with PS4 red-zone and XSTATE handling:");
+            "11th Gen and newer Intel CPUs running on Windows can clash with PS4 \"Red Zone\" stack code, "
+            "causing random crashes or stretched 3D models:");
         ImGui::PopStyleColor();
 
         ImGui::Dummy(ImVec2(0.0f, 4.0f * scale_));
         RenderBulletPoint(
-            "Startup crashes:",
-            "Enable \"Intel Red Zone Protection\" in Settings -> Audio, Language & Compatibility.",
+            "Automatic protection:",
+            "Clicking \"Accept & Continue\" automatically enables Red Zone Protection (Frame + Fallback) to guard against both crashes and geometry glitches.",
             bullet_wrap_w, scale_);
         ImGui::Dummy(ImVec2(0.0f, 2.0f * scale_));
         RenderBulletPoint(
-            "Stretched or exploding 3D geometry:",
-            "Enable \"Intel CPU Skinning Fix\" in the Patches tab.",
+            "If you still hit issues:",
+            "Switch Protection Mode to \"Legacy Only\" in Settings -> Intel Red Zone Protection, and if 3D geometry stretches or explodes (some setups only crash without breaking models), also enable a \"[Legacy]\" CPU Skinning Fix in the Patches tab.",
             bullet_wrap_w, scale_);
 
         ImGui::Dummy(ImVec2(0.0f, 8.0f * scale_));
@@ -189,6 +189,13 @@ void LauncherUI::RenderIntelWarningModal() {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
             if (ImGui::Button("Accept & Continue", ImVec2(btn_w, btn_h))) {
                 config_.launcher.intel_warning_accepted = true;
+                if (config_.experimental.red_zone_mode == "off") {
+                    config_.experimental.red_zone_mode = "frame";
+                    UpdateManualCommandFromConfig();
+                    process_manager_.AppendLog(
+                        "[" + GetCurrentTimeString() +
+                        "] [Hardware] Intel Red Zone Protection automatically set to Frame + Fallback.");
+                }
                 intel_modal_pending_ = false;
                 intel_modal_opened_ = false;
                 SaveConfig();

@@ -79,6 +79,7 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
 
     // User settings
     envs["RC_FULLSCREEN"] = config.graphics.fullscreen ? "1" : "0";
+    envs["RC_HDR"] = config.graphics.hdr ? "1" : "0";
     if (config.graphics.window_width > 0) {
         envs["RC_WINDOW_WIDTH"] = std::to_string(config.graphics.window_width);
     }
@@ -109,7 +110,8 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
         (config.graphics.precompile_shaders && config.graphics.rebuild_shader_cache_once) ? "1" : "0";
 
     envs["RC_OCCLUDE_ALL"] = config.experimental.occlude_all ? "1" : "0";
-    envs["RC_RED_ZONE"] = config.experimental.red_zone ? "1" : "0";
+    const std::string& rz_mode = config.experimental.red_zone_mode;
+    envs["RC_RED_ZONE"] = (rz_mode == "legacy") ? "legacy" : (rz_mode == "frame" ? "frame" : "0");
 
     envs["RC_MOUSE_LOOK"] = config.controls.mouse_look ? "1" : "0";
     envs["RC_MOUSE_RAW"] = (config.controls.mouse_look && config.controls.mouse_raw) ? "1" : "0";
@@ -139,6 +141,9 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     if (config.graphics.fullscreen) {
         overrides.push_back({"RC_FULLSCREEN", "1"});
+    }
+    if (config.graphics.hdr) {
+        overrides.push_back({"RC_HDR", "1"});
     }
     if (config.graphics.window_width > 0 && config.graphics.window_height > 0 &&
         (config.graphics.window_width != 1280 || config.graphics.window_height != 720)) {
@@ -183,8 +188,8 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     if (config.experimental.occlude_all) {
         overrides.push_back({"RC_OCCLUDE_ALL", "1"});
     }
-    if (config.experimental.red_zone) {
-        overrides.push_back({"RC_RED_ZONE", "1"});
+    if (config.experimental.red_zone_mode == "frame" || config.experimental.red_zone_mode == "legacy") {
+        overrides.push_back({"RC_RED_ZONE", config.experimental.red_zone_mode});
     }
     if (config.experimental.sync_readbacks) {
         overrides.push_back({"RC_READBACK_LINEAR_ASYNC", "0"});
@@ -544,7 +549,7 @@ bool ProcessManager::Launch(
 
     static constexpr const char* kManagedEnvKeys[] = {
         "RC_READBACKS", "RC_READBACK_LINEAR", "RC_READBACK_LINEAR_ASYNC",
-        "RC_NEO_MODE", "RC_FULLSCREEN", "RC_WINDOW_WIDTH", "RC_WINDOW_HEIGHT",
+        "RC_NEO_MODE", "RC_FULLSCREEN", "RC_HDR", "RC_WINDOW_WIDTH", "RC_WINDOW_HEIGHT",
         "RC_INTERNAL_WIDTH", "RC_INTERNAL_HEIGHT", "RC_VBLANK_HZ", "RC_FPS_LIMIT",
         "RC_PRESENT_MODE", "RC_FSR3", "RC_FSR3_SHARPNESS",
         "RC_VK_BACKEND", "RC_CP_ASYNC",

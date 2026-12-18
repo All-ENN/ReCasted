@@ -92,7 +92,8 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     std::string t = GetCurrentTimeString();
     process_manager_.AppendLog("[" + t + "] ReCasted Launcher initialized.");
     if (ShouldShowIntelWarning()) {
-        process_manager_.AppendLog("[" + t + "] [Hardware] Intel CPU on Windows detected (11th+ Gen may require Red Zone Protection if crashing).");
+        process_manager_.AppendLog("[" + t + "] [Hardware] Intel CPU on Windows detected (Red Zone Protection mode: " +
+                                   config_.experimental.red_zone_mode + ").");
     }
 
     auto info = CheckGameIntegrity(config_.game_path);
@@ -784,7 +785,7 @@ bool LauncherUI::IsSettingActive(const std::string& key) const {
     if (key == "cap_texture_streaming") return config_.graphics.cap_texture_streaming;
     if (key == "fullscreen") return config_.graphics.fullscreen;
     if (key == "occlude_all") return config_.experimental.occlude_all;
-    if (key == "red_zone") return config_.experimental.red_zone;
+    if (key == "red_zone") return config_.experimental.red_zone_mode != "off";
     if (key == "sync_readbacks") return config_.experimental.sync_readbacks;
     if (key == "vk_backend") return config_.graphics.vk_backend;
     if (key == "cp_async") return config_.graphics.cp_async;
@@ -811,7 +812,7 @@ std::string LauncherUI::GetSettingDisplayName(const std::string& key) const {
     if (key == "disable_bloom") return "Disable Bloom";
     if (key == "cap_texture_streaming") return "Low VRAM Texture Limit";
     if (key == "fullscreen") return "Fullscreen Mode";
-    if (key == "occlude_all") return "Fix Light Wall-Bleed";
+    if (key == "occlude_all") return "Disable Occlusion Queries";
     if (key == "red_zone") return "Intel Red Zone Protection";
     if (key == "sync_readbacks") return "Safe Sync Readbacks";
     if (key == "vk_backend") return "Multithreaded GPU Worker";
