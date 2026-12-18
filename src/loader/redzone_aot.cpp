@@ -1549,6 +1549,12 @@ bool IsSafeRspDeltaInstruction(const DecodedCodeInstruction& decoded) {
     return true;
 }
 
+bool IsHostPatchReservedInstruction(const DecodedCodeInstruction& decoded) {
+    // Keep SSE4a insertq in-place inside .text so patch_sse4a() runs after patch_red_zones()
+    // without either pass splitting or missing emulated instructions.
+    return decoded.instruction.mnemonic == ZYDIS_MNEMONIC_INSERTQ;
+}
+
 bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* module,
                                  const ZydisDecoder* decoder,
                                  const std::vector<uintptr_t>& external_targets,
@@ -1682,12 +1688,199 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
     std::ranges::sort(exit_indices);
     exit_indices.erase(std::ranges::unique(exit_indices).begin(), exit_indices.end());
 
-    // 2. Validate instructions & collect in-place / out-of-place +128 displacement patches.
-    // Because entry `sub rsp, 128` sits ABOVE prologue pushes/sub-rsp allocations:
-    //   - Zone 1 [0 .. frame_bytes): active saved registers / local sub-rsp frame (never shift!).
-    //   - Zone 2 [frame_bytes .. frame_bytes + 128): dedicated 128-byte Red Zone pad.
-    //   - Zone 3 [frame_bytes + 128 .. +inf): return address + caller stack arguments.
-    // Reject if any [rsp + disp] reads/writes Zone 1 or overlaps across zones when shifted +128.
+    struct Span {
+        std::vector<const DecodedCodeInstruction*> instructions;
+        uintptr_t patch_start{};
+        uintptr_t continuation{};
+        size_t patch_size{};
+    };
+    struct IncomingRedirect {
+        uintptr_t inst_addr{};
+        u8 imm_offset{};
+        u8 inst_len{};
+        bool is_rel8{};
+    };
+    struct PlannedExit {
+        Span span;
+        std::optional<Span> relay_host;
+        std::optional<Span> ret_relay_host;
+        std::vector<IncomingRedirect> redirects;
+        size_t exit_trampoline_offset{};
+        size_t ret_trampoline_offset{};
+        size_t host_trampoline_offset{};
+        size_t ret_host_trampoline_offset{};
+    };
+
+    // 2. Validate instructions & choose layout strategy:
+    //   - Pre-Prologue 3-Zone (default): `sub rsp, entry_pad` before prologue pushes/sub-rsp;
+    //     Zone 1 stays unshifted, Zone 2 shifts to [Aligned(F_rz) .. F_rz + entry_pad), Zone 3 +entry_pad.
+    //   - Post-Prologue Monolithic: used when [rsp + reg*scale + disp] or frame LEA touches Zone 1/2
+    //     at F_rz > 0 (arrays/pointers crossing RSP boundary must never be split across Zone 1/2).
+    //     Prologue runs first, then `sub rsp, 128` runs before the body, `add rsp, 128` before epilogues,
+    //     and every RSP memory access in the body gets a uniform +128 displacement shift.
+    std::optional<s64> red_zone_frame_bytes;
+    bool has_indexed_rsp = false;
+    bool has_frame_lea = false;
+    for (size_t idx = 0; idx < n; ++idx) {
+        const auto& decoded = function.instructions[idx];
+        const auto& inst = decoded.instruction;
+        const bool is_lea_rsp = inst.mnemonic == ZYDIS_MNEMONIC_LEA &&
+                                inst.operand_count_visible >= 2 &&
+                                decoded.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                                IsStackPointerRegister(decoded.operands[0].reg.value);
+        if (is_lea_rsp) {
+            continue;
+        }
+        for (u8 i = 0; i < inst.operand_count_visible; ++i) {
+            const auto& op = decoded.operands[i];
+            if (op.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+                !IsStackPointerRegister(op.mem.base)) {
+                continue;
+            }
+            if (op.mem.index != ZYDIS_REGISTER_NONE) {
+                has_indexed_rsp = true;
+            } else if (inst.mnemonic == ZYDIS_MNEMONIC_LEA) {
+                has_frame_lea = true;
+            }
+            if (op.mem.disp.value < 0) {
+                if (!depth_at[idx].has_value() || *depth_at[idx] > 0) {
+                    out_reason = FrameTransformRejectReason::CfgRspConflict;
+                    return false;
+                }
+                const s64 frame_bytes = -(*depth_at[idx]);
+                if (!red_zone_frame_bytes.has_value()) {
+                    red_zone_frame_bytes = frame_bytes;
+                } else if (*red_zone_frame_bytes != frame_bytes) {
+                    if (!has_indexed_rsp && !has_frame_lea) {
+                        out_reason = FrameTransformRejectReason::CallOrBadRsp;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    bool monolithic_post_prologue = false;
+    Span mono_entry_span{};
+    std::vector<Span> mono_exit_spans;
+    std::vector<bool> mono_skip_inst;
+
+    if ((has_indexed_rsp || has_frame_lea) && red_zone_frame_bytes.value_or(0) > 0) {
+        // Plan Post-Prologue Monolithic (+128) transform so buffers crossing RSP stay contiguous.
+        size_t prologue_end_idx = 0;
+        uintptr_t expected_addr = function.start;
+        while (prologue_end_idx < n) {
+            const auto& dec = function.instructions[prologue_end_idx];
+            if (dec.address != expected_addr ||
+                (prologue_end_idx > 0 && function.HasBranchTarget(dec.address)) ||
+                IsControlFlowTerminator(dec.instruction) ||
+                dec.instruction.meta.category == ZYDIS_CATEGORY_COND_BR ||
+                IsHostPatchReservedInstruction(dec) ||
+                !IsSafeRspDeltaInstruction(dec) ||
+                dec.stack_pointer_delta.value_or(0) >= 0) {
+                break;
+            }
+            mono_entry_span.instructions.push_back(&dec);
+            mono_entry_span.patch_size += dec.instruction.length;
+            expected_addr += dec.instruction.length;
+            ++prologue_end_idx;
+        }
+        mono_entry_span.patch_start = function.start;
+        mono_entry_span.continuation = expected_addr;
+
+        if (prologue_end_idx == 0 || prologue_end_idx >= n ||
+            mono_entry_span.patch_size < NearJumpSize ||
+            !depth_at[prologue_end_idx].has_value() || *depth_at[prologue_end_idx] >= 0) {
+            out_reason = FrameTransformRejectReason::CallOrBadRsp;
+            return false;
+        }
+
+        const s64 prologue_depth = *depth_at[prologue_end_idx];
+        mono_skip_inst.assign(n, false);
+        for (size_t i = 0; i < prologue_end_idx; ++i) {
+            mono_skip_inst[i] = true;
+        }
+
+        for (const size_t exit_idx : exit_indices) {
+            if (exit_idx < prologue_end_idx) {
+                out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                return false;
+            }
+            const auto& exit_dec = function.instructions[exit_idx];
+            Span s{
+                .instructions = {&exit_dec},
+                .patch_start = exit_dec.address,
+                .continuation = exit_dec.address + exit_dec.instruction.length,
+                .patch_size = exit_dec.instruction.length,
+            };
+            size_t cur_idx = exit_idx;
+            while (cur_idx > prologue_end_idx) {
+                const bool reached_body_depth =
+                    depth_at[cur_idx].has_value() && *depth_at[cur_idx] == prologue_depth;
+                if (reached_body_depth && s.patch_size >= NearJumpSize) {
+                    break;
+                }
+                if (function.HasBranchTarget(s.patch_start)) {
+                    break;
+                }
+                const size_t prev_idx = cur_idx - 1;
+                const auto& prev = function.instructions[prev_idx];
+                if (prev.address + prev.instruction.length != s.patch_start ||
+                    IsControlFlowTerminator(prev.instruction) ||
+                    IsHostPatchReservedInstruction(prev) ||
+                    prev.instruction.meta.category == ZYDIS_CATEGORY_COND_BR ||
+                    !depth_at[prev_idx].has_value() || *depth_at[prev_idx] > 0) {
+                    break;
+                }
+                if (reached_body_depth && *depth_at[prev_idx] != prologue_depth) {
+                    break;
+                }
+                s.instructions.insert(s.instructions.begin(), &prev);
+                s.patch_start = prev.address;
+                s.patch_size += prev.instruction.length;
+                cur_idx = prev_idx;
+            }
+            if (!depth_at[cur_idx].has_value() || *depth_at[cur_idx] != prologue_depth ||
+                s.patch_size < ShortJumpSize) {
+                out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                return false;
+            }
+            for (size_t k = cur_idx; k <= exit_idx; ++k) {
+                if (mono_skip_inst[k]) {
+                    out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                    return false;
+                }
+                mono_skip_inst[k] = true;
+            }
+            mono_exit_spans.push_back(std::move(s));
+        }
+
+        // Verify the entire function body between prologue and epilogues runs at constant prologue_depth.
+        for (size_t idx = prologue_end_idx; idx < n; ++idx) {
+            if (mono_skip_inst[idx] || !depth_at[idx].has_value()) {
+                continue;
+            }
+            if (*depth_at[idx] != prologue_depth || function.instructions[idx].changes_stack_pointer) {
+                out_reason = FrameTransformRejectReason::CfgRspConflict;
+                return false;
+            }
+        }
+        monolithic_post_prologue = true;
+    }
+
+    // Keep entry stack adjustment a multiple of 16 bytes AND align the shifted Zone 2 offset
+    // to 16 bytes above F_rz so aligned SIMD accesses (e.g. vmovaps) preserve exact RSP % 16.
+    const s64 aligned_rz_frame =
+        (!monolithic_post_prologue && red_zone_frame_bytes.has_value())
+            ? ((*red_zone_frame_bytes + 15) & ~s64{15})
+            : 0;
+    const s64 entry_pad =
+        (!monolithic_post_prologue && red_zone_frame_bytes.has_value() &&
+         (*red_zone_frame_bytes % 16) != 0)
+            ? static_cast<s64>(GuestRedZoneSize + 16)
+            : static_cast<s64>(GuestRedZoneSize);
+    const s64 zone2_shift = aligned_rz_frame + static_cast<s64>(GuestRedZoneSize);
+
     std::vector<FrameDispPatch> disp_patches;
     std::vector<FrameOutOfPlacePatch> oop_patches;
     disp_patches.reserve(16);
@@ -1713,6 +1906,10 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                     return false;
                 }
             }
+        }
+
+        if (monolithic_post_prologue && mono_skip_inst[idx]) {
+            continue;
         }
 
         // Skip lea rsp, [rsp + imm] (it only updates RSP relatively and needs no disp shift).
@@ -1741,22 +1938,41 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
             const s64 frame_bytes = -(*depth_at[idx]);
             const s64 access_bytes = std::max<s64>(op.size / 8, 1);
             const s64 orig_disp = op.mem.disp.value;
-            if (orig_disp < 0) {
-                // Shifted red-zone access must land cleanly inside Zone 2 without touching Zone 1.
-                if (orig_disp + static_cast<s64>(GuestRedZoneSize) < frame_bytes ||
+            s64 shifted = 0;
+            if (monolithic_post_prologue) {
+                // Entire body sits above a contiguous 128-byte pad allocated right after prologue.
+                if (op.mem.index == ZYDIS_REGISTER_NONE) {
+                    if (orig_disp < -static_cast<s64>(GuestRedZoneSize)) {
+                        out_reason = FrameTransformRejectReason::CallOrBadRsp;
+                        return false;
+                    }
+                    if (orig_disp >= frame_bytes &&
+                        orig_disp < frame_bytes + static_cast<s64>(sizeof(u64))) {
+                        out_reason = FrameTransformRejectReason::CallOrBadRsp;
+                        return false;
+                    }
+                }
+                shifted = orig_disp + static_cast<s64>(GuestRedZoneSize);
+            } else if (orig_disp < 0) {
+                // Shifted red-zone access lands cleanly in [Aligned(F_rz) .. F_rz + entry_pad) above Zone 1,
+                // preserving 16-byte stack alignment because zone2_shift is a multiple of 16.
+                if (orig_disp + static_cast<s64>(GuestRedZoneSize) < 0 ||
                     orig_disp + access_bytes > 0) {
                     out_reason = FrameTransformRejectReason::CallOrBadRsp;
                     return false;
                 }
+                shifted = orig_disp + zone2_shift;
+            } else if (orig_disp + access_bytes <= frame_bytes) {
+                // Zone 1 (local sub-rsp / saved register frame below RSP_in - entry_pad): keep as-is.
+                continue;
             } else {
-                // Positive [rsp + disp] is only safe if strictly in caller stack args above ret_addr.
+                // Positive [rsp + disp] above Zone 1 is only safe in caller stack args above ret_addr.
                 if (orig_disp < frame_bytes + static_cast<s64>(sizeof(u64))) {
                     out_reason = FrameTransformRejectReason::CallOrBadRsp;
                     return false;
                 }
+                shifted = orig_disp + entry_pad;
             }
-
-            const s64 shifted = orig_disp + static_cast<s64>(GuestRedZoneSize);
             if (shifted < std::numeric_limits<s32>::min() ||
                 shifted > std::numeric_limits<s32>::max()) {
                 out_reason = FrameTransformRejectReason::DispSizeChanged;
@@ -1814,51 +2030,47 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
 
     // 3. Plan entry span (>= NearJumpSize), exit spans (+ optional rel32 redirects / relay),
     // and relocation spans for any out-of-place [rsp + >=0] instructions.
-    struct Span {
-        std::vector<const DecodedCodeInstruction*> instructions;
-        uintptr_t patch_start{};
-        uintptr_t continuation{};
-        size_t patch_size{};
-    };
-
-    Span entry_span{.patch_start = function.start, .continuation = function.start};
-    for (size_t idx = 0; idx < n && entry_span.patch_size < NearJumpSize; ++idx) {
-        const auto& dec = function.instructions[idx];
-        if (dec.address != entry_span.continuation) {
+    Span entry_span{};
+    if (monolithic_post_prologue) {
+        entry_span = std::move(mono_entry_span);
+    } else {
+        entry_span = Span{.patch_start = function.start, .continuation = function.start};
+        for (size_t idx = 0; idx < n && entry_span.patch_size < NearJumpSize; ++idx) {
+            const auto& dec = function.instructions[idx];
+            if (dec.address != entry_span.continuation) {
+                out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                return false;
+            }
+            if (idx != 0 && function.HasBranchTarget(dec.address)) {
+                out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                return false;
+            }
+            if (IsControlFlowTerminator(dec.instruction) ||
+                IsHostPatchReservedInstruction(dec)) {
+                out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                return false;
+            }
+            entry_span.instructions.push_back(&dec);
+            entry_span.patch_size += dec.instruction.length;
+            entry_span.continuation += dec.instruction.length;
+        }
+        if (entry_span.patch_size < NearJumpSize) {
             out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
             return false;
         }
-        if (idx != 0 && function.HasBranchTarget(dec.address)) {
-            out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
-            return false;
+        // Conditional branches relocated inside entry_tramp execute after entry_pad adjustment;
+        // reject only if a branch targets bytes inside [patch_start, continuation).
+        for (const auto* dec : entry_span.instructions) {
+            if (dec->instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
+                const uintptr_t target = GetRelativeTarget(*dec);
+                if (target == 0 ||
+                    (target >= entry_span.patch_start && target < entry_span.continuation)) {
+                    out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                    return false;
+                }
+            }
         }
-        if (IsControlFlowTerminator(dec.instruction) ||
-            dec.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
-            out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
-            return false;
-        }
-        entry_span.instructions.push_back(&dec);
-        entry_span.patch_size += dec.instruction.length;
-        entry_span.continuation += dec.instruction.length;
     }
-    if (entry_span.patch_size < NearJumpSize) {
-        out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
-        return false;
-    }
-
-    struct IncomingRel32Redirect {
-        uintptr_t inst_addr{};
-        u8 imm_offset{};
-        u8 inst_len{};
-    };
-    struct PlannedExit {
-        Span span;
-        std::optional<Span> relay_host;
-        std::vector<IncomingRel32Redirect> redirects;
-        size_t exit_trampoline_offset{};
-        size_t ret_trampoline_offset{};
-        size_t host_trampoline_offset{};
-    };
 
     std::vector<std::pair<uintptr_t, uintptr_t>> reserved_ranges;
     std::vector<std::pair<uintptr_t, uintptr_t>> non_overwrite_protected;
@@ -1873,13 +2085,15 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
         return overlaps_any(reserved_ranges, s, e) || overlaps_any(non_overwrite_protected, s, e);
     };
 
-    auto try_find_relay_host = [&](const Span& short_span) -> std::optional<Span> {
+    auto try_find_relay_host_in_range = [&](s64 min_host, s64 max_host,
+                                            auto&& extra_overlaps) -> std::optional<Span> {
+        if (min_host > max_host) {
+            return std::nullopt;
+        }
         constexpr s64 ShortMin = std::numeric_limits<s8>::min();
         constexpr s64 ShortMax = std::numeric_limits<s8>::max();
-        const s64 min_host =
-            static_cast<s64>(short_span.patch_start) + ShortJumpSize - NearJumpSize + ShortMin;
-        const s64 max_host =
-            static_cast<s64>(short_span.patch_start) + ShortJumpSize - NearJumpSize + ShortMax;
+        (void)ShortMin;
+        (void)ShortMax;
 
         for (size_t hi = 0; hi < n; ++hi) {
             const auto& h_start = function.instructions[hi];
@@ -1889,6 +2103,7 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
             Span host{.patch_start = h_start.address, .continuation = h_start.address};
             for (size_t hj = hi; hj < n && host.patch_size < NearJumpSize * 2; ++hj) {
                 const auto& hd = function.instructions[hj];
+                const uintptr_t hd_end = hd.address + hd.instruction.length;
                 if (hd.address != host.continuation) {
                     host.instructions.clear();
                     break;
@@ -1897,7 +2112,8 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                     host.instructions.clear();
                     break;
                 }
-                if (overlaps_reserved(hd.address, hd.address + hd.instruction.length)) {
+                if (overlaps_reserved(hd.address, hd_end) || extra_overlaps(hd.address, hd_end) ||
+                    IsControlFlowTerminator(hd.instruction) || IsHostPatchReservedInstruction(hd)) {
                     host.instructions.clear();
                     break;
                 }
@@ -1905,29 +2121,58 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                 host.patch_size += hd.instruction.length;
                 host.continuation += hd.instruction.length;
                 if (host.patch_size < NearJumpSize * 2 &&
-                    (IsControlFlowTerminator(hd.instruction) ||
-                     hd.instruction.meta.category == ZYDIS_CATEGORY_COND_BR)) {
+                    hd.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
                     host.instructions.clear();
                     break;
                 }
             }
-            if (host.instructions.empty() || host.patch_size < NearJumpSize * 2) {
-                continue;
-            }
-            const uintptr_t relay_addr = host.patch_start + NearJumpSize;
-            const s64 disp = static_cast<s64>(relay_addr) -
-                             static_cast<s64>(short_span.patch_start + ShortJumpSize);
-            if (disp >= ShortMin && disp <= ShortMax) {
+            if (!host.instructions.empty() && host.patch_size >= NearJumpSize * 2) {
                 return host;
             }
         }
         return std::nullopt;
     };
 
+    auto try_find_relay_host = [&](const Span& short_span,
+                                   const std::optional<Span>& extra_excluded =
+                                       std::nullopt) -> std::optional<Span> {
+        constexpr s64 ShortMin = std::numeric_limits<s8>::min();
+        constexpr s64 ShortMax = std::numeric_limits<s8>::max();
+        const s64 min_host =
+            static_cast<s64>(short_span.patch_start) + ShortJumpSize - NearJumpSize + ShortMin;
+        const s64 max_host =
+            static_cast<s64>(short_span.patch_start) + ShortJumpSize - NearJumpSize + ShortMax;
+        return try_find_relay_host_in_range(
+            min_host, max_host, [&extra_excluded](uintptr_t s, uintptr_t e) -> bool {
+                return extra_excluded.has_value() && s < extra_excluded->continuation &&
+                       extra_excluded->patch_start < e;
+            });
+    };
+
     std::vector<PlannedExit> planned_exits;
     planned_exits.reserve(exit_indices.size());
 
-    for (const size_t exit_idx : exit_indices) {
+    if (monolithic_post_prologue) {
+        for (auto& es : mono_exit_spans) {
+            if (overlaps_reserved(es.patch_start, es.continuation)) {
+                out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                return false;
+            }
+            reserved_ranges.emplace_back(es.patch_start, es.continuation);
+            PlannedExit pe{.span = std::move(es)};
+            if (pe.span.patch_size < NearJumpSize) {
+                pe.relay_host = try_find_relay_host(pe.span);
+                if (!pe.relay_host) {
+                    out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
+                    return false;
+                }
+                reserved_ranges.emplace_back(pe.relay_host->patch_start,
+                                             pe.relay_host->continuation);
+            }
+            planned_exits.push_back(std::move(pe));
+        }
+    } else {
+        for (const size_t exit_idx : exit_indices) {
         const auto& exit_dec = function.instructions[exit_idx];
         if (overlaps_reserved(exit_dec.address, exit_dec.address + exit_dec.instruction.length)) {
             out_reason = FrameTransformRejectReason::SpanOverlapOrTooSmall;
@@ -1953,6 +2198,7 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                 if (prev.address + prev.instruction.length != s.patch_start ||
                     overlaps_reserved(prev.address, prev.address + prev.instruction.length) ||
                     IsControlFlowTerminator(prev.instruction) ||
+                    IsHostPatchReservedInstruction(prev) ||
                     (!allow_cond_br && prev.instruction.meta.category == ZYDIS_CATEGORY_COND_BR)) {
                     break;
                 }
@@ -1965,15 +2211,16 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
         };
 
         Span exit_span = collect_exit_backward(false, false);
-        std::vector<IncomingRel32Redirect> redirects;
+        std::vector<IncomingRedirect> redirects;
+        std::optional<Span> ret_relay_host;
 
         if (exit_span.patch_size < ShortJumpSize &&
             exit_dec.instruction.meta.category == ZYDIS_CATEGORY_RET &&
             function.HasBranchTarget(exit_dec.address)) {
-            // E.g. `je ret_lbl ... jne loop; ret`: redirect incoming rel32 jumps to
-            // exit_trampoline_ret, freeing backward sweep across `ret` (and `COND_BR`).
+            // Redirect incoming rel32 (directly) and rel8 (via relay host) branches to
+            // ret_trampoline, freeing backward sweep across `ret` (and `COND_BR`).
             bool can_redirect_all = true;
-            std::vector<IncomingRel32Redirect> candidate_redirects;
+            std::vector<IncomingRedirect> candidate_redirects;
             for (const auto& inst : function.instructions) {
                 const auto cat = inst.instruction.meta.category;
                 if (cat != ZYDIS_CATEGORY_COND_BR && cat != ZYDIS_CATEGORY_UNCOND_BR) {
@@ -1982,30 +2229,67 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                 if (GetRelativeTarget(inst) != exit_dec.address) {
                     continue;
                 }
+                const u8 imm_size = inst.instruction.raw.imm[0].size;
+                const u8 imm_off = inst.instruction.raw.imm[0].offset;
+                const bool valid_rel32 =
+                    imm_size == 32 && static_cast<size_t>(imm_off) + 4 <= inst.instruction.length;
+                const bool valid_rel8 =
+                    imm_size == 8 && static_cast<size_t>(imm_off) + 1 <= inst.instruction.length;
                 if (overlaps_reserved(inst.address, inst.address + inst.instruction.length) ||
-                    !inst.instruction.raw.imm[0].is_relative ||
-                    inst.instruction.raw.imm[0].size != 32 ||
-                    static_cast<size_t>(inst.instruction.raw.imm[0].offset) + 4 >
-                        inst.instruction.length) {
+                    !inst.instruction.raw.imm[0].is_relative || (!valid_rel32 && !valid_rel8)) {
                     can_redirect_all = false;
                     break;
                 }
-                candidate_redirects.push_back(IncomingRel32Redirect{
+                candidate_redirects.push_back(IncomingRedirect{
                     .inst_addr = inst.address,
-                    .imm_offset = inst.instruction.raw.imm[0].offset,
+                    .imm_offset = imm_off,
                     .inst_len = inst.instruction.length,
+                    .is_rel8 = valid_rel8,
                 });
             }
             if (can_redirect_all && !candidate_redirects.empty()) {
                 Span widened = collect_exit_backward(true, true);
                 bool overlaps_redirect = std::ranges::any_of(
-                    candidate_redirects, [&widened](const IncomingRel32Redirect& r) {
+                    candidate_redirects, [&widened](const IncomingRedirect& r) {
                         return r.inst_addr < widened.continuation &&
                                widened.patch_start < r.inst_addr + r.inst_len;
                     });
                 if (!overlaps_redirect && widened.patch_size >= ShortJumpSize) {
-                    exit_span = std::move(widened);
-                    redirects = std::move(candidate_redirects);
+                    std::optional<Span> candidate_ret_relay;
+                    bool rel8_ok = true;
+                    s64 min_host = std::numeric_limits<s64>::min();
+                    s64 max_host = std::numeric_limits<s64>::max();
+                    bool has_rel8 = false;
+                    constexpr s64 ShortMin = std::numeric_limits<s8>::min();
+                    constexpr s64 ShortMax = std::numeric_limits<s8>::max();
+                    for (const auto& r : candidate_redirects) {
+                        if (!r.is_rel8) continue;
+                        has_rel8 = true;
+                        const s64 end_addr = static_cast<s64>(r.inst_addr + r.inst_len);
+                        min_host = std::max<s64>(
+                            min_host, end_addr - static_cast<s64>(NearJumpSize) + ShortMin);
+                        max_host = std::min<s64>(
+                            max_host, end_addr - static_cast<s64>(NearJumpSize) + ShortMax);
+                    }
+                    if (has_rel8) {
+                        candidate_ret_relay = try_find_relay_host_in_range(
+                            min_host, max_host,
+                            [&widened, &candidate_redirects](uintptr_t s, uintptr_t e) -> bool {
+                                if (s < widened.continuation && widened.patch_start < e) {
+                                    return true;
+                                }
+                                return std::ranges::any_of(
+                                    candidate_redirects, [s, e](const IncomingRedirect& r) {
+                                        return s < r.inst_addr + r.inst_len && r.inst_addr < e;
+                                    });
+                            });
+                        rel8_ok = candidate_ret_relay.has_value();
+                    }
+                    if (rel8_ok) {
+                        exit_span = std::move(widened);
+                        redirects = std::move(candidate_redirects);
+                        ret_relay_host = std::move(candidate_ret_relay);
+                    }
                 }
             }
         }
@@ -2019,9 +2303,14 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
         for (const auto& r : redirects) {
             non_overwrite_protected.emplace_back(r.inst_addr, r.inst_addr + r.inst_len);
         }
+        if (ret_relay_host) {
+            reserved_ranges.emplace_back(ret_relay_host->patch_start,
+                                         ret_relay_host->continuation);
+        }
 
         PlannedExit pe{
             .span = std::move(exit_span),
+            .ret_relay_host = std::move(ret_relay_host),
             .redirects = std::move(redirects),
         };
         if (pe.span.patch_size < NearJumpSize) {
@@ -2032,7 +2321,8 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
             }
             reserved_ranges.emplace_back(pe.relay_host->patch_start, pe.relay_host->continuation);
         }
-        planned_exits.push_back(std::move(pe));
+            planned_exits.push_back(std::move(pe));
+        }
     }
 
     // Plan relocation spans for any remaining out-of-place [rsp + disp] sites not inside entry/exit.
@@ -2061,7 +2351,8 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                 if (dec.address != fwd.continuation ||
                     (idx != site_idx && function.HasBranchTarget(dec.address)) ||
                     overlaps_reserved(dec.address, dec.address + dec.instruction.length) ||
-                    dec.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
+                    dec.instruction.meta.category == ZYDIS_CATEGORY_COND_BR ||
+                    IsHostPatchReservedInstruction(dec)) {
                     fwd.instructions.clear();
                     break;
                 }
@@ -2095,6 +2386,7 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                 if (prev.address + prev.instruction.length != bwd.patch_start ||
                     overlaps_reserved(prev.address, prev.address + prev.instruction.length) ||
                     IsControlFlowTerminator(prev.instruction) ||
+                    IsHostPatchReservedInstruction(prev) ||
                     prev.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
                     break;
                 }
@@ -2156,7 +2448,9 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
     size_t entry_tramp_offset{};
     try {
         entry_tramp_offset = module->trampoline_gen.getSize();
-        module->trampoline_gen.sub(rsp, static_cast<int>(GuestRedZoneSize));
+        if (!monolithic_post_prologue) {
+            module->trampoline_gen.sub(rsp, static_cast<int>(entry_pad));
+        }
         for (const auto* dec : entry_span.instructions) {
             if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
                                               find_oop_patch(dec->address),
@@ -2166,13 +2460,14 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                 return false;
             }
         }
+        if (monolithic_post_prologue) {
+            module->trampoline_gen.sub(rsp, static_cast<int>(entry_pad));
+        }
         module->trampoline_gen.jmp(reinterpret_cast<void*>(entry_span.continuation));
 
-        for (auto& pe : planned_exits) {
-            pe.exit_trampoline_offset = module->trampoline_gen.getSize();
-            const size_t pre_exit_count = pe.span.instructions.size() - 1;
-            for (size_t i = 0; i < pre_exit_count; ++i) {
-                const auto* dec = pe.span.instructions[i];
+        auto emit_span_trampoline = [&](const Span& span, size_t& out_offset) -> bool {
+            out_offset = module->trampoline_gen.getSize();
+            for (const auto* dec : span.instructions) {
                 if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
                                                   find_oop_patch(dec->address),
                                                   module->trampoline_gen)) {
@@ -2181,14 +2476,56 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                     return false;
                 }
             }
-            pe.ret_trampoline_offset = module->trampoline_gen.getSize();
-            const auto* exit_dec = pe.span.instructions.back();
-            module->trampoline_gen.add(rsp, static_cast<int>(GuestRedZoneSize));
-            if (exit_dec->instruction.meta.category == ZYDIS_CATEGORY_RET) {
-                module->trampoline_gen.ret();
+            module->trampoline_gen.jmp(reinterpret_cast<void*>(span.continuation));
+            return true;
+        };
+
+        for (auto& pe : planned_exits) {
+            pe.exit_trampoline_offset = module->trampoline_gen.getSize();
+            if (monolithic_post_prologue) {
+                module->trampoline_gen.add(rsp, static_cast<int>(entry_pad));
+                for (const auto* dec : pe.span.instructions) {
+                    if (dec->instruction.meta.category == ZYDIS_CATEGORY_RET ||
+                        dec->instruction.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
+                        break;
+                    }
+                    if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
+                                                      find_oop_patch(dec->address),
+                                                      module->trampoline_gen)) {
+                        module->trampoline_gen.setSize(tramp_rollback);
+                        out_reason = FrameTransformRejectReason::TrampolineFailed;
+                        return false;
+                    }
+                }
+                pe.ret_trampoline_offset = pe.exit_trampoline_offset;
+                const auto* exit_dec = pe.span.instructions.back();
+                if (exit_dec->instruction.meta.category == ZYDIS_CATEGORY_RET) {
+                    module->trampoline_gen.ret();
+                } else {
+                    const uintptr_t tail_target = GetRelativeTarget(*exit_dec);
+                    module->trampoline_gen.jmp(reinterpret_cast<void*>(tail_target));
+                }
             } else {
-                const uintptr_t tail_target = GetRelativeTarget(*exit_dec);
-                module->trampoline_gen.jmp(reinterpret_cast<void*>(tail_target));
+                const size_t pre_exit_count = pe.span.instructions.size() - 1;
+                for (size_t i = 0; i < pre_exit_count; ++i) {
+                    const auto* dec = pe.span.instructions[i];
+                    if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
+                                                      find_oop_patch(dec->address),
+                                                      module->trampoline_gen)) {
+                        module->trampoline_gen.setSize(tramp_rollback);
+                        out_reason = FrameTransformRejectReason::TrampolineFailed;
+                        return false;
+                    }
+                }
+                pe.ret_trampoline_offset = module->trampoline_gen.getSize();
+                const auto* exit_dec = pe.span.instructions.back();
+                module->trampoline_gen.add(rsp, static_cast<int>(entry_pad));
+                if (exit_dec->instruction.meta.category == ZYDIS_CATEGORY_RET) {
+                    module->trampoline_gen.ret();
+                } else {
+                    const uintptr_t tail_target = GetRelativeTarget(*exit_dec);
+                    module->trampoline_gen.jmp(reinterpret_cast<void*>(tail_target));
+                }
             }
 
             // Ensure incoming rel32 redirects fit signed 32-bit reach from `.text`.
@@ -2196,6 +2533,9 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                 reinterpret_cast<uintptr_t>(module->trampoline_gen.getCode() +
                                             pe.ret_trampoline_offset);
             for (const auto& r : pe.redirects) {
+                if (r.is_rel8) {
+                    continue;
+                }
                 const s64 delta = static_cast<s64>(ret_tramp_addr) -
                                   static_cast<s64>(r.inst_addr + r.inst_len);
                 if (delta < std::numeric_limits<s32>::min() ||
@@ -2206,46 +2546,21 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
                 }
             }
 
-            if (pe.relay_host) {
-                pe.host_trampoline_offset = module->trampoline_gen.getSize();
-                for (const auto* dec : pe.relay_host->instructions) {
-                    if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
-                                                      find_oop_patch(dec->address),
-                                                      module->trampoline_gen)) {
-                        module->trampoline_gen.setSize(tramp_rollback);
-                        out_reason = FrameTransformRejectReason::TrampolineFailed;
-                        return false;
-                    }
-                }
-                module->trampoline_gen.jmp(reinterpret_cast<void*>(pe.relay_host->continuation));
+            if (pe.relay_host && !emit_span_trampoline(*pe.relay_host, pe.host_trampoline_offset)) {
+                return false;
+            }
+            if (pe.ret_relay_host &&
+                !emit_span_trampoline(*pe.ret_relay_host, pe.ret_host_trampoline_offset)) {
+                return false;
             }
         }
 
         for (auto& po : planned_oop_spans) {
-            po.tramp_offset = module->trampoline_gen.getSize();
-            for (const auto* dec : po.span.instructions) {
-                if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
-                                                  find_oop_patch(dec->address),
-                                                  module->trampoline_gen)) {
-                    module->trampoline_gen.setSize(tramp_rollback);
-                    out_reason = FrameTransformRejectReason::TrampolineFailed;
-                    return false;
-                }
+            if (!emit_span_trampoline(po.span, po.tramp_offset)) {
+                return false;
             }
-            module->trampoline_gen.jmp(reinterpret_cast<void*>(po.span.continuation));
-
-            if (po.relay_host) {
-                po.host_tramp_offset = module->trampoline_gen.getSize();
-                for (const auto* dec : po.relay_host->instructions) {
-                    if (!EncodeRelocatedWithDispShift(*dec, decoder, find_disp_patch(dec->address),
-                                                      find_oop_patch(dec->address),
-                                                      module->trampoline_gen)) {
-                        module->trampoline_gen.setSize(tramp_rollback);
-                        out_reason = FrameTransformRejectReason::TrampolineFailed;
-                        return false;
-                    }
-                }
-                module->trampoline_gen.jmp(reinterpret_cast<void*>(po.relay_host->continuation));
+            if (po.relay_host && !emit_span_trampoline(*po.relay_host, po.host_tramp_offset)) {
+                return false;
             }
         }
     } catch (const Xbyak::Error& error) {
@@ -2295,13 +2610,31 @@ bool TryApplyFrameLevelTransform(const DecodedFunction& function, PatchModule* m
     patch_gen.nop(entry_span.patch_size - NearJumpSize);
 
     for (const auto& pe : planned_exits) {
-        const uintptr_t ret_tramp_addr =
-            reinterpret_cast<uintptr_t>(tramp_base + pe.ret_trampoline_offset);
+        const u8* ret_tramp_ptr = tramp_base + pe.ret_trampoline_offset;
+        const uintptr_t ret_tramp_addr = reinterpret_cast<uintptr_t>(ret_tramp_ptr);
+        uintptr_t ret_relay_addr = 0;
+        if (pe.ret_relay_host) {
+            ret_relay_addr = pe.ret_relay_host->patch_start + NearJumpSize;
+            patch_gen.reset();
+            patch_gen.setSize(pe.ret_relay_host->patch_start -
+                              reinterpret_cast<uintptr_t>(patch_gen.getCode()));
+            patch_gen.jmp(tramp_base + pe.ret_host_trampoline_offset,
+                          Xbyak::CodeGenerator::LabelType::T_NEAR);
+            patch_gen.jmp(ret_tramp_ptr, Xbyak::CodeGenerator::LabelType::T_NEAR);
+            patch_gen.nop(pe.ret_relay_host->patch_size - NearJumpSize * 2);
+        }
         for (const auto& r : pe.redirects) {
-            const s32 new_rel32 = static_cast<s32>(
-                static_cast<s64>(ret_tramp_addr) - static_cast<s64>(r.inst_addr + r.inst_len));
-            std::memcpy(reinterpret_cast<u8*>(r.inst_addr) + r.imm_offset, &new_rel32,
-                        sizeof(new_rel32));
+            if (r.is_rel8) {
+                const s8 new_rel8 = static_cast<s8>(
+                    static_cast<s64>(ret_relay_addr) - static_cast<s64>(r.inst_addr + r.inst_len));
+                std::memcpy(reinterpret_cast<u8*>(r.inst_addr) + r.imm_offset, &new_rel8,
+                            sizeof(new_rel8));
+            } else {
+                const s32 new_rel32 = static_cast<s32>(
+                    static_cast<s64>(ret_tramp_addr) - static_cast<s64>(r.inst_addr + r.inst_len));
+                std::memcpy(reinterpret_cast<u8*>(r.inst_addr) + r.imm_offset, &new_rel32,
+                            sizeof(new_rel32));
+            }
         }
         commit_span_jump(pe.span, pe.relay_host, tramp_base + pe.exit_trampoline_offset,
                          tramp_base + pe.host_trampoline_offset);
@@ -2674,6 +3007,9 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                     span.instructions.push_back(decoded);
                     span.patch_size += decoded->instruction.length;
                     span.continuation += decoded->instruction.length;
+                    if (IsHostPatchReservedInstruction(*decoded)) {
+                        return std::nullopt;
+                    }
                     if (span.patch_size < NearJumpSize &&
                         IsControlFlowTerminator(decoded->instruction)) {
                         return std::nullopt;
@@ -2703,7 +3039,8 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                     const auto& decoded = function.instructions[prev_idx];
                     if (decoded.address + decoded.instruction.length != span.patch_start ||
                         decoded.address < covered_until ||
-                        IsControlFlowTerminator(decoded.instruction)) {
+                        IsControlFlowTerminator(decoded.instruction) ||
+                        IsHostPatchReservedInstruction(decoded)) {
                         return std::nullopt;
                     }
 
