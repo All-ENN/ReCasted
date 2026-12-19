@@ -50,10 +50,14 @@ typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Li
 /* commit: a save file opened for writing is written to a temporary copy (temp), which replaces
  * the file (commit) in one rename when closed: a crash or a kill mid-save leaves the old file
  * (from bbport 0.5, deadinside28#64). */
-typedef struct { int used, host, dirty; Listing *dir; size_t position; char path[512]; char *commit, *temp; } File;
+typedef struct { int used, host, dirty; Listing *dir; size_t position; const uint8_t *vdata; size_t vsize; char path[512]; char *commit, *temp; } File;
 typedef struct { char guest[64]; char host[512]; } Mount;
+#define MAX_VIRTUAL_FILES 8
+typedef struct { char name[64]; const uint8_t *data; size_t size; } VirtualFile;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
+static VirtualFile virtual_files[MAX_VIRTUAL_FILES];
+static size_t virtual_file_count;
 static size_t mount_count, opens, reads, writes, missing;
 static uint64_t bytes_read;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
@@ -382,9 +386,63 @@ static int commit_file(const File *f) {
 #endif
     return 0;
 }
+static const VirtualFile *find_virtual_file(const char *guest) {
+    if (!guest || !*guest || virtual_file_count==0) return NULL;
+    size_t glen=strlen(guest);
+    for (size_t i=0;i<virtual_file_count;++i) {
+        size_t nlen=strlen(virtual_files[i].name);
+        if (glen>=nlen && !strcmp(guest+glen-nlen,virtual_files[i].name)) {
+            if (glen==nlen || guest[glen-nlen-1]=='/' || guest[glen-nlen-1]=='\\')
+                return &virtual_files[i];
+        }
+    }
+    return NULL;
+}
+int runtime_file_register_virtual(const char *name,const uint8_t *data,size_t size) {
+    if (!name || !*name || !data) return -1;
+    pthread_mutex_lock(&lock);
+    for (size_t i=0;i<virtual_file_count;++i) {
+        if (!strcmp(virtual_files[i].name,name)) {
+            virtual_files[i].data=data;
+            virtual_files[i].size=size;
+            pthread_mutex_unlock(&lock);
+            return 0;
+        }
+    }
+    if (virtual_file_count>=MAX_VIRTUAL_FILES) { pthread_mutex_unlock(&lock); return -1; }
+    snprintf(virtual_files[virtual_file_count].name,sizeof(virtual_files[0].name),"%s",name);
+    virtual_files[virtual_file_count].data=data;
+    virtual_files[virtual_file_count].size=size;
+    ++virtual_file_count;
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
+static void convert_virtual_stat(size_t size,GuestStat *g) {
+    memset(g,0,sizeof(*g));
+    g->ino=1;
+    g->mode=0100444;
+    g->nlink=1;
+    g->size=(int64_t)size;
+    g->blocks=(int64_t)((size+511)/512);
+    g->blksize=4096;
+}
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open(const char *guest,int flags,int mode) {
     runtime_quit_on_open(guest);
+    pthread_mutex_lock(&lock);
+    const VirtualFile *vf=find_virtual_file(guest);
+    if (vf) {
+        if (flags & (3|0x8|0x200|0x400|0x800)) { pthread_mutex_unlock(&lock); return -EROFS; }
+        int fd=-1;
+        for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
+        if (fd<0) { pthread_mutex_unlock(&lock); return -EMFILE; }
+        files[fd]=(File){.used=1,.host=-1,.vdata=vf->data,.vsize=vf->size};
+        snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
+        ++opens;
+        pthread_mutex_unlock(&lock);
+        return fd;
+    }
+    pthread_mutex_unlock(&lock);
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
     char path[1024];
     int e=translate(guest,path,sizeof(path));
@@ -525,6 +583,17 @@ static void touch_for_write(void *buffer,uint64_t size) {
     }
 }
 static int64_t do_read(int fd,void *buffer,uint64_t size) {
+    File *f=get(fd);
+    if (f && f->vdata) {
+        if (f->position>=f->vsize || !size) return 0;
+        size_t avail=f->vsize-f->position;
+        size_t n=size<(uint64_t)avail ? (size_t)size : avail;
+        touch_for_write(buffer,n);
+        memcpy(buffer,f->vdata+f->position,n);
+        f->position+=n;
+        __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
+        return (int64_t)n;
+    }
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     touch_for_write(buffer,size);
@@ -534,6 +603,17 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     return n;
 }
 static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
+    File *f=get(fd);
+    if (f && f->vdata) {
+        if (offset<0) return -EINVAL;
+        if ((uint64_t)offset>=f->vsize || !size) return 0;
+        size_t avail=f->vsize-(size_t)offset;
+        size_t n=size<(uint64_t)avail ? (size_t)size : avail;
+        touch_for_write(buffer,n);
+        memcpy(buffer,f->vdata+(size_t)offset,n);
+        __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
+        return (int64_t)n;
+    }
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     touch_for_write(buffer,size);
@@ -560,6 +640,13 @@ static int64_t do_lseek(int fd,int64_t offset,int whence) {
     File *f=get(fd);
     if (!f) return -EBADF;
     if (whence<0 || whence>2) return -EINVAL;
+    if (f->vdata) {
+        int64_t base=whence==0 ? 0 : whence==1 ? (int64_t)f->position : (int64_t)f->vsize;
+        int64_t next=base+offset;
+        if (next<0) return -EINVAL;
+        f->position=(size_t)next;
+        return next;
+    }
     if (f->dir) {
         /* Directory offsets are entry indices for getdirentries. */
         if (whence==0 && offset>=0) { f->position=(size_t)offset; return offset; }
@@ -569,6 +656,11 @@ static int64_t do_lseek(int fd,int64_t offset,int whence) {
     return r<0 ? -errno : r;
 }
 static int64_t do_fstat(int fd,GuestStat *out) {
+    File *vf=get(fd);
+    if (vf && vf->vdata) {
+        if (!out) return -EFAULT;
+        convert_virtual_stat(vf->vsize,out); return 0;
+    }
     int h=host_fd(fd);
     HostStat s;
 #ifdef _WIN32
@@ -587,6 +679,15 @@ static int64_t do_fstat(int fd,GuestStat *out) {
     convert_stat(&s,out); return 0;
 }
 static int64_t do_stat(const char *guest,GuestStat *out) {
+    pthread_mutex_lock(&lock);
+    const VirtualFile *vf=find_virtual_file(guest);
+    if (vf) {
+        size_t vsz=vf->size;
+        pthread_mutex_unlock(&lock);
+        if (!out) return -EFAULT;
+        convert_virtual_stat(vsz,out); return 0;
+    }
+    pthread_mutex_unlock(&lock);
     char path[1024]; HostStat s;
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;

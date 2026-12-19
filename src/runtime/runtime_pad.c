@@ -312,7 +312,7 @@ static const struct { const char *name; int code; } mouse_keys[]={
 enum { PAD_LEFT_TRIGGER=SDL_GAMEPAD_BUTTON_COUNT, PAD_RIGHT_TRIGGER }; /* triggers as buttons */
 typedef struct { int key_count, pad_count; int keys[MAX_BIND]; int pad[MAX_BIND]; } Binding;
 static Binding bindings[IN_COUNT];
-static int bindings_ready;
+static int bindings_ready, mouse_look_synced;
 
 static void bind_defaults(void) {
     static const struct { int input; int key; } keys[]={
@@ -473,6 +473,59 @@ static void load_bindings(void) {
     printf("Runtime: mouse controls: look=%d, sensitivity=%.2f, invert_y=%d, tau=%.1fms\n",
            mouse_look, mouse_sensitivity, mouse_invert_y, mouse_tau_ms);
 }
+
+static const char *key_code_to_name(int code) {
+    for (size_t i = 0; i < sizeof(mouse_keys) / sizeof(*mouse_keys); ++i) {
+        if (mouse_keys[i].code == code) return mouse_keys[i].name;
+    }
+    if (code >= 0 && code < SDL_SCANCODE_COUNT) {
+        const char *name = SDL_GetScancodeName((SDL_Scancode)code);
+        if (name && *name) return name;
+    }
+    return NULL;
+}
+
+int runtime_pad_mouse_look_enabled(void) {
+    pthread_mutex_lock(&lock);
+    if (!bindings_ready) { load_bindings(); bindings_ready = 1; }
+    int v = mouse_look;
+    pthread_mutex_unlock(&lock);
+    return v;
+}
+
+int runtime_pad_get_input_key_label(const char *input_name, int prefer_mouse, char *out, size_t out_size) {
+    if (!input_name || !out || out_size == 0) return 0;
+    out[0] = '\0';
+    pthread_mutex_lock(&lock);
+    if (!bindings_ready) { load_bindings(); bindings_ready = 1; }
+    int input = -1;
+    for (int i = 0; i < IN_COUNT; ++i) {
+        if (!strcmp(input_name, input_names[i])) { input = i; break; }
+    }
+    if (input < 0 || bindings[input].key_count == 0) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    const Binding *b = &bindings[input];
+    int chosen = b->keys[0];
+    if (prefer_mouse) {
+        for (int i = 0; i < b->key_count; ++i) {
+            if (b->keys[i] >= MOUSE_KEY) { chosen = b->keys[i]; break; }
+        }
+    } else {
+        for (int i = 0; i < b->key_count; ++i) {
+            if (b->keys[i] < MOUSE_KEY) { chosen = b->keys[i]; break; }
+        }
+    }
+    const char *name = key_code_to_name(chosen);
+    if (name && *name) {
+        snprintf(out, out_size, "%s", name);
+        pthread_mutex_unlock(&lock);
+        return 1;
+    }
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
 /* The mouse while the window holds it: buttons, and the wheel as short presses (one per notch,
  * each held and released for a few frames so the game sees it). */
 static SDL_MouseButtonFlags mouse_buttons;
@@ -602,7 +655,8 @@ static void sample_host(PadData *d) {
     d->connected=1; d->connected_count=connected_count ? connected_count : 1;
     d->timestamp=now_us();
     SDL_Gamepad *g=current_gamepad();
-    if (!bindings_ready) { load_bindings(); bindings_ready=1; bbgpu_mouse_look_enable(mouse_look); }
+    if (!bindings_ready) { load_bindings(); bindings_ready=1; }
+    if (!mouse_look_synced) { bbgpu_mouse_look_enable(mouse_look); mouse_look_synced=1; }
     /* The mouse's motion and wheel since the last sample (always taken: none of it piles up while
      * the menu is open); it counts while the window holds the mouse. */
     double mouse_dx=0, mouse_dy=0;

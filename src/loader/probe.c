@@ -29,6 +29,7 @@
 #include "runtime_occlusion_static.h"
 #include "runtime_mouse_camera.h"
 #include "runtime_exit_menu.h"
+#include "runtime_host_glyphs.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -1107,6 +1108,8 @@ int main(int argc, char **argv) {
     unsigned char *mouse_trampolines = allocate_near(image, mouse_tramp_cap);
     size_t exit_tramp_cap = page_size;
     unsigned char *exit_trampolines = allocate_near(image, exit_tramp_cap);
+    size_t host_glyphs_tramp_cap = page_size;
+    unsigned char *host_glyphs_trampolines = allocate_near(image, host_glyphs_tramp_cap);
     if (!cpu_only) {
         /* rcps4: SFO overrides this; Ratchet & Clank is only the fallback. */
         char title[128]="Ratchet & Clank", serial[16]="UNKNOWN", sfo[4096];
@@ -1182,6 +1185,7 @@ int main(int argc, char **argv) {
     runtime_occlusion_static_install(image, size, (const RcRuntimeSegment *)segments, ns, occl_trampolines, occl_tramp_cap);
     runtime_mouse_camera_install(image, size, (const RcRuntimeSegment *)segments, ns, mouse_trampolines, mouse_tramp_cap);
     runtime_exit_menu_install(image, size, (const RcRuntimeSegment *)segments, ns, exit_trampolines, exit_tramp_cap);
+    runtime_host_glyphs_install(image, size, (const RcRuntimeSegment *)segments, ns, host_glyphs_trampolines, host_glyphs_tramp_cap);
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
@@ -1190,6 +1194,7 @@ int main(int argc, char **argv) {
     protect(occl_trampolines, occl_tramp_cap, 5);
     protect(mouse_trampolines, mouse_tramp_cap, 5);
     protect(exit_trampolines, exit_tramp_cap, 5);
+    protect(host_glyphs_trampolines, host_glyphs_tramp_cap, 5);
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;
