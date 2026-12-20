@@ -45,13 +45,18 @@ namespace {
 constexpr u32 kDynamicSlotBase = 1024u;
 constexpr u32 kPointSamplerBinding = 1000u;
 constexpr u32 kLinearSamplerBinding = 1001u;
-constexpr u32 kPermForceWave64 = (1u << 6);
+constexpr u32 kPermForceWave64Upscaler = (1u << 6);
+constexpr u32 kPermForceWave64OpticalFlow = (1u << 0);
+constexpr u32 kPermForceWave64FrameInterp = (1u << 3);
 
 struct ResourceSlot {
     bool valid{false};
     bool is_internal{false};
     bool is_copy_sentinel{false};
+    bool is_buffer{false};
     vk::Image image{};
+    vk::Buffer buffer{};
+    vk::DeviceSize buffer_size{0};
     VmaAllocation allocation{};
     vk::ImageView srv_view{};
     std::vector<vk::ImageView> mip_views;
@@ -70,8 +75,11 @@ struct PipelineObject {
     vk::PipelineLayout layout{};
     vk::DescriptorSetLayout set_layout{};
     std::string debug_name;
+    SamplerLayout sampler_layout{SamplerLayout::PointAndLinear};
     std::vector<PassBindingSlot> srv_textures;
     std::vector<PassBindingSlot> uav_textures;
+    std::vector<PassBindingSlot> srv_buffers;
+    std::vector<PassBindingSlot> uav_buffers;
     std::vector<PassBindingSlot> constant_buffers;
 };
 
@@ -274,11 +282,15 @@ struct Backend::Impl {
 
     PipelineObject* standalone_rcas_pipeline{};
     u32 default_exposure_slot{0};
+    u32 default_uint2_slot{0};
+    u32 active_effect_contexts{0};
+    u32 next_effect_context_id{1};
     u64 dispatch_counter{0};
     std::unique_ptr<DescriptorHeap> desc_heap;
 
-    static constexpr std::array<vk::DescriptorPoolSize, 4> kFsr3PoolSizes = {{
+    static constexpr std::array<vk::DescriptorPoolSize, 5> kFsr3PoolSizes = {{
         {vk::DescriptorType::eUniformBuffer, 1024},
+        {vk::DescriptorType::eStorageBuffer, 256},
         {vk::DescriptorType::eSampledImage, 4096},
         {vk::DescriptorType::eStorageImage, 2048},
         {vk::DescriptorType::eSampler, 1024},
@@ -291,6 +303,7 @@ struct Backend::Impl {
         CreateSamplers();
         CreateReactivePipeline();
         CreateDefaultExposure();
+        CreateDefaultUint2Texture();
     }
 
     ~Impl() {
@@ -405,12 +418,35 @@ struct Backend::Impl {
         }
     }
 
+    void CreateDefaultUint2Texture() {
+        const u8 zero[2] = {0, 0};
+        FfxCreateResourceDescription desc{};
+        desc.heapType = FFX_HEAP_TYPE_DEFAULT;
+        desc.resourceDescription.type = FFX_RESOURCE_TYPE_TEXTURE2D;
+        desc.resourceDescription.format = FFX_SURFACE_FORMAT_R8G8_UINT;
+        desc.resourceDescription.width = 1;
+        desc.resourceDescription.height = 1;
+        desc.resourceDescription.depth = 1;
+        desc.resourceDescription.mipCount = 1;
+        desc.resourceDescription.usage = FFX_RESOURCE_USAGE_READ_ONLY;
+        desc.initialState = FFX_RESOURCE_STATE_COMPUTE_READ;
+        desc.name = L"FSR3_DefaultUint2";
+        desc.initData =
+            FfxResourceInitData::FfxResourceInitBuffer(sizeof(zero), const_cast<u8*>(zero));
+
+        FfxResourceInternal out_res{};
+        if (CreateInternalResource(&desc, &out_res) == FFX_OK) {
+            default_uint2_slot = out_res.internalIndex;
+        }
+    }
+
     void EnsureStandaloneRcasPipeline() {
         if (standalone_rcas_pipeline) {
             return;
         }
         FfxPipelineState state{};
-        if (CreateComputePipeline(FFX_FSR3UPSCALER_PASS_RCAS, 0, nullptr, &state) == FFX_OK) {
+        if (CreateComputePipeline(FFX_EFFECT_FSR3UPSCALER, FFX_FSR3UPSCALER_PASS_RCAS, 0, nullptr,
+                                  &state) == FFX_OK) {
             standalone_rcas_pipeline = reinterpret_cast<PipelineObject*>(state.pipeline);
         }
     }
@@ -454,6 +490,13 @@ struct Backend::Impl {
             slot.image = nullptr;
             slot.allocation = nullptr;
         }
+        if (slot.buffer && slot.allocation) {
+            vmaDestroyBuffer(allocator, static_cast<VkBuffer>(slot.buffer), slot.allocation);
+            slot.buffer = nullptr;
+            slot.allocation = nullptr;
+            slot.buffer_size = 0;
+        }
+        slot.is_buffer = false;
         slot.valid = false;
     }
 
@@ -465,16 +508,20 @@ struct Backend::Impl {
         const auto device = instance.GetDevice();
         const auto allocator = instance.GetAllocator();
         auto image = slot.image;
+        auto buffer = slot.buffer;
         auto alloc = slot.allocation;
         auto srv_view = slot.srv_view;
         auto mip_views = std::move(slot.mip_views);
         slot.image = nullptr;
+        slot.buffer = nullptr;
+        slot.buffer_size = 0;
         slot.allocation = nullptr;
         slot.srv_view = nullptr;
         slot.mip_views.clear();
+        slot.is_buffer = false;
         slot.valid = false;
 
-        scheduler.DeferOperation([device, allocator, image, alloc, srv_view,
+        scheduler.DeferOperation([device, allocator, image, buffer, alloc, srv_view,
                                   views = std::move(mip_views)]() {
             for (vk::ImageView v : views) {
                 if (v) {
@@ -486,6 +533,8 @@ struct Backend::Impl {
             }
             if (image && alloc) {
                 vmaDestroyImage(allocator, static_cast<VkImage>(image), alloc);
+            } else if (buffer && alloc) {
+                vmaDestroyBuffer(allocator, static_cast<VkBuffer>(buffer), alloc);
             }
         });
     }
@@ -551,6 +600,7 @@ struct Backend::Impl {
         }
         internal_slots.clear();
         default_exposure_slot = 0;
+        default_uint2_slot = 0;
 
         for (PipelineObject* obj : owned_pipelines) {
             DestroyPipelineObjectImmediate(obj);
@@ -692,10 +742,134 @@ struct Backend::Impl {
         ext.access = dst_access;
     }
 
+    bool BuildBufferBarrier(ResourceSlot& slot, vk::PipelineStageFlags2 dst_stage,
+                            vk::AccessFlags2 dst_access, vk::BufferMemoryBarrier2& out_barrier) {
+        const bool was_written = bool(
+            slot.access & (vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite));
+        const bool needs_write =
+            bool(dst_access &
+                 (vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite));
+        const bool need_barrier =
+            was_written || (needs_write && slot.stage != vk::PipelineStageFlagBits2::eNone);
+
+        if (!need_barrier) {
+            slot.stage |= dst_stage;
+            slot.access |= dst_access;
+            return false;
+        }
+
+        out_barrier = vk::BufferMemoryBarrier2{
+            .srcStageMask = slot.stage != vk::PipelineStageFlagBits2::eNone
+                                ? slot.stage
+                                : vk::PipelineStageFlagBits2::eTopOfPipe,
+            .srcAccessMask = slot.access,
+            .dstStageMask = dst_stage,
+            .dstAccessMask = dst_access,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = slot.buffer,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        slot.stage = dst_stage;
+        slot.access = dst_access;
+        return true;
+    }
+
     FfxErrorCode CreateInternalResource(const FfxCreateResourceDescription* desc,
                                         FfxResourceInternal* out_res) {
         if (!desc || !out_res) {
             return FFX_ERROR_INVALID_ARGUMENT;
+        }
+        if (desc->resourceDescription.type == FFX_RESOURCE_TYPE_BUFFER) {
+            const vk::DeviceSize buf_size =
+                std::max<vk::DeviceSize>(desc->resourceDescription.width, 4u);
+            const VkBufferCreateInfo buf_ci{
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = buf_size,
+                .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            const VmaAllocationCreateInfo alloc_ci{
+                .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+            };
+            VkBuffer raw_buf = VK_NULL_HANDLE;
+            VmaAllocation alloc = VK_NULL_HANDLE;
+            const VkResult vres = vmaCreateBuffer(instance.GetAllocator(), &buf_ci, &alloc_ci,
+                                                  &raw_buf, &alloc, nullptr);
+            if (vres != VK_SUCCESS || !raw_buf) {
+                LOG_ERROR(Render_Vulkan, "FSR3 vmaCreateBuffer failed: {}", static_cast<s32>(vres));
+                return FFX_ERROR_OUT_OF_MEMORY;
+            }
+            const vk::Buffer vk_buf{raw_buf};
+            ResourceSlot slot{};
+            slot.valid = true;
+            slot.is_internal = true;
+            slot.is_buffer = true;
+            slot.buffer = vk_buf;
+            slot.buffer_size = buf_size;
+            slot.allocation = alloc;
+            slot.desc = desc->resourceDescription;
+            slot.stage = vk::PipelineStageFlagBits2::eNone;
+            slot.access = vk::AccessFlagBits2::eNone;
+
+            // Zero-initialize buffer contents (e.g. FI_Counters).
+            const vk::DeviceSize fill_size = Common::AlignDown(buf_size, 4u);
+            if (fill_size > 0) {
+                scheduler.FillBuffer(vk_buf, 0, fill_size, 0u);
+                slot.stage = vk::PipelineStageFlagBits2::eTransfer;
+                slot.access = vk::AccessFlagBits2::eTransferWrite;
+            }
+            if ((desc->initData.type == FFX_RESOURCE_INIT_DATA_TYPE_BUFFER &&
+                 desc->initData.buffer != nullptr && desc->initData.size > 0) ||
+                (desc->initData.type == FFX_RESOURCE_INIT_DATA_TYPE_VALUE &&
+                 desc->initData.size > 0)) {
+                vk::BufferMemoryBarrier2 clear_to_copy{};
+                if (BuildBufferBarrier(slot, vk::PipelineStageFlagBits2::eTransfer,
+                                       vk::AccessFlagBits2::eTransferWrite, clear_to_copy)) {
+                    scheduler.PipelineBarrier2(nullptr, std::span{&clear_to_copy, 1}, {});
+                }
+                const u32 copy_bytes =
+                    static_cast<u32>(std::min<vk::DeviceSize>(desc->initData.size, buf_size));
+                auto staging = runtime.GetStagingPool().Request(
+                    copy_bytes, VideoCore::MemoryType::HostUncached, 16u);
+                if (desc->initData.type == FFX_RESOURCE_INIT_DATA_TYPE_BUFFER) {
+                    std::memcpy(staging.mapped, desc->initData.buffer, copy_bytes);
+                } else {
+                    std::memset(staging.mapped, desc->initData.value, copy_bytes);
+                }
+                staging.Flush();
+                const vk::BufferCopy region{
+                    .srcOffset = staging.offset,
+                    .dstOffset = 0,
+                    .size = copy_bytes,
+                };
+                scheduler.CopyBuffer(staging.buffer->Handle(), vk_buf, std::span{&region, 1});
+                slot.stage = vk::PipelineStageFlagBits2::eTransfer;
+                slot.access = vk::AccessFlagBits2::eTransferWrite;
+            }
+
+            vk::BufferMemoryBarrier2 ready_barrier{};
+            if (BuildBufferBarrier(slot, vk::PipelineStageFlagBits2::eComputeShader,
+                                   vk::AccessFlagBits2::eShaderRead |
+                                       vk::AccessFlagBits2::eShaderWrite,
+                                   ready_barrier)) {
+                scheduler.PipelineBarrier2(nullptr, std::span{&ready_barrier, 1}, {});
+            }
+
+            const u32 slot_idx = static_cast<u32>(internal_slots.size());
+            internal_slots.push_back(std::move(slot));
+            if (desc->initData.type == FFX_RESOURCE_INIT_DATA_TYPE_BUFFER ||
+                desc->initData.type == FFX_RESOURCE_INIT_DATA_TYPE_VALUE) {
+                ResourceSlot sentinel{};
+                sentinel.valid = true;
+                sentinel.is_internal = true;
+                sentinel.is_copy_sentinel = true;
+                internal_slots.push_back(std::move(sentinel));
+            }
+            out_res->internalIndex = static_cast<s32>(slot_idx);
+            return FFX_OK;
         }
         const vk::Format vk_format = ToVkFormat(desc->resourceDescription.format);
         if (vk_format == vk::Format::eUndefined) {
@@ -895,18 +1069,45 @@ struct Backend::Impl {
         return FFX_OK;
     }
 
-    FfxErrorCode CreateComputePipeline(FfxFsr3UpscalerPass pass, u32 permutation_options,
+    FfxErrorCode CreateComputePipeline(FfxEffect effect, FfxPass pass, u32 permutation_options,
                                        const FfxPipelineDescription* desc,
                                        FfxPipelineState* out_pipeline) {
         PassShaderInfo shader_info{};
-        if (!GetPassShaderInfo(pass, permutation_options, shader_info)) {
-            LOG_ERROR(Render_Vulkan, "FSR3 missing SPIR-V shader for pass {}",
+        bool found = false;
+        u32 force64_mask = kPermForceWave64Upscaler;
+        const char* effect_tag = "FSR3";
+        switch (effect) {
+        case FFX_EFFECT_FSR3UPSCALER:
+            found = GetPassShaderInfo(static_cast<FfxFsr3UpscalerPass>(pass), permutation_options,
+                                      shader_info);
+            force64_mask = kPermForceWave64Upscaler;
+            effect_tag = "FSR3";
+            break;
+        case FFX_EFFECT_OPTICALFLOW:
+            found = GetOpticalFlowPassShaderInfo(static_cast<FfxOpticalflowPass>(pass),
+                                                 permutation_options, shader_info);
+            force64_mask = kPermForceWave64OpticalFlow;
+            effect_tag = "FSR3-OF";
+            break;
+        case FFX_EFFECT_FRAMEINTERPOLATION:
+            found = GetFrameInterpolationPassShaderInfo(
+                static_cast<FfxFrameInterpolationPass>(pass), permutation_options, shader_info);
+            force64_mask = kPermForceWave64FrameInterp;
+            effect_tag = "FSR3-FI";
+            break;
+        default:
+            found = false;
+            break;
+        }
+        if (!found) {
+            LOG_ERROR(Render_Vulkan, "{} missing SPIR-V shader for pass {}", effect_tag,
                       static_cast<u32>(pass));
             return FFX_ERROR_INVALID_ARGUMENT;
         }
 
         std::vector<vk::DescriptorSetLayoutBinding> bindings;
         bindings.reserve(shader_info.srv_textures.size() + shader_info.uav_textures.size() +
+                         shader_info.srv_buffers.size() + shader_info.uav_buffers.size() +
                          shader_info.constant_buffers.size() + 2);
 
         for (const auto& s : shader_info.srv_textures) {
@@ -925,6 +1126,22 @@ struct Backend::Impl {
                 .stageFlags = vk::ShaderStageFlagBits::eCompute,
             });
         }
+        for (const auto& sb : shader_info.srv_buffers) {
+            bindings.push_back({
+                .binding = sb.binding,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            });
+        }
+        for (const auto& ub : shader_info.uav_buffers) {
+            bindings.push_back({
+                .binding = ub.binding,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            });
+        }
         for (const auto& cb : shader_info.constant_buffers) {
             bindings.push_back({
                 .binding = cb.binding,
@@ -933,18 +1150,27 @@ struct Backend::Impl {
                 .stageFlags = vk::ShaderStageFlagBits::eCompute,
             });
         }
-        bindings.push_back({
-            .binding = kPointSamplerBinding,
-            .descriptorType = vk::DescriptorType::eSampler,
-            .descriptorCount = 1,
-            .stageFlags = vk::ShaderStageFlagBits::eCompute,
-        });
-        bindings.push_back({
-            .binding = kLinearSamplerBinding,
-            .descriptorType = vk::DescriptorType::eSampler,
-            .descriptorCount = 1,
-            .stageFlags = vk::ShaderStageFlagBits::eCompute,
-        });
+        if (shader_info.sampler_layout == SamplerLayout::PointAndLinear) {
+            bindings.push_back({
+                .binding = kPointSamplerBinding,
+                .descriptorType = vk::DescriptorType::eSampler,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            });
+            bindings.push_back({
+                .binding = kLinearSamplerBinding,
+                .descriptorType = vk::DescriptorType::eSampler,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            });
+        } else if (shader_info.sampler_layout == SamplerLayout::LinearOnlyAt1000) {
+            bindings.push_back({
+                .binding = kPointSamplerBinding, // FI declares s_LinearClamp at binding 1000
+                .descriptorType = vk::DescriptorType::eSampler,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            });
+        }
 
         const auto device = instance.GetDevice();
         const vk::DescriptorSetLayoutCreateInfo set_ci{
@@ -961,8 +1187,8 @@ struct Backend::Impl {
         vk::PipelineLayout pipe_layout = device.createPipelineLayout(layout_ci).value;
 
         const vk::ShaderModule mod = CompileSPV(shader_info.spirv, device);
-        const bool want_wave64 = instance.IsComputeSubgroupSize64Supported() &&
-                                 (permutation_options & kPermForceWave64) != 0;
+        const bool want_wave64 =
+            instance.IsComputeSubgroupSize64Supported() && (permutation_options & force64_mask) != 0;
         const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci{
             .requiredSubgroupSize = 64,
         };
@@ -981,7 +1207,7 @@ struct Backend::Impl {
         if (pipe_res != vk::Result::eSuccess || !vk_pipeline) {
             device.destroyPipelineLayout(pipe_layout);
             device.destroyDescriptorSetLayout(set_layout);
-            LOG_ERROR(Render_Vulkan, "FSR3 createComputePipeline failed for pass {}: {}",
+            LOG_ERROR(Render_Vulkan, "{} createComputePipeline failed for pass {}: {}", effect_tag,
                       static_cast<u32>(pass), vk::to_string(pipe_res));
             return FFX_ERROR_BACKEND_API_ERROR;
         }
@@ -999,11 +1225,15 @@ struct Backend::Impl {
         obj->pipeline = vk_pipeline;
         obj->layout = pipe_layout;
         obj->set_layout = set_layout;
+        obj->sampler_layout = shader_info.sampler_layout;
         obj->debug_name = (desc && desc->name[0] != L'\0')
                               ? WideToAscii(desc->name)
-                              : ("FSR3-PASS-" + std::to_string(static_cast<u32>(pass)));
+                              : (std::string(effect_tag) + "-PASS-" +
+                                 std::to_string(static_cast<u32>(pass)));
         obj->srv_textures.assign(shader_info.srv_textures.begin(), shader_info.srv_textures.end());
         obj->uav_textures.assign(shader_info.uav_textures.begin(), shader_info.uav_textures.end());
+        obj->srv_buffers.assign(shader_info.srv_buffers.begin(), shader_info.srv_buffers.end());
+        obj->uav_buffers.assign(shader_info.uav_buffers.begin(), shader_info.uav_buffers.end());
         obj->constant_buffers.assign(shader_info.constant_buffers.begin(),
                                      shader_info.constant_buffers.end());
         owned_pipelines.push_back(obj);
@@ -1015,6 +1245,8 @@ struct Backend::Impl {
         out_pipeline->passId = static_cast<u32>(pass);
         out_pipeline->srvTextureCount = static_cast<u32>(shader_info.srv_textures.size());
         out_pipeline->uavTextureCount = static_cast<u32>(shader_info.uav_textures.size());
+        out_pipeline->srvBufferCount = static_cast<u32>(shader_info.srv_buffers.size());
+        out_pipeline->uavBufferCount = static_cast<u32>(shader_info.uav_buffers.size());
         out_pipeline->constCount = static_cast<u32>(shader_info.constant_buffers.size());
 
         for (u32 i = 0; i < out_pipeline->srvTextureCount; ++i) {
@@ -1028,6 +1260,18 @@ struct Backend::Impl {
             out_pipeline->uavTextureBindings[i].arrayIndex = 0;
             copy_wide_name(out_pipeline->uavTextureBindings[i].name,
                            shader_info.uav_textures[i].name);
+        }
+        for (u32 i = 0; i < out_pipeline->srvBufferCount; ++i) {
+            out_pipeline->srvBufferBindings[i].slotIndex = shader_info.srv_buffers[i].binding;
+            out_pipeline->srvBufferBindings[i].arrayIndex = 0;
+            copy_wide_name(out_pipeline->srvBufferBindings[i].name,
+                           shader_info.srv_buffers[i].name);
+        }
+        for (u32 i = 0; i < out_pipeline->uavBufferCount; ++i) {
+            out_pipeline->uavBufferBindings[i].slotIndex = shader_info.uav_buffers[i].binding;
+            out_pipeline->uavBufferBindings[i].arrayIndex = 0;
+            copy_wide_name(out_pipeline->uavBufferBindings[i].name,
+                           shader_info.uav_buffers[i].name);
         }
         for (u32 i = 0; i < out_pipeline->constCount; ++i) {
             out_pipeline->constantBufferBindings[i].slotIndex =
@@ -1072,7 +1316,7 @@ struct Backend::Impl {
     }
 
     void BindAndPushCompute(vk::Pipeline vk_pipeline, vk::PipelineLayout layout,
-                            vk::DescriptorSetLayout set_layout, bool add_fsr_samplers,
+                            vk::DescriptorSetLayout set_layout, SamplerLayout sampler_layout,
                             std::span<const vk::WriteDescriptorSet> writes,
                             const Shader::PushData* push_data = nullptr) {
         // FSR3 pipelines bind set 0 / compute pipeline directly via Scheduler, so notify
@@ -1089,13 +1333,13 @@ struct Backend::Impl {
             {.sampler = point_clamp_sampler},
             {.sampler = linear_clamp_sampler},
         }};
-        std::array<vk::WriteDescriptorSet, 44> all_writes{};
+        std::array<vk::WriteDescriptorSet, 48> all_writes{};
         u32 total_writes =
             static_cast<u32>(std::min<size_t>(writes.size(), all_writes.size() - 2));
         for (u32 i = 0; i < total_writes; ++i) {
             all_writes[i] = writes[i];
         }
-        if (add_fsr_samplers) {
+        if (sampler_layout == SamplerLayout::PointAndLinear) {
             all_writes[total_writes++] = vk::WriteDescriptorSet{
                 .dstBinding = kPointSamplerBinding,
                 .descriptorCount = 1,
@@ -1104,6 +1348,13 @@ struct Backend::Impl {
             };
             all_writes[total_writes++] = vk::WriteDescriptorSet{
                 .dstBinding = kLinearSamplerBinding,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eSampler,
+                .pImageInfo = &sampler_infos[1],
+            };
+        } else if (sampler_layout == SamplerLayout::LinearOnlyAt1000) {
+            all_writes[total_writes++] = vk::WriteDescriptorSet{
+                .dstBinding = kPointSamplerBinding, // FI binds s_LinearClamp at binding 1000
                 .descriptorCount = 1,
                 .descriptorType = vk::DescriptorType::eSampler,
                 .pImageInfo = &sampler_infos[1],
@@ -1119,7 +1370,25 @@ struct Backend::Impl {
 
     void ExecuteClearJob(const FfxClearFloatJobDescription& job) {
         ResourceSlot* slot = ResolveSlot(job.target);
-        if (!slot || !slot->image) {
+        if (!slot) {
+            return;
+        }
+        if (slot->is_buffer) {
+            if (!slot->buffer || slot->buffer_size < 4) {
+                return;
+            }
+            vk::BufferMemoryBarrier2 b{};
+            if (BuildBufferBarrier(*slot, vk::PipelineStageFlagBits2::eTransfer,
+                                   vk::AccessFlagBits2::eTransferWrite, b)) {
+                scheduler.PipelineBarrier2(nullptr, std::span{&b, 1}, {});
+            }
+            u32 clear_u32 = 0;
+            std::memcpy(&clear_u32, &job.color[0], sizeof(u32));
+            scheduler.FillBuffer(slot->buffer, 0, Common::AlignDown(slot->buffer_size, 4u),
+                                 clear_u32);
+            return;
+        }
+        if (!slot->image) {
             return;
         }
         TransitionSlot(*slot, vk::ImageLayout::eTransferDstOptimal,
@@ -1161,7 +1430,35 @@ struct Backend::Impl {
     void ExecuteCopyJob(const FfxCopyJobDescription& job) {
         ResourceSlot* src = ResolveSlot(job.src);
         ResourceSlot* dst = ResolveSlot(job.dst);
-        if (!src || !dst || !src->image || !dst->image) {
+        if (!src || !dst) {
+            return;
+        }
+        if (src->is_buffer && dst->is_buffer) {
+            if (!src->buffer || !dst->buffer) {
+                return;
+            }
+            std::array<vk::BufferMemoryBarrier2, 2> bufs{};
+            u32 bc = 0;
+            if (BuildBufferBarrier(*src, vk::PipelineStageFlagBits2::eTransfer,
+                                   vk::AccessFlagBits2::eTransferRead, bufs[bc])) {
+                ++bc;
+            }
+            if (BuildBufferBarrier(*dst, vk::PipelineStageFlagBits2::eTransfer,
+                                   vk::AccessFlagBits2::eTransferWrite, bufs[bc])) {
+                ++bc;
+            }
+            if (bc > 0) {
+                scheduler.PipelineBarrier2(nullptr, std::span{bufs.data(), bc}, {});
+            }
+            const vk::BufferCopy region{
+                .srcOffset = 0,
+                .dstOffset = 0,
+                .size = std::min(src->buffer_size, dst->buffer_size),
+            };
+            scheduler.CopyBuffer(src->buffer, dst->buffer, std::span{&region, 1});
+            return;
+        }
+        if (!src->image || !dst->image) {
             return;
         }
         TransitionSlot(*src, vk::ImageLayout::eTransferSrcOptimal,
@@ -1189,16 +1486,18 @@ struct Backend::Impl {
         }
 
         std::array<vk::DescriptorImageInfo, 32> img_infos{};
-        std::array<vk::DescriptorBufferInfo, 8> buf_infos{};
-        std::array<vk::WriteDescriptorSet, 40> writes{};
+        std::array<vk::DescriptorBufferInfo, 12> buf_infos{};
+        std::array<vk::WriteDescriptorSet, 44> writes{};
         std::array<ResourceSlot*, 16> transitioned_uavs{};
         std::array<vk::ImageMemoryBarrier2, 32> job_barriers{};
+        std::array<vk::BufferMemoryBarrier2, 8> buf_barriers{};
         std::array<ResourceSlot*, 32> batched_slots{};
         u32 img_count = 0;
         u32 buf_count = 0;
         u32 write_count = 0;
         u32 uav_slot_count = 0;
         u32 barrier_count = 0;
+        u32 buf_barrier_count = 0;
         u32 batched_slot_count = 0;
 
         const auto queue_transition =
@@ -1228,6 +1527,13 @@ struct Backend::Impl {
 
         for (u32 i = 0; i < job.pipeline.srvTextureCount; ++i) {
             ResourceSlot* slot = ResolveSlot(job.srvTextures[i].resource);
+            if (!slot && job.srvTextures[i].resource.internalIndex == 0 &&
+                default_uint2_slot > 0 && default_uint2_slot < internal_slots.size() &&
+                std::wcscmp(job.pipeline.srvTextureBindings[i].name,
+                            L"r_optical_flow_confidence") == 0) {
+                // FSR 3.1.4 leaves r_optical_flow_confidence unbound (legacy utexture2D slot).
+                slot = &internal_slots[default_uint2_slot];
+            }
             if (!slot || !slot->srv_view) {
                 LOG_ERROR(Render_Vulkan, "FSR3 '{}' missing SRV binding {} (idx={}, internal={})",
                           pipe->debug_name, job.pipeline.srvTextureBindings[i].slotIndex, i,
@@ -1306,8 +1612,69 @@ struct Backend::Impl {
             ++img_count;
         }
 
-        if (barrier_count > 0) {
-            scheduler.PipelineBarrier2(nullptr, {}, std::span{job_barriers.data(), barrier_count});
+        for (u32 i = 0; i < job.pipeline.srvBufferCount; ++i) {
+            ResourceSlot* slot = ResolveSlot(job.srvBuffers[i].resource);
+            if (!slot || !slot->is_buffer || !slot->buffer) {
+                LOG_ERROR(Render_Vulkan,
+                          "FSR3 '{}' missing SRV buffer binding {} (idx={}, internal={})",
+                          pipe->debug_name, job.pipeline.srvBufferBindings[i].slotIndex, i,
+                          job.srvBuffers[i].resource.internalIndex);
+                return;
+            }
+            if (buf_barrier_count < buf_barriers.size() &&
+                BuildBufferBarrier(*slot, vk::PipelineStageFlagBits2::eComputeShader,
+                                   vk::AccessFlagBits2::eShaderRead,
+                                   buf_barriers[buf_barrier_count])) {
+                ++buf_barrier_count;
+            }
+            buf_infos[buf_count] = vk::DescriptorBufferInfo{
+                .buffer = slot->buffer,
+                .offset = 0,
+                .range = VK_WHOLE_SIZE,
+            };
+            writes[write_count++] = vk::WriteDescriptorSet{
+                .dstBinding = job.pipeline.srvBufferBindings[i].slotIndex,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .pBufferInfo = &buf_infos[buf_count],
+            };
+            ++buf_count;
+        }
+
+        for (u32 i = 0; i < job.pipeline.uavBufferCount; ++i) {
+            ResourceSlot* slot = ResolveSlot(job.uavBuffers[i].resource);
+            if (!slot || !slot->is_buffer || !slot->buffer) {
+                LOG_ERROR(Render_Vulkan,
+                          "FSR3 '{}' missing UAV buffer binding {} (idx={}, internal={})",
+                          pipe->debug_name, job.pipeline.uavBufferBindings[i].slotIndex, i,
+                          job.uavBuffers[i].resource.internalIndex);
+                return;
+            }
+            if (buf_barrier_count < buf_barriers.size() &&
+                BuildBufferBarrier(*slot, vk::PipelineStageFlagBits2::eComputeShader,
+                                   vk::AccessFlagBits2::eShaderRead |
+                                       vk::AccessFlagBits2::eShaderWrite,
+                                   buf_barriers[buf_barrier_count])) {
+                ++buf_barrier_count;
+            }
+            buf_infos[buf_count] = vk::DescriptorBufferInfo{
+                .buffer = slot->buffer,
+                .offset = 0,
+                .range = VK_WHOLE_SIZE,
+            };
+            writes[write_count++] = vk::WriteDescriptorSet{
+                .dstBinding = job.pipeline.uavBufferBindings[i].slotIndex,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .pBufferInfo = &buf_infos[buf_count],
+            };
+            ++buf_count;
+        }
+
+        if (barrier_count > 0 || buf_barrier_count > 0) {
+            scheduler.PipelineBarrier2(nullptr,
+                                       std::span{buf_barriers.data(), buf_barrier_count},
+                                       std::span{job_barriers.data(), barrier_count});
         }
 
         for (u32 i = 0; i < job.pipeline.constCount; ++i) {
@@ -1332,7 +1699,7 @@ struct Backend::Impl {
             ++buf_count;
         }
 
-        BindAndPushCompute(pipe->pipeline, pipe->layout, pipe->set_layout, true,
+        BindAndPushCompute(pipe->pipeline, pipe->layout, pipe->set_layout, pipe->sampler_layout,
                            std::span{writes.data(), write_count});
         scheduler.Dispatch(job.dimensions[0], job.dimensions[1], job.dimensions[2]);
     }
@@ -1353,10 +1720,12 @@ FfxVersionNumber CallbackGetSdkVersion(FfxInterface*) {
 
 FfxErrorCode CallbackCreateBackendContext(FfxInterface* iface, FfxEffect,
                                           FfxEffectBindlessConfig*, FfxUInt32* out_ctx_id) {
-    if (!GetImpl(iface) || !out_ctx_id) {
+    auto* impl = GetImpl(iface);
+    if (!impl || !out_ctx_id) {
         return FFX_ERROR_INVALID_ARGUMENT;
     }
-    *out_ctx_id = 1;
+    ++impl->active_effect_contexts;
+    *out_ctx_id = impl->next_effect_context_id++;
     return FFX_OK;
 }
 
@@ -1365,9 +1734,14 @@ FfxErrorCode CallbackDestroyBackendContext(FfxInterface* iface, FfxUInt32) {
     if (!impl) {
         return FFX_ERROR_INVALID_ARGUMENT;
     }
-    impl->jobs.clear();
-    impl->dynamic_slots.clear();
-    impl->staged_cbs.clear();
+    if (impl->active_effect_contexts > 0) {
+        --impl->active_effect_contexts;
+    }
+    if (impl->active_effect_contexts == 0) {
+        impl->jobs.clear();
+        impl->dynamic_slots.clear();
+        impl->staged_cbs.clear();
+    }
     return FFX_OK;
 }
 
@@ -1513,7 +1887,7 @@ FfxErrorCode CallbackStageConstantBufferData(FfxInterface* iface, void* data, Ff
     return FFX_OK;
 }
 
-FfxErrorCode CallbackCreatePipeline(FfxInterface* iface, FfxEffect, FfxPass pass,
+FfxErrorCode CallbackCreatePipeline(FfxInterface* iface, FfxEffect effect, FfxPass pass,
                                     uint32_t permutation_options,
                                     const FfxPipelineDescription* desc, FfxUInt32,
                                     FfxPipelineState* out_pipeline) {
@@ -1521,8 +1895,7 @@ FfxErrorCode CallbackCreatePipeline(FfxInterface* iface, FfxEffect, FfxPass pass
     if (!impl || !out_pipeline) {
         return FFX_ERROR_INVALID_ARGUMENT;
     }
-    return impl->CreateComputePipeline(static_cast<FfxFsr3UpscalerPass>(pass), permutation_options,
-                                       desc, out_pipeline);
+    return impl->CreateComputePipeline(effect, pass, permutation_options, desc, out_pipeline);
 }
 
 FfxErrorCode CallbackDestroyPipeline(FfxInterface* iface, FfxPipelineState* pipeline, FfxUInt32) {
@@ -1701,7 +2074,7 @@ bool Backend::DispatchLunaReactiveMask(ExternalImageResource& post_alpha_srv,
     }();
 
     impl_->BindAndPushCompute(impl_->reactive_pipeline, impl_->reactive_pipeline_layout,
-                              impl_->reactive_set_layout, false, writes, &push_data);
+                              impl_->reactive_set_layout, SamplerLayout::None, writes, &push_data);
     impl_->scheduler.Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
     return true;
 }
@@ -1860,7 +2233,8 @@ bool Backend::DispatchStandaloneRcas(ExternalImageResource& input_srv,
         },
     };
 
-    impl_->BindAndPushCompute(pipe->pipeline, pipe->layout, pipe->set_layout, true, writes);
+    impl_->BindAndPushCompute(pipe->pipeline, pipe->layout, pipe->set_layout,
+                              SamplerLayout::PointAndLinear, writes);
     impl_->scheduler.Dispatch((width + 15u) / 16u, (height + 15u) / 16u, 1u);
     return true;
 }
@@ -2041,6 +2415,44 @@ bool CheckDeviceSupport(const Instance& instance, std::string* out_reason) {
         }
     }
     return true;
+}
+
+bool CheckFrameGenSupport(const Instance& instance, std::string* out_reason) {
+    if (!CheckDeviceSupport(instance, out_reason)) {
+        return false;
+    }
+    const auto fail = [&](std::string reason) {
+        if (out_reason) {
+            *out_reason = std::move(reason);
+        }
+        return false;
+    };
+    using FF2 = vk::FormatFeatureFlagBits2;
+    static constexpr vk::FormatFeatureFlags2 kStorageSampled =
+        FF2::eSampledImage | FF2::eTransferSrc | FF2::eTransferDst | FF2::eStorageImage;
+    struct FormatReq {
+        vk::Format format;
+        vk::FormatFeatureFlags2 flags;
+    };
+    static constexpr std::array<FormatReq, 4> kFgFormats{{
+        {vk::Format::eR8Uint, kStorageSampled},
+        {vk::Format::eR8G8Unorm, kStorageSampled},
+        {vk::Format::eR16G16Sint, kStorageSampled},
+        {vk::Format::eR32Uint, kStorageSampled | FF2::eStorageImageAtomic},
+    }};
+    for (const auto& req : kFgFormats) {
+        if (!instance.IsOptimalFormatSupported(req.format, req.flags)) {
+            return fail("unsupported FG optimal image format features for " +
+                        vk::to_string(req.format));
+        }
+    }
+    return true;
+}
+
+bool IsFrameGenStorageFormatSupported(const Instance& instance, vk::Format fmt) {
+    using FF2 = vk::FormatFeatureFlagBits2;
+    return instance.IsOptimalFormatSupported(fmt, FF2::eSampledImage | FF2::eTransferSrc |
+                                                      FF2::eTransferDst | FF2::eStorageImage);
 }
 
 FfxResource MakeExternalFfxResource(ExternalImageResource* ext, FfxSurfaceFormat format, u32 width,

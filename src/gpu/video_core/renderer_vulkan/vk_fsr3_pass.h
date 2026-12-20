@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <memory>
 #include <span>
@@ -12,7 +13,9 @@
 #include "video_core/renderer_vulkan/vk_fsr3_backend.h"
 #include "video_core/texture_cache/types.h"
 
+#include <FidelityFX/host/ffx_frameinterpolation.h>
 #include <FidelityFX/host/ffx_fsr3upscaler.h>
+#include <FidelityFX/host/ffx_opticalflow.h>
 
 namespace VideoCore {
 class TextureCache;
@@ -45,6 +48,26 @@ struct PassConfig {
     bool allow_fp16{false};
     ReactiveMode reactive_mode{ReactiveMode::Luna};
     bool debug_view{false};
+};
+
+struct FgConfig {
+    bool enabled{false};
+    bool debug_view{false};
+    bool tear_lines{false};
+};
+
+struct FgFrameInputs {
+    bool valid{false};
+    bool reset{false};
+    u32 ring_index{0};
+    u32 render_w{0};
+    u32 render_h{0};
+    u32 upscale_w{0};
+    u32 upscale_h{0};
+    float frame_delta_ms{16.667f};
+    float camera_near{0.1f};
+    float camera_far{3800.0f};
+    float camera_fov_y_rad{1.04719755f};
 };
 
 struct BoundImageSlot {
@@ -81,6 +104,14 @@ public:
     /// Returns true if FSR3/RCAS handled the dispatch (original CS should be skipped).
     bool TryExecuteCompute(const ComputePassInput& input, const PassConfig& cfg);
 
+    /// Runs FSR 3.1.4 Optical Flow + Frame Interpolation on the finalized backbuffer image
+    /// (called on draw_scheduler inside Presenter::PrepareFrameImpl).
+    /// Returns true if @p out_interp now holds a valid interpolated frame.
+    bool ExecuteFrameGen(ExternalImageResource& present_color, FfxSurfaceFormat present_format,
+                         ExternalImageResource& out_interp, FfxSurfaceFormat interp_format,
+                         u32 width, u32 height, bool is_hdr, const FgConfig& cfg,
+                         float* out_frame_delta_ms = nullptr);
+
     /// Releases GPU resources cleanly before Vulkan device teardown.
     void Shutdown();
 
@@ -88,6 +119,10 @@ private:
     bool EnsureContext(u32 max_render_w, u32 max_render_h, u32 max_upscale_w, u32 max_upscale_h,
                        bool allow_fp16);
     void DestroyContext();
+    bool EnsureFgContexts(u32 display_w, u32 display_h, u32 max_render_w, u32 max_render_h,
+                          FfxSurfaceFormat present_format, FfxSurfaceFormat interp_format,
+                          bool is_hdr);
+    void DestroyFgContexts();
     void ObserveMbDownsampleHalf(const ComputePassInput& input);
     bool HandleTaaApply(const ComputePassInput& input, const PassConfig& cfg);
     bool HandleTaaSharpen(const ComputePassInput& input, const PassConfig& cfg);
@@ -109,12 +144,35 @@ private:
 
     ManagedImage reactive_mask_tex_{};
     ManagedImage pre_mb_color_tex_{};
-    ManagedImage dilated_depth_tex_{};
-    ManagedImage dilated_mv_tex_{};
-    ManagedImage reconstructed_depth_tex_{};
+    std::array<ManagedImage, 2> dilated_depth_tex_{};
+    std::array<ManagedImage, 2> dilated_mv_tex_{};
+    std::array<ManagedImage, 2> reconstructed_depth_tex_{};
+    u32 shared_ring_idx_{0};
+    FgFrameInputs last_fg_inputs_{};
+    bool has_pending_fg_reset_{false};
     bool has_pre_mb_color_{false};
     u32 pre_mb_color_w_{0};
     u32 pre_mb_color_h_{0};
+
+    // Optical Flow + Frame Interpolation state (shares backend_ with upscaler).
+    FfxOpticalflowContext of_ctx_{};
+    FfxFrameInterpolationContext fi_ctx_{};
+    bool fg_ctx_created_{false};
+    bool fg_unsupported_logged_{false};
+    bool first_fg_frame_{true};
+    bool first_fg_logged_{false};
+    bool fg_is_hdr_{false};
+    u32 fg_display_w_{0};
+    u32 fg_display_h_{0};
+    u32 fg_max_render_w_{0};
+    u32 fg_max_render_h_{0};
+    FfxSurfaceFormat fg_present_format_{FFX_SURFACE_FORMAT_UNKNOWN};
+    FfxSurfaceFormat fg_interp_format_{FFX_SURFACE_FORMAT_UNKNOWN};
+    ManagedImage of_vector_tex_{};
+    ManagedImage of_scd_tex_{};
+    u64 fg_frame_id_{0};
+    u64 fg_dispatched_frames_{0};
+    u64 fg_reset_frames_{0};
 
     VideoCore::ImageId cached_depth_id_{};
     u64 cached_depth_uid_{0};

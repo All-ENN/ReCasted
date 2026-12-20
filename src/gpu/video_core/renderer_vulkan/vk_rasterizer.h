@@ -82,6 +82,10 @@ public:
         return cp_async_;
     }
 
+    [[nodiscard]] Fsr3::Fsr3Pass* GetFsr3Pass() const noexcept {
+        return fsr3_pass_.get();
+    }
+
     [[nodiscard]] VideoCore::TextureCache& GetTextureCache() noexcept {
         return texture_cache;
     }

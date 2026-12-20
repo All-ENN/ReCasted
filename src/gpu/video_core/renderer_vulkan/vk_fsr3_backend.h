@@ -105,6 +105,13 @@ private:
 /// required by FSR 3.1.4 + RCAS; optionally populates out_reason on failure.
 [[nodiscard]] bool CheckDeviceSupport(const Instance& instance, std::string* out_reason = nullptr);
 
+/// Returns true if the Vulkan device supports the additional formats required by FSR 3.1.4
+/// Optical Flow and Frame Interpolation (e.g. R16G16_SINT storage images).
+[[nodiscard]] bool CheckFrameGenSupport(const Instance& instance, std::string* out_reason = nullptr);
+
+/// Returns true if @p fmt can be used as a Frame Interpolation output image (optimal tiling).
+[[nodiscard]] bool IsFrameGenStorageFormatSupported(const Instance& instance, vk::Format fmt);
+
 /// Builds an FfxResource wrapping a caller-owned ExternalImageResource.
 [[nodiscard]] FfxResource MakeExternalFfxResource(ExternalImageResource* ext,
                                                   FfxSurfaceFormat format, u32 width, u32 height,

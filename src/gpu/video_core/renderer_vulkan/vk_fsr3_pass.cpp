@@ -131,14 +131,38 @@ void Fsr3Pass::Shutdown() {
     }
 }
 
+void Fsr3Pass::DestroyFgContexts() {
+    if (backend_) {
+        backend_->DestroyManagedImage(of_vector_tex_);
+        backend_->DestroyManagedImage(of_scd_tex_);
+    }
+    if (fg_ctx_created_) {
+        ffxFrameInterpolationContextDestroy(&fi_ctx_);
+        ffxOpticalflowContextDestroy(&of_ctx_);
+        fg_ctx_created_ = false;
+    }
+    fg_display_w_ = 0;
+    fg_display_h_ = 0;
+    fg_max_render_w_ = 0;
+    fg_max_render_h_ = 0;
+    fg_present_format_ = FFX_SURFACE_FORMAT_UNKNOWN;
+    fg_interp_format_ = FFX_SURFACE_FORMAT_UNKNOWN;
+    first_fg_frame_ = true;
+}
+
 void Fsr3Pass::DestroyContext() {
+    DestroyFgContexts();
     if (backend_) {
         backend_->DestroyManagedImage(reactive_mask_tex_);
         backend_->DestroyManagedImage(pre_mb_color_tex_);
-        backend_->DestroyManagedImage(dilated_depth_tex_);
-        backend_->DestroyManagedImage(dilated_mv_tex_);
-        backend_->DestroyManagedImage(reconstructed_depth_tex_);
+        for (u32 i = 0; i < 2; ++i) {
+            backend_->DestroyManagedImage(dilated_depth_tex_[i]);
+            backend_->DestroyManagedImage(dilated_mv_tex_[i]);
+            backend_->DestroyManagedImage(reconstructed_depth_tex_[i]);
+        }
     }
+    last_fg_inputs_ = {};
+    shared_ring_idx_ = 0;
     has_pre_mb_color_ = false;
     pre_mb_color_w_ = 0;
     pre_mb_color_h_ = 0;
@@ -192,13 +216,15 @@ bool Fsr3Pass::EnsureContext(u32 max_render_w, u32 max_render_h, u32 max_upscale
         return false;
     }
 
-    if (!backend_->EnsureManagedImage(dilated_depth_tex_, shared_descs.dilatedDepth) ||
-        !backend_->EnsureManagedImage(dilated_mv_tex_, shared_descs.dilatedMotionVectors) ||
-        !backend_->EnsureManagedImage(reconstructed_depth_tex_,
-                                      shared_descs.reconstructedPrevNearestDepth)) {
-        LOG_ERROR(Render_Vulkan, "FSR3 failed to allocate shared textures");
-        DestroyContext();
-        return false;
+    for (u32 i = 0; i < 2; ++i) {
+        if (!backend_->EnsureManagedImage(dilated_depth_tex_[i], shared_descs.dilatedDepth) ||
+            !backend_->EnsureManagedImage(dilated_mv_tex_[i], shared_descs.dilatedMotionVectors) ||
+            !backend_->EnsureManagedImage(reconstructed_depth_tex_[i],
+                                          shared_descs.reconstructedPrevNearestDepth)) {
+            LOG_ERROR(Render_Vulkan, "FSR3 failed to allocate shared textures (slot {})", i);
+            DestroyContext();
+            return false;
+        }
     }
 
     FfxCreateResourceDescription reactive_desc{};
@@ -567,18 +593,21 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
                                              reactive_mask_tex_.width, reactive_mask_tex_.height,
                                              FFX_RESOURCE_USAGE_READ_ONLY, L"LunaReactiveMask");
     }
-    d.dilatedDepth = MakeExternalFfxResource(&dilated_depth_tex_.res, FFX_SURFACE_FORMAT_R32_FLOAT,
-                                             dilated_depth_tex_.width, dilated_depth_tex_.height,
+    const u32 ring_idx = (shared_ring_idx_ + 1u) & 1u;
+    d.dilatedDepth = MakeExternalFfxResource(&dilated_depth_tex_[ring_idx].res,
+                                             FFX_SURFACE_FORMAT_R32_FLOAT,
+                                             dilated_depth_tex_[ring_idx].width,
+                                             dilated_depth_tex_[ring_idx].height,
                                              FFX_RESOURCE_USAGE_UAV, L"FSR3_DilatedDepth");
-    d.dilatedMotionVectors = MakeExternalFfxResource(&dilated_mv_tex_.res,
+    d.dilatedMotionVectors = MakeExternalFfxResource(&dilated_mv_tex_[ring_idx].res,
                                                      FFX_SURFACE_FORMAT_R16G16_FLOAT,
-                                                     dilated_mv_tex_.width,
-                                                     dilated_mv_tex_.height,
+                                                     dilated_mv_tex_[ring_idx].width,
+                                                     dilated_mv_tex_[ring_idx].height,
                                                      FFX_RESOURCE_USAGE_UAV, L"FSR3_DilatedMV");
     d.reconstructedPrevNearestDepth = MakeExternalFfxResource(
-        &reconstructed_depth_tex_.res, FFX_SURFACE_FORMAT_R32_UINT,
-        reconstructed_depth_tex_.width, reconstructed_depth_tex_.height, FFX_RESOURCE_USAGE_UAV,
-        L"FSR3_ReconstructedPrevNearestDepth");
+        &reconstructed_depth_tex_[ring_idx].res, FFX_SURFACE_FORMAT_R32_UINT,
+        reconstructed_depth_tex_[ring_idx].width, reconstructed_depth_tex_[ring_idx].height,
+        FFX_RESOURCE_USAGE_UAV, L"FSR3_ReconstructedPrevNearestDepth");
     d.output = MakeExternalFfxResource(&ext_output, FFX_SURFACE_FORMAT_R11G11B10_FLOAT,
                                          output_img->info.size.width, output_img->info.size.height,
                                          FFX_RESOURCE_USAGE_UAV, L"LunaTemporalAATarget");
@@ -615,6 +644,23 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
                   static_cast<s32>(err));
         return false;
     }
+    shared_ring_idx_ = ring_idx;
+    if (reset) {
+        has_pending_fg_reset_ = true;
+    }
+    last_fg_inputs_ = FgFrameInputs{
+        .valid = true,
+        .reset = reset,
+        .ring_index = ring_idx,
+        .render_w = clamped_render_w,
+        .render_h = clamped_render_h,
+        .upscale_w = clamped_upscale_w,
+        .upscale_h = clamped_upscale_h,
+        .frame_delta_ms = frame_delta_ms,
+        .camera_near = camera_near_,
+        .camera_far = camera_far_,
+        .camera_fov_y_rad = camera_fov_y_rad_,
+    };
     if (!first_apply_logged_) {
         first_apply_logged_ = true;
         VideoCore::Image* slot7_img = nullptr;
@@ -704,6 +750,251 @@ bool Fsr3Pass::HandleTaaSharpen(const ComputePassInput& input, const PassConfig&
         std::fflush(stderr);
     }
     return ok;
+}
+
+bool Fsr3Pass::EnsureFgContexts(u32 display_w, u32 display_h, u32 max_render_w, u32 max_render_h,
+                                FfxSurfaceFormat present_format, FfxSurfaceFormat interp_format,
+                                bool is_hdr) {
+    if (fg_ctx_created_ && display_w == fg_display_w_ && display_h == fg_display_h_ &&
+        max_render_w <= fg_max_render_w_ && max_render_h <= fg_max_render_h_ &&
+        present_format == fg_present_format_ && interp_format == fg_interp_format_ &&
+        is_hdr == fg_is_hdr_) {
+        return true;
+    }
+
+    DestroyFgContexts();
+    if (!backend_) {
+        return false;
+    }
+
+    FfxOpticalflowContextDescription of_desc{};
+    of_desc.backendInterface = backend_->MakeFfxInterface();
+    of_desc.flags = 0u;
+    of_desc.resolution = {display_w, display_h};
+    const FfxErrorCode of_err = ffxOpticalflowContextCreate(&of_ctx_, &of_desc);
+    if (of_err != FFX_OK) {
+        LOG_ERROR(Render_Vulkan, "ffxOpticalflowContextCreate failed: {}", static_cast<s32>(of_err));
+        std::fprintf(stderr, "[FSR3-FG] ffxOpticalflowContextCreate failed: %d\n",
+                     static_cast<int>(of_err));
+        std::fflush(stderr);
+        return false;
+    }
+
+    FfxOpticalflowSharedResourceDescriptions of_shared{};
+    const FfxErrorCode of_serr = ffxOpticalflowGetSharedResourceDescriptions(&of_ctx_, &of_shared);
+    if (of_serr != FFX_OK) {
+        LOG_ERROR(Render_Vulkan, "ffxOpticalflowGetSharedResourceDescriptions failed: {}",
+                  static_cast<s32>(of_serr));
+        ffxOpticalflowContextDestroy(&of_ctx_);
+        return false;
+    }
+
+    if (!backend_->EnsureManagedImage(of_vector_tex_, of_shared.opticalFlowVector) ||
+        !backend_->EnsureManagedImage(of_scd_tex_, of_shared.opticalFlowSCD)) {
+        LOG_ERROR(Render_Vulkan, "FSR3-FG failed to allocate Optical Flow shared textures");
+        ffxOpticalflowContextDestroy(&of_ctx_);
+        backend_->DestroyManagedImage(of_vector_tex_);
+        backend_->DestroyManagedImage(of_scd_tex_);
+        return false;
+    }
+
+    FfxFrameInterpolationContextDescription fi_desc{};
+    fi_desc.flags = FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED;
+    if (is_hdr) {
+        fi_desc.flags |= FFX_FRAMEINTERPOLATION_ENABLE_HDR_COLOR_INPUT;
+    }
+    fi_desc.maxRenderSize = {max_render_w, max_render_h};
+    fi_desc.displaySize = {display_w, display_h};
+    fi_desc.backBufferFormat = interp_format;
+    fi_desc.previousInterpolationSourceFormat = present_format;
+    fi_desc.backendInterface = backend_->MakeFfxInterface();
+    const FfxErrorCode fi_err = ffxFrameInterpolationContextCreate(&fi_ctx_, &fi_desc);
+    if (fi_err != FFX_OK) {
+        LOG_ERROR(Render_Vulkan, "ffxFrameInterpolationContextCreate failed: {}",
+                  static_cast<s32>(fi_err));
+        std::fprintf(stderr, "[FSR3-FG] ffxFrameInterpolationContextCreate failed: %d\n",
+                     static_cast<int>(fi_err));
+        std::fflush(stderr);
+        backend_->DestroyManagedImage(of_vector_tex_);
+        backend_->DestroyManagedImage(of_scd_tex_);
+        ffxOpticalflowContextDestroy(&of_ctx_);
+        return false;
+    }
+
+    fg_ctx_created_ = true;
+    fg_display_w_ = display_w;
+    fg_display_h_ = display_h;
+    fg_max_render_w_ = max_render_w;
+    fg_max_render_h_ = max_render_h;
+    fg_present_format_ = present_format;
+    fg_interp_format_ = interp_format;
+    fg_is_hdr_ = is_hdr;
+    first_fg_frame_ = true;
+
+    LOG_INFO(Render_Vulkan,
+             "FSR3-FG contexts ready: display={}x{}, maxRender={}x{}, hdr={}, ofVec={}x{}",
+             display_w, display_h, max_render_w, max_render_h, is_hdr, of_vector_tex_.width,
+             of_vector_tex_.height);
+    std::fprintf(stderr,
+                 "[FSR3-FG] Contexts ready: display=%ux%u, maxRender=%ux%u, hdr=%d, "
+                 "presentFmt=%d, interpFmt=%d, ofVec=%ux%u\n",
+                 display_w, display_h, max_render_w, max_render_h, is_hdr ? 1 : 0,
+                 static_cast<int>(present_format), static_cast<int>(interp_format),
+                 of_vector_tex_.width, of_vector_tex_.height);
+    std::fflush(stderr);
+    return true;
+}
+
+bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
+                               FfxSurfaceFormat present_format, ExternalImageResource& out_interp,
+                               FfxSurfaceFormat interp_format, u32 width, u32 height, bool is_hdr,
+                               const FgConfig& cfg, float* out_frame_delta_ms) {
+    if (!cfg.enabled || !ctx_created_ || !backend_ || !last_fg_inputs_.valid) {
+        return false;
+    }
+    if (!present_color.image || !present_color.srv_view || !out_interp.image ||
+        !out_interp.uav_view || width < 64 || height < 64) {
+        return false;
+    }
+    if (fg_unsupported_logged_) {
+        return false;
+    }
+    if (!fg_ctx_created_) {
+        std::string reason;
+        if (!CheckFrameGenSupport(instance_, &reason)) {
+            fg_unsupported_logged_ = true;
+            LOG_WARNING(Render_Vulkan, "FSR3-FG disabled: {}", reason);
+            std::fprintf(stderr, "[FSR3-FG] Disabled: %s\n", reason.c_str());
+            std::fflush(stderr);
+            return false;
+        }
+    }
+
+    const u32 ring = last_fg_inputs_.ring_index & 1u;
+    if (!dilated_depth_tex_[ring].res.image || !dilated_mv_tex_[ring].res.image ||
+        !reconstructed_depth_tex_[ring].res.image) {
+        return false;
+    }
+    if (!EnsureFgContexts(width, height, ctx_max_render_w_, ctx_max_render_h_, present_format,
+                          interp_format, is_hdr)) {
+        fg_unsupported_logged_ = true;
+        return false;
+    }
+
+    const bool reset = first_fg_frame_ || has_pending_fg_reset_;
+    first_fg_frame_ = false;
+    has_pending_fg_reset_ = false;
+    if (reset) {
+        ++fg_reset_frames_;
+    }
+
+    const FfxBackbufferTransferFunction tf =
+        is_hdr ? FFX_BACKBUFFER_TRANSFER_FUNCTION_PQ : FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+    const float min_luma = 0.0f;
+    const float max_luma = is_hdr ? 1000.0f : 1.0f;
+
+    // 1. Optical Flow
+    FfxOpticalflowDispatchDescription of_d{};
+    of_d.commandList = reinterpret_cast<FfxCommandList>(1);
+    of_d.color = MakeExternalFfxResource(&present_color, present_format, width, height,
+                                         FFX_RESOURCE_USAGE_READ_ONLY, L"FG_PresentColor");
+    of_d.opticalFlowVector = MakeExternalFfxResource(&of_vector_tex_.res, of_vector_tex_.format,
+                                                     of_vector_tex_.width, of_vector_tex_.height,
+                                                     FFX_RESOURCE_USAGE_UAV, L"FG_OFVector");
+    of_d.opticalFlowSCD = MakeExternalFfxResource(&of_scd_tex_.res, of_scd_tex_.format,
+                                                  of_scd_tex_.width, of_scd_tex_.height,
+                                                  FFX_RESOURCE_USAGE_UAV, L"FG_OFSCD");
+    of_d.reset = reset;
+    of_d.backbufferTransferFunction = static_cast<int>(tf);
+    of_d.minMaxLuminance = {min_luma, max_luma};
+
+    const FfxErrorCode of_err = ffxOpticalflowContextDispatch(&of_ctx_, &of_d);
+    if (of_err != FFX_OK) {
+        LOG_ERROR(Render_Vulkan, "ffxOpticalflowContextDispatch failed: {}",
+                  static_cast<s32>(of_err));
+        return false;
+    }
+
+    // 2. Frame Interpolation (uses dilated depth/MV/reconstructed depth from FSR3 upscaler)
+    FfxFrameInterpolationDispatchDescription fi_d{};
+    fi_d.commandList = reinterpret_cast<FfxCommandList>(1);
+    fi_d.displaySize = {width, height};
+    fi_d.renderSize = {last_fg_inputs_.render_w, last_fg_inputs_.render_h};
+    fi_d.currentBackBuffer = MakeExternalFfxResource(
+        &present_color, present_format, width, height, FFX_RESOURCE_USAGE_READ_ONLY,
+        L"FG_CurrentBackBuffer");
+    fi_d.currentBackBuffer_HUDLess = {}; // Phase 1 MVP: no HUD-less buffer yet
+    fi_d.output = MakeExternalFfxResource(&out_interp, interp_format, width, height,
+                                          FFX_RESOURCE_USAGE_UAV, L"FG_InterpolatedOutput");
+    fi_d.interpolationRect = {0, 0, static_cast<s32>(width), static_cast<s32>(height)};
+    fi_d.opticalFlowVector = MakeExternalFfxResource(&of_vector_tex_.res, of_vector_tex_.format,
+                                                     of_vector_tex_.width, of_vector_tex_.height,
+                                                     FFX_RESOURCE_USAGE_READ_ONLY, L"FG_OFVector");
+    fi_d.opticalFlowSceneChangeDetection = MakeExternalFfxResource(
+        &of_scd_tex_.res, of_scd_tex_.format, of_scd_tex_.width, of_scd_tex_.height,
+        FFX_RESOURCE_USAGE_READ_ONLY, L"FG_OFSCD");
+    fi_d.opticalFlowBufferSize = {of_vector_tex_.width, of_vector_tex_.height};
+    fi_d.opticalFlowScale = {1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height)};
+    fi_d.opticalFlowBlockSize = 8;
+    fi_d.cameraNear = last_fg_inputs_.camera_near;
+    fi_d.cameraFar = last_fg_inputs_.camera_far;
+    fi_d.cameraFovAngleVertical = last_fg_inputs_.camera_fov_y_rad;
+    fi_d.viewSpaceToMetersFactor = 1.0f;
+    fi_d.frameTimeDelta = last_fg_inputs_.frame_delta_ms;
+    fi_d.reset = reset;
+    fi_d.backBufferTransferFunction = tf;
+    fi_d.minMaxLuminance[0] = min_luma;
+    fi_d.minMaxLuminance[1] = max_luma;
+    fi_d.frameID = fg_frame_id_++; // Must increment by exactly 1 every call
+
+    fi_d.dilatedDepth = MakeExternalFfxResource(&dilated_depth_tex_[ring].res,
+                                                FFX_SURFACE_FORMAT_R32_FLOAT,
+                                                dilated_depth_tex_[ring].width,
+                                                dilated_depth_tex_[ring].height,
+                                                FFX_RESOURCE_USAGE_READ_ONLY, L"FSR3_DilatedDepth");
+    fi_d.dilatedMotionVectors = MakeExternalFfxResource(
+        &dilated_mv_tex_[ring].res, FFX_SURFACE_FORMAT_R16G16_FLOAT, dilated_mv_tex_[ring].width,
+        dilated_mv_tex_[ring].height, FFX_RESOURCE_USAGE_READ_ONLY, L"FSR3_DilatedMV");
+    fi_d.reconstructedPrevDepth = MakeExternalFfxResource(
+        &reconstructed_depth_tex_[ring].res, FFX_SURFACE_FORMAT_R32_UINT,
+        reconstructed_depth_tex_[ring].width, reconstructed_depth_tex_[ring].height,
+        FFX_RESOURCE_USAGE_READ_ONLY, L"FSR3_ReconstructedPrevNearestDepth");
+
+    if (cfg.debug_view) {
+        fi_d.flags |= FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW;
+    }
+    if (cfg.tear_lines) {
+        fi_d.flags |= FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_TEAR_LINES;
+    }
+
+    const FfxErrorCode fi_err = ffxFrameInterpolationDispatch(&fi_ctx_, &fi_d);
+    if (fi_err != FFX_OK) {
+        LOG_ERROR(Render_Vulkan, "ffxFrameInterpolationDispatch failed: {}",
+                  static_cast<s32>(fi_err));
+        return false;
+    }
+
+    if (out_frame_delta_ms) {
+        *out_frame_delta_ms = last_fg_inputs_.frame_delta_ms;
+    }
+    ++fg_dispatched_frames_;
+    if (!first_fg_logged_) {
+        first_fg_logged_ = true;
+        std::fprintf(stderr,
+                     "[FSR3-FG] First frame interpolated: display=%ux%u render=%ux%u dt=%.2fms "
+                     "reset=%d debug=%d tear=%d\n",
+                     width, height, last_fg_inputs_.render_w, last_fg_inputs_.render_h,
+                     last_fg_inputs_.frame_delta_ms, reset ? 1 : 0, cfg.debug_view ? 1 : 0,
+                     cfg.tear_lines ? 1 : 0);
+        std::fflush(stderr);
+    } else if ((fg_dispatched_frames_ % 300ULL) == 0ULL) {
+        std::fprintf(stderr, "[FSR3-FG] Alive: interpFrames=%llu resets=%llu lastDt=%.2fms\n",
+                     static_cast<unsigned long long>(fg_dispatched_frames_),
+                     static_cast<unsigned long long>(fg_reset_frames_),
+                     last_fg_inputs_.frame_delta_ms);
+        std::fflush(stderr);
+    }
+    return true;
 }
 
 } // namespace Vulkan::Fsr3
