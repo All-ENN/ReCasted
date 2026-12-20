@@ -361,6 +361,12 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (c.contains("mouse_raw")) cfg.controls.mouse_raw = c["mouse_raw"].get<bool>();
             if (c.contains("mouse_sensitivity")) cfg.controls.mouse_sensitivity = c["mouse_sensitivity"].get<float>();
             if (c.contains("mouse_invert_y")) cfg.controls.mouse_invert_y = c["mouse_invert_y"].get<bool>();
+            if (c.contains("button_glyphs") && c["button_glyphs"].is_string()) {
+                const std::string g = c["button_glyphs"].get<std::string>();
+                if (g == "ps4" || g == "xbox" || g == "kbm") {
+                    cfg.controls.button_glyphs = g;
+                }
+            }
             if (c.contains("key_bindings")) {
                 for (auto& [act, keys] : c["key_bindings"].items()) {
                     if (keys.is_array() && keys.size() >= 2) {
@@ -500,6 +506,7 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"mouse_raw", controls.mouse_raw},
             {"mouse_sensitivity", controls.mouse_sensitivity},
             {"mouse_invert_y", controls.mouse_invert_y},
+            {"button_glyphs", controls.button_glyphs},
             {"key_bindings", bindings_json}
         };
 

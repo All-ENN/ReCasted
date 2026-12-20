@@ -215,6 +215,18 @@ void LauncherUI::RenderManualEditTab() {
             : "RC_MOUSE_LOOK=0";
         Row("Mouse Look", mouse_val.c_str(), "Environment Variable", false, mouse_rule.c_str());
 
+        // 15. Button Prompts (Glyphs)
+        const char* glyph_val = "PlayStation (Default)";
+        const char* glyph_rule = "(Default: ps4)";
+        if (config_.controls.button_glyphs == "xbox") {
+            glyph_val = "Xbox";
+            glyph_rule = "RC_GLYPHS=xbox";
+        } else if (config_.controls.button_glyphs == "kbm") {
+            glyph_val = "Keyboard & Mouse";
+            glyph_rule = "RC_GLYPHS=kbm";
+        }
+        Row("Button Prompts", glyph_val, "Environment Variable", false, glyph_rule);
+
         // 16. Game Language
         const char* lang_name = GetLanguageDisplayName(config_.language);
         std::string lang_rule = "RC_LANGUAGE=" + std::to_string(config_.language);

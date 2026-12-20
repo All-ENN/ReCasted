@@ -120,6 +120,9 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     sens_ss << std::fixed << std::setprecision(2) << config.controls.mouse_sensitivity;
     envs["RC_MOUSE_SENSITIVITY"] = sens_ss.str();
     envs["RC_MOUSE_INVERT_Y"] = config.controls.mouse_invert_y ? "1" : "0";
+    if (config.controls.button_glyphs == "xbox" || config.controls.button_glyphs == "kbm") {
+        envs["RC_GLYPHS"] = config.controls.button_glyphs;
+    }
 
     envs["RC_LANGUAGE"] = std::to_string(config.language);
     envs["RC_AUDIO_LANG"] = std::to_string(config.language);
@@ -201,6 +204,9 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     }
     if (config.controls.mouse_invert_y) {
         overrides.push_back({"RC_MOUSE_INVERT_Y", "1"});
+    }
+    if (config.controls.button_glyphs == "xbox" || config.controls.button_glyphs == "kbm") {
+        overrides.push_back({"RC_GLYPHS", config.controls.button_glyphs});
     }
     if (std::abs(config.controls.mouse_sensitivity - 1.0f) > 0.05f) {
         std::ostringstream sens_ss;
@@ -555,7 +561,7 @@ bool ProcessManager::Launch(
         "RC_VK_BACKEND", "RC_CP_ASYNC",
         "RC_PRECOMPILE", "RC_ASYNC_SHADERS", "RC_PRECOMPILE_FORCE",
         "RC_OCCLUDE_ALL", "RC_RED_ZONE", "RC_MOUSE_LOOK", "RC_MOUSE_RAW", "RC_MOUSE_SENSITIVITY",
-        "RC_MOUSE_INVERT_Y", "RC_LANGUAGE", "RC_AUDIO_LANG", "RC_AUDIO_VOLUME",
+        "RC_MOUSE_INVERT_Y", "RC_GLYPHS", "RC_LANGUAGE", "RC_AUDIO_LANG", "RC_AUDIO_VOLUME",
         "RC_DMEM_MB", "RC_CONFIG",
     };
 

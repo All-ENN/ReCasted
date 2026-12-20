@@ -68,6 +68,7 @@ struct ControlsConfig {
     bool mouse_raw = true;                     // RC_MOUSE_RAW (true = Direct Raw 1:1, false = Stick Emulation)
     float mouse_sensitivity = 1.0f;            // RC_MOUSE_SENSITIVITY
     bool mouse_invert_y = false;               // RC_MOUSE_INVERT_Y
+    std::string button_glyphs = "ps4";         // RC_GLYPHS ("ps4", "xbox", "kbm")
 
     // Map from action id (e.g. "circle", "cross") -> pair<primary_key, secondary_key>
     std::map<std::string, std::pair<std::string, std::string>> key_bindings;

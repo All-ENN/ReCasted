@@ -94,8 +94,8 @@ static const char* GetKeyOrButtonName(ImGuiKey key) {
 void LauncherUI::RenderControlsTab() {
     bool changed = false;
 
-    // 1. Mouse Settings Panel
-    rc::ui::BeginSectionPanel("MouseSettingsPanel", "MOUSE SETTINGS", nullptr);
+    // 1. Input & Button Prompts Panel
+    rc::ui::BeginSectionPanel("MouseSettingsPanel", "INPUT & BUTTON PROMPTS", nullptr);
 
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("MouseGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
@@ -143,6 +143,43 @@ void LauncherUI::RenderControlsTab() {
         rc::ui::RenderSettingRowCheckbox("Invert Y Axis", "Flip vertical camera movement",
                                          "##InvertY", &config_.controls.mouse_invert_y, nullptr, &changed);
         ImGui::EndDisabled();
+
+        ImGui::TableNextRow(0, 0.0f);
+
+        // Column 1: Button Prompts (Glyphs)
+        ImGui::TableSetColumnIndex(0);
+        {
+            static constexpr const char* kGlyphIds[] = { "ps4", "xbox", "kbm" };
+            static constexpr const char* kGlyphLabels[] = {
+                "PlayStation (Default)",
+                "Xbox",
+                "Keyboard & Mouse"
+            };
+            int glyph_idx = 0;
+            if (config_.controls.button_glyphs == "xbox") glyph_idx = 1;
+            else if (config_.controls.button_glyphs == "kbm") glyph_idx = 2;
+
+            bool glyph_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "Button Prompts",
+                "Replaces in-game controller button icons in HUD and tutorials.",
+                "##ButtonGlyphs", &glyph_idx, kGlyphLabels, 3, &glyph_changed);
+            if (glyph_changed && glyph_idx >= 0 && glyph_idx < 3) {
+                config_.controls.button_glyphs = kGlyphIds[glyph_idx];
+                changed = true;
+            }
+        }
+
+        // Column 2: Hint
+        ImGui::TableSetColumnIndex(1);
+        ImGui::BeginGroup();
+        if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+        ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
+        ImGui::TextWrapped(
+            "Applied in memory on game launch (RC_GLYPHS); your game files stay untouched.");
+        ImGui::PopStyleColor();
+        if (LauncherFonts::Small) ImGui::PopFont();
+        ImGui::EndGroup();
 
         ImGui::EndTable();
     }
