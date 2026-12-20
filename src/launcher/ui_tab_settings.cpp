@@ -415,16 +415,19 @@ void LauncherUI::RenderSettingsTab() {
         {
             const char* vsync_labels[] = {
                 "Low Latency (Mailbox)",
-                "Strict V-Sync (Fifo)"
+                "Strict V-Sync (Fifo)",
+                "Uncapped / No V-Sync (Immediate)"
             };
-            const char* vsync_values[] = { "Mailbox", "Fifo" };
-            int vsync_idx = (config_.graphics.present_mode == "Fifo") ? 1 : 0;
+            const char* vsync_values[] = { "Mailbox", "Fifo", "Immediate" };
+            int vsync_idx = 0;
+            if (config_.graphics.present_mode == "Fifo") vsync_idx = 1;
+            else if (config_.graphics.present_mode == "Immediate") vsync_idx = 2;
             bool vsync_changed = false;
             rc::ui::RenderSettingRowDropdown(
                 "V-Sync Mode",
-                "Low Latency avoids input lag; Strict V-Sync prevents screen tearing.",
-                "##VsyncMode", &vsync_idx, vsync_labels, 2, &vsync_changed);
-            if (vsync_changed) {
+                "Mailbox avoids tearing/lag; Fifo caps to refresh rate; Immediate is uncapped (may tear).",
+                "##VsyncMode", &vsync_idx, vsync_labels, 3, &vsync_changed);
+            if (vsync_changed && vsync_idx >= 0 && vsync_idx < 3) {
                 config_.graphics.present_mode = vsync_values[vsync_idx];
                 changed = true;
             }

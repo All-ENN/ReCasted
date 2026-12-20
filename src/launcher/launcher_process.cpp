@@ -99,7 +99,11 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     // Always pass RC_FPS_LIMIT ("0" when uncapped) so disabling the limiter overrides any
     // previous value inherited across launches or from the host shell.
     envs["RC_FPS_LIMIT"] = std::to_string(config.graphics.fps_limit > 0 ? config.graphics.fps_limit : 0);
-    envs["RC_PRESENT_MODE"] = (config.graphics.present_mode == "Fifo") ? "Fifo" : "Mailbox";
+    if (config.graphics.present_mode == "Fifo" || config.graphics.present_mode == "Immediate") {
+        envs["RC_PRESENT_MODE"] = config.graphics.present_mode;
+    } else {
+        envs["RC_PRESENT_MODE"] = "Mailbox";
+    }
     envs["RC_FSR3"] = config.graphics.fsr3 ? "1" : "0";
     envs["RC_FSR3_SHARPNESS"] = std::to_string(std::clamp(config.graphics.fsr3_sharpness, 0, 100));
     envs["RC_VK_BACKEND"] = config.graphics.vk_backend ? "1" : "0";
@@ -164,8 +168,8 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     if (config.graphics.fps_limit > 0) {
         overrides.push_back({"RC_FPS_LIMIT", std::to_string(config.graphics.fps_limit)});
     }
-    if (config.graphics.present_mode == "Fifo") {
-        overrides.push_back({"RC_PRESENT_MODE", "Fifo"});
+    if (config.graphics.present_mode == "Fifo" || config.graphics.present_mode == "Immediate") {
+        overrides.push_back({"RC_PRESENT_MODE", config.graphics.present_mode});
     }
     if (config.graphics.fsr3) {
         overrides.push_back({"RC_FSR3", "1"});

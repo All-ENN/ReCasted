@@ -331,7 +331,7 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("fps_limit")) cfg.graphics.fps_limit = g["fps_limit"].get<int>();
             if (g.contains("present_mode")) {
                 const std::string pm = g["present_mode"].get<std::string>();
-                if (pm == "Mailbox" || pm == "Fifo") {
+                if (pm == "Mailbox" || pm == "Fifo" || pm == "Immediate") {
                     cfg.graphics.present_mode = pm;
                 }
             }

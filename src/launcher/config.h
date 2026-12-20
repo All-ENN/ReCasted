@@ -51,7 +51,7 @@ struct GraphicsConfig {
     bool use_binary_patches = true;            // --patches patches vs --no-patches (enabled by default)
     bool disable_vblank = false;               // RC_VBLANK_HZ=0 (event-driven PC frametime)
     int fps_limit = 60;                        // RC_FPS_LIMIT (auto-matched to fps_target, 0 = uncapped)
-    std::string present_mode = "Mailbox";      // RC_PRESENT_MODE ("Mailbox" or "Fifo")
+    std::string present_mode = "Mailbox";      // RC_PRESENT_MODE ("Mailbox", "Fifo", or "Immediate")
     bool fsr3 = false;                         // RC_FSR3=1/0 (FidelityFX FSR 3.1.4 + RCAS)
     int fsr3_sharpness = 50;                   // RC_FSR3_SHARPNESS (0..100, default 50)
     bool vk_backend = false;                   // RC_VK_BACKEND=1 (async VkBackend command worker thread)

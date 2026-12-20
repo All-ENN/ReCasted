@@ -270,11 +270,16 @@ void LauncherUI::RenderManualEditTab() {
         Row("FPS Limit", fps_lim_val.c_str(), "Environment Variable", false, fps_lim_rule.c_str());
 
         // 22. Present Mode
-        const bool is_fifo = (config_.graphics.present_mode == "Fifo");
-        Row("Present Mode",
-            is_fifo ? "Fifo (Strict V-Sync)" : "Mailbox (Low-Latency V-Sync, Default)",
-            "Environment Variable", false,
-            is_fifo ? "RC_PRESENT_MODE=Fifo" : "(Default: Mailbox)");
+        const char* pm_val = "Mailbox (Low-Latency V-Sync, Default)";
+        const char* pm_rule = "(Default: Mailbox)";
+        if (config_.graphics.present_mode == "Fifo") {
+            pm_val = "Fifo (Strict V-Sync)";
+            pm_rule = "RC_PRESENT_MODE=Fifo";
+        } else if (config_.graphics.present_mode == "Immediate") {
+            pm_val = "Immediate (No V-Sync / Uncapped)";
+            pm_rule = "RC_PRESENT_MODE=Immediate";
+        }
+        Row("Present Mode", pm_val, "Environment Variable", false, pm_rule);
 
         // 23. FidelityFX FSR 3.1.4
         const int fsr3_sharp = std::clamp(config_.graphics.fsr3_sharpness, 0, 100);
