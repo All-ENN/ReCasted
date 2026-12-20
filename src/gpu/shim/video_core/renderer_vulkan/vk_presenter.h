@@ -132,6 +132,10 @@ private:
     u32 expected_frame_height{1080};
     Fsr3::FgConfig fg_config_{};
     bool fg_pace_enabled_{false};
+    bool fg_pacing_initialized_{false};
+    std::chrono::steady_clock::time_point fg_prev_entry_time_{};
+    std::chrono::steady_clock::time_point fg_last_real_present_time_{};
+    double fg_smoothed_period_us_{16666.7};
 
     Frontend::WindowSDL& window;
     Instance instance;

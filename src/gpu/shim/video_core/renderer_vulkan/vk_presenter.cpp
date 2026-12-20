@@ -926,6 +926,21 @@ void Presenter::PresentSingleImage(vk::Image src_image, u32 src_w, u32 src_h, Fr
     }
 }
 
+static void WaitUntilPrecise(std::chrono::steady_clock::time_point deadline) {
+    using namespace std::chrono;
+    constexpr auto kSpinMargin = microseconds(1500);
+    auto now = steady_clock::now();
+    if (now >= deadline) {
+        return;
+    }
+    if (deadline - now > kSpinMargin) {
+        std::this_thread::sleep_until(deadline - kSpinMargin);
+    }
+    while (steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+}
+
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     // Free the frame for reuse
     const auto free_frame = [&] {
@@ -953,19 +968,60 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                "Unexpected error resetting present done fence: {}", vk::to_string(reset_result));
 
     if (is_game_frame && frame->has_interp && frame->interp_image) {
+        using Clock = std::chrono::steady_clock;
+        constexpr double kMinPeriodUs = 2000.0;   // 500 FPS real cap
+        constexpr double kMaxPeriodUs = 100000.0; // 10 FPS real floor
+        constexpr double kResetGapUs = 150000.0;  // pause / load screen gap
+
+        const auto entry_now = Clock::now();
+        if (fg_pace_enabled_) {
+            if (!fg_pacing_initialized_) {
+                fg_smoothed_period_us_ =
+                    std::clamp(static_cast<double>(frame->fg_frame_delta_ms) * 1000.0,
+                               kMinPeriodUs, kMaxPeriodUs);
+                fg_prev_entry_time_ = entry_now;
+                fg_last_real_present_time_ = entry_now;
+                fg_pacing_initialized_ = true;
+            } else {
+                const double raw_dt_us =
+                    std::chrono::duration<double, std::micro>(entry_now - fg_prev_entry_time_)
+                        .count();
+                fg_prev_entry_time_ = entry_now;
+                if (raw_dt_us > kResetGapUs) {
+                    // Reset anchor after loading screens / pauses to avoid catch-up bursts.
+                    fg_last_real_present_time_ = entry_now;
+                } else if (raw_dt_us >= kMinPeriodUs && raw_dt_us <= kMaxPeriodUs) {
+                    const double rel_diff =
+                        std::fabs(raw_dt_us - fg_smoothed_period_us_) / fg_smoothed_period_us_;
+                    const double alpha = (rel_diff > 0.20) ? 0.25 : 0.08;
+                    fg_smoothed_period_us_ += alpha * (raw_dt_us - fg_smoothed_period_us_);
+                    fg_smoothed_period_us_ =
+                        std::clamp(fg_smoothed_period_us_, kMinPeriodUs, kMaxPeriodUs);
+                }
+            }
+        }
+
+        const auto half_period =
+            std::chrono::microseconds(static_cast<s64>(std::llround(fg_smoothed_period_us_ * 0.5)));
+
         // 1. Present interpolated midpoint frame first (reuse UI state; wait on frame->ready).
+        const auto interp_start = Clock::now();
         PresentSingleImage(frame->interp_image, frame->width, frame->height, frame,
                            /*is_reusing_frame=*/true, /*wait_frame_ready=*/true,
                            /*signal_present_done=*/false);
+
         if (fg_pace_enabled_) {
-            const float half_ms = std::clamp(frame->fg_frame_delta_ms * 0.5f, 1.0f, 50.0f);
-            std::this_thread::sleep_for(
-                std::chrono::microseconds(static_cast<s64>(half_ms * 1000.0f)));
+            // Anchor the real frame to interp_start + half_period so PresentSingleImage(interp)
+            // CPU/submit cost is absorbed instead of inflating the interval (eliminates spikes).
+            WaitUntilPrecise(interp_start + half_period);
         }
+
         // 2. Present real game frame and signal present_done fence.
         PresentSingleImage(frame->image, frame->width, frame->height, frame, is_reusing_frame,
                            /*wait_frame_ready=*/false, /*signal_present_done=*/true);
+        fg_last_real_present_time_ = Clock::now();
     } else {
+        fg_pacing_initialized_ = false;
         PresentSingleImage(frame->image, frame->width, frame->height, frame, is_reusing_frame,
                            /*wait_frame_ready=*/true, /*signal_present_done=*/true);
     }
