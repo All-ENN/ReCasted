@@ -619,6 +619,8 @@ enum class GlyphKind : uint8_t {
     BtnLT,
     BtnRB,
     BtnRT,
+    BtnL3,
+    BtnR3,
     StickL,
     StickR,
 };
@@ -635,6 +637,8 @@ static int glyph_priority(GlyphKind k) {
         return 2;
     case GlyphKind::BtnLB:
     case GlyphKind::BtnRB:
+    case GlyphKind::BtnL3:
+    case GlyphKind::BtnR3:
         return 1;
     default:
         return 0;
@@ -796,8 +800,10 @@ static const char *kbm_label_for_kind(GlyphKind kind) {
     case GlyphKind::BtnY:  return g_kbm.triangle;
     case GlyphKind::BtnLB: return g_kbm.l1;
     case GlyphKind::BtnLT: return g_kbm.l2;
-    case GlyphKind::BtnRB: return g_kbm.r1;
-    case GlyphKind::BtnRT: return g_kbm.r2;
+    case GlyphKind::BtnRB:  return g_kbm.r1;
+    case GlyphKind::BtnRT:  return g_kbm.r2;
+    case GlyphKind::BtnL3:  return g_kbm.l3;
+    case GlyphKind::BtnR3:  return g_kbm.r3;
     case GlyphKind::StickL: return g_kbm.stick_l;
     case GlyphKind::StickR: return g_kbm.stick_r;
     default:               return "?";
@@ -867,6 +873,25 @@ static ByteBuf build_xbox_shape4(uint16_t shape_id, const SwfRect &bounds, Glyph
         case GlyphKind::BtnB: emit_letter_B(sbw, cx, cy, gs, gs); break;
         case GlyphKind::BtnX: emit_letter_X(sbw, cx, cy, gs, gs); break;
         case GlyphKind::BtnY: emit_letter_Y(sbw, cx, cy, gs, gs); break;
+        case GlyphKind::BtnL3:
+        case GlyphKind::BtnR3: {
+            const char *txt = (kind == GlyphKind::BtnL3) ? "LS" : "RS";
+            float ls = std::min(rx, ry) * 0.72f;
+            float off = ls * 0.46f;
+            bool first_stroke = true;
+            for (int ci = 0; ci < 2; ++ci) {
+                SegList sl;
+                append_text_char(txt[ci], sl);
+                float ox = (ci == 0) ? (cx - off) : (cx + off);
+                for (size_t s = 0; s < sl.count; ++s) {
+                    const Seg &sg = sl.segs[s];
+                    const Vec2 pts[2] = { {sg.x0, sg.y0}, {sg.x1, sg.y1} };
+                    emit_polyline(sbw, ox, cy, ls, ls, pts, 2, first_stroke ? 0 : -1, first_stroke ? 2 : -1);
+                    first_stroke = false;
+                }
+            }
+            break;
+        }
         default: break;
         }
     } else {
@@ -1298,6 +1323,23 @@ static GlyphKind detect_sony_shoulder_pill_hash(const uint8_t *body_after_id, si
     return GlyphKind::None;
 }
 
+static GlyphKind detect_sony_stick_hash(const uint8_t *body_after_id, size_t len) {
+    static const struct { uint64_t hash; uint16_t len; GlyphKind kind; } kStickSigs[] = {
+        { UINT64_C(0xBA720270F0369EDA), 566, GlyphKind::StickL }, // hud/pois.gfx shape 19
+        { UINT64_C(0x7035D5932AE022EF), 602, GlyphKind::StickR }, // hud/pois.gfx shape 27
+    };
+    bool len_ok = false;
+    for (const auto &s : kStickSigs) {
+        if (s.len == len) { len_ok = true; break; }
+    }
+    if (!len_ok) return GlyphKind::None;
+    uint64_t h = fnv1a_64(body_after_id, len);
+    for (const auto &s : kStickSigs) {
+        if (s.len == len && s.hash == h) return s.kind;
+    }
+    return GlyphKind::None;
+}
+
 static GlyphKind detect_sony_face_button_color(const uint8_t *body, size_t len) {
     static const struct { uint8_t rgba[4]; GlyphKind kind; } kColorSigs[] = {
         { {199, 138, 167, 255}, GlyphKind::BtnX },
@@ -1516,10 +1558,12 @@ static bool patch_gfx_in_memory(ByteBuf &gfx, uint32_t *out_shapes, uint32_t *ou
             { "button_y",      GlyphKind::BtnY,   false },
             { "trigger_left",  GlyphKind::BtnLT,  false },
             { "trigger_right", GlyphKind::BtnRT,  false },
-            { "bumper_left",   GlyphKind::BtnLB,  false },
-            { "bumper_right",  GlyphKind::BtnRB,  false },
-            { "stick_left",    GlyphKind::StickL, true  },
-            { "stick_right",   GlyphKind::StickR, true  },
+            { "bumper_left",        GlyphKind::BtnLB,  false },
+            { "bumper_right",       GlyphKind::BtnRB,  false },
+            { "button_left_stick",  GlyphKind::BtnL3,  false },
+            { "button_right_stick", GlyphKind::BtnR3,  false },
+            { "stick_left",         GlyphKind::StickL, true  },
+            { "stick_right",        GlyphKind::StickR, true  },
         };
         constexpr size_t kMapCount = sizeof(kMap) / sizeof(kMap[0]);
 
@@ -1621,6 +1665,17 @@ static bool patch_gfx_in_memory(ByteBuf &gfx, uint32_t *out_shapes, uint32_t *ou
                 reps[n_reps].kind = pill_kind;
                 ++n_reps;
                 continue;
+            }
+
+            if (g_mode == GlyphMode::Kbm) {
+                GlyphKind stick_kind = detect_sony_stick_hash(gfx.data + st.body_off + 2, st.body_len - 2);
+                if (stick_kind != GlyphKind::None) {
+                    reps[n_reps].shape_id = sid;
+                    reps[n_reps].tag_idx = shape_map[i].tag_idx;
+                    reps[n_reps].kind = stick_kind;
+                    ++n_reps;
+                    continue;
+                }
             }
 
             GlyphKind kind = detect_sony_face_button_color(gfx.data + st.body_off, st.body_len);
