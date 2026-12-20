@@ -2,7 +2,7 @@
 title = "Resolution & Upscale Targets"
 author = "ALR Labs"
 description = "Sets Display (output/HUD) and Render (3D G-Buffer) resolutions independently, enabling FSR 3.1.4 or IGTI upscaling from any render resolution to any output resolution."
-version = "2.0.0"
+version = "2.1.0"
 builds = ["CUSA01073", "CUSA01047"]
 requires = []
 incompatible = ["neo_mode"]
@@ -174,3 +174,48 @@ pattern = "89 83 E0 01 00 00 C4 C1 7A 10 0F C4 C1 7A 10 57 04 41 83 7F 14 00 48 
 offset = 6
 expect = "C4 C1 7A 10 0F C4 C1 7A 10 57 04 41 83 7F 14 00 48 8B 41 10 C5 F8 57 C0 C5 FA 2A C0 74 17 C4 C1 7A 10 67 08 C4 C1 7A 10 5F 0C EB 18 66 0F 1F 84 00 00 00 00 00 48 89 C1 C5 F8 28 E0 48 C1 E9 20 C5 FA 2A D9 3D 81 07 00 00 7C 3A C5 FA 59 05"
 write  = "C5 FA 7E 41 10 C5 F8 5B C0 C5 F8 13 45 90 41 83 7F 14 00 74 39 C4 C1 7A 7E 67 08 C5 F8 5E D4 C5 FA 16 DA C5 EA 5D D3 C5 FA 12 D2 C5 D8 59 E2 C5 F8 5C F4 C5 E8 57 D2 C5 C8 5F F2 B8 00 00 00 3F C5 F9 6E D0 C5 FA 12 D2 C5 C8 59 F2 EB 09 C4"
+
+# ==============================================================================
+# 64-bit XMemGpu Arena Size Calculation (FUN_0284b2f0)
+# Luna Engine reads XMemGpu as a 64-bit size and adds +128 MB (3.5 patch),
+# +512 MB (Neo mode), or +640 MB (PPR mode), then truncates RBX to 32 bits
+# via `mov ebx, ebx` and `mov eax, ebx`. When XMemGpu >= 3968 MB (e.g. 4096 MB
+# at 5120x2160 or 6144 MB at 7680x2160), the arena size wraps modulo 4 GiB
+# (4096 + 128 MB -> 128 MB!), causing BuiltIn Vertex Shader allocation to
+# return NULL and crash in memcpy(NULL, ...).
+# Removing the 32-bit truncations and addressing RBX directly in the page
+# alignment LEA keeps XMemGpu sizing fully 64-bit (up to the 32-bit heap
+# unit limit of <16 GiB at 8-byte alignment).
+# ==============================================================================
+
+[[patch]]
+name = "xmemgpu_64bit_ppr"
+# address = 0x0284b390 (Ghidra VA; FUN_0284b2f0, removes `mov ebx, ebx`)
+pattern = "83 F8 01 75 17 89 DB 48 8D 3D ?? ?? ?? ?? BE 80 02 00 00 48 81 C3 00 00 00 28"
+offset = 5
+expect = "89 DB"
+write = "90 90"
+
+[[patch]]
+name = "xmemgpu_64bit_neo"
+# address = 0x0284b3b0 (Ghidra VA; FUN_0284b2f0, removes `mov ebx, ebx`)
+pattern = "85 C0 74 1C 89 DB 48 8D 3D ?? ?? ?? ?? BE 00 02 00 00 48 81 C3 00 00 00 20"
+offset = 4
+expect = "89 DB"
+write = "90 90"
+
+[[patch]]
+name = "xmemgpu_64bit_total_lea"
+# address = 0x0284b3da (Ghidra VA; FUN_0284b2f0, `lea rax, [r13+rax-1]` -> `lea rax, [r13+rbx-1]`)
+pattern = "89 D8 31 D2 4C 8D 3D ?? ?? ?? ?? 4C 89 EF 49 8D 44 05 FF 4C 89 F9 49 F7 F5"
+offset = 14
+expect = "49 8D 44 05 FF"
+write = "49 8D 44 1D FF"
+
+[[patch]]
+name = "xmemgpu_64bit_total_nop"
+# address = 0x0284b3cc (Ghidra VA; FUN_0284b2f0, removes `mov eax, ebx`)
+pattern = "89 D8 31 D2 4C 8D 3D ?? ?? ?? ?? 4C 89 EF 49 8D 44 1D FF 4C 89 F9 49 F7 F5"
+offset = 0
+expect = "89 D8"
+write = "90 90"

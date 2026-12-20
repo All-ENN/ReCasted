@@ -34,9 +34,12 @@ std::vector<OutputResOption> GetOutputOptionsForAspect(AspectMode aspect) {
             return {
                 {2560, 1080, "2560x1080 (21:9)"},
                 {3440, 1440, "3440x1440 (21:9)"},
+                {5120, 2160, "5120x2160 (21:9 5K2K)"},
                 {3840, 1440, "3840x1440 (24:10)"},
+                {3840, 1600, "3840x1600 (24:10)"},
                 {3840, 1080, "3840x1080 (32:9)"},
-                {5120, 1440, "5120x1440 (32:9)"}
+                {5120, 1440, "5120x1440 (32:9)"},
+                {7680, 2160, "7680x2160 (32:9 Dual 4K)"}
             };
         case AspectMode::Aspect16_9:
         default:
@@ -46,7 +49,8 @@ std::vector<OutputResOption> GetOutputOptionsForAspect(AspectMode aspect) {
                 {1600, 900,  "1600x900 (900p)"},
                 {1920, 1080, "1920x1080 (1080p)"},
                 {2560, 1440, "2560x1440 (1440p)"},
-                {3840, 2160, "3840x2160 (4K)"}
+                {3840, 2160, "3840x2160 (4K)"},
+                {7680, 4320, "7680x4320 (8K, Experimental)"}
             };
     }
 }
@@ -334,9 +338,18 @@ void LauncherUI::RenderSettingsTab() {
             "Active Pipeline: Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +
             "  -->  Output " + std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
             "  (" + pipeline_mode + ")";
+        int sysmem_mb = 4608;
+        int xmem_gpu_mb = 1165;
+        FilePatcher::ComputePkgMemoryLimits(
+            config_.graphics.direct_memory_gb,
+            config_.graphics.unlock_alloc_limits,
+            sysmem_mb,
+            xmem_gpu_mb);
         const std::string callout_body =
             "Memory budget: " + std::to_string(config_.graphics.direct_memory_gb) +
-            " GiB (Auto). Lowering Render Quality boosts FPS while keeping menus, HUD, and cutscenes sharp at Output Resolution.";
+            " GiB (Auto" +
+            (config_.graphics.unlock_alloc_limits ? (", XMemGpu " + std::to_string(xmem_gpu_mb) + " MB") : std::string()) +
+            "). Lowering Render Quality boosts FPS while keeping menus, HUD, and cutscenes sharp at Output Resolution.";
 
         rc::ui::DrawCalloutBanner(
             "ResolutionSummaryCallout",

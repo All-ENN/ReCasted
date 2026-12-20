@@ -33,7 +33,7 @@ static uint64_t pool_size_bytes(void) {
         if (!env) env = getenv("BB_DMEM_MB");
         uint64_t mb = env ? strtoull(env, NULL, 10) : 0;
         uint64_t base_mb = rcps4_is_neo_mode() ? 6144 : 5056;
-        if (mb < base_mb || mb > 16384) mb = base_mb;
+        if (mb < base_mb || mb > 18432) mb = base_mb;
         printf("[Memory] Direct memory pool: %" PRIu64 " MiB (Neo mode: %d)\n", mb, rcps4_is_neo_mode());
         fflush(stdout);
         size = mb * 1024 * 1024;

@@ -423,11 +423,13 @@ void LauncherUI::RecomputeAutomaticMemory() {
         (active_patch_filenames_.count(kPatchAspect16_10) > 0 ||
          active_patch_filenames_.count(kPatchUltrawide) > 0);
 
+    const int ow = (config_.graphics.internal_width > 0) ? config_.graphics.internal_width : 1920;
+    const int oh = (config_.graphics.internal_height > 0) ? config_.graphics.internal_height : 1080;
+    const int rw = (config_.graphics.render_width > 0) ? config_.graphics.render_width : ow;
+    const int rh = (config_.graphics.render_height > 0) ? config_.graphics.render_height : oh;
+
     const bool high_res =
-        config_.graphics.internal_width > 1920 ||
-        config_.graphics.internal_height > 1080 ||
-        config_.graphics.render_width > 1920 ||
-        config_.graphics.render_height > 1080;
+        ow > 1920 || oh > 1080 || rw > 1920 || rh > 1080;
 
     if (aspect_patch_active || high_res) {
         if (config_.graphics.resolution_mode == "1440p_neo") {
@@ -435,7 +437,19 @@ void LauncherUI::RecomputeAutomaticMemory() {
             config_.graphics.direct_memory_gb = 6;
         } else {
             config_.graphics.unlock_alloc_limits = true;
-            config_.graphics.direct_memory_gb = 8;
+            const int64_t out_pixels = static_cast<int64_t>(ow) * static_cast<int64_t>(oh);
+            const int64_t ren_pixels = static_cast<int64_t>(rw) * static_cast<int64_t>(rh);
+            const int64_t max_pixels = std::max(out_pixels, ren_pixels);
+
+            if (max_pixels > static_cast<int64_t>(7680) * 2160) {
+                config_.graphics.direct_memory_gb = 18;
+            } else if (max_pixels > static_cast<int64_t>(5120) * 2160) {
+                config_.graphics.direct_memory_gb = 12;
+            } else if (max_pixels > static_cast<int64_t>(3840) * 2160) {
+                config_.graphics.direct_memory_gb = 10;
+            } else {
+                config_.graphics.direct_memory_gb = 8;
+            }
         }
     } else if (config_.graphics.resolution_mode == "1440p_neo") {
         config_.graphics.unlock_alloc_limits = false;

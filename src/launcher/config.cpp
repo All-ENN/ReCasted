@@ -346,7 +346,7 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("direct_memory_gb")) cfg.graphics.direct_memory_gb = g["direct_memory_gb"].get<int>();
             if (g.contains("unlock_alloc_limits")) cfg.graphics.unlock_alloc_limits = g["unlock_alloc_limits"].get<bool>();
             if (cfg.graphics.direct_memory_gb < 5) cfg.graphics.direct_memory_gb = 5;
-            if (cfg.graphics.direct_memory_gb > 16) cfg.graphics.direct_memory_gb = 16;
+            if (cfg.graphics.direct_memory_gb > 18) cfg.graphics.direct_memory_gb = 18;
             if (cfg.graphics.resolution_mode == "1440p_neo" && cfg.graphics.direct_memory_gb < 6) {
                 cfg.graphics.direct_memory_gb = 6;
             }

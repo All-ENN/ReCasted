@@ -47,11 +47,48 @@ bool ReplaceRegexFirst(std::string& str, const std::regex& re, const std::string
 
 } // namespace
 
+void FilePatcher::ComputePkgMemoryLimits(
+    int direct_memory_gb,
+    bool unlock_alloc_limits,
+    int& out_sysmem_mb,
+    int& out_xmem_gpu_mb)
+{
+    if (!unlock_alloc_limits) {
+        out_sysmem_mb = 4608;
+        out_xmem_gpu_mb = 1165;
+        return;
+    }
+
+    // XMemGpu must be a multiple of 4 MB and scale with pixel count above 4K:
+    //   8 GiB (<= 4K / 3840x2160) -> 8192 MB / 3072 MB
+    //  10 GiB (5K2K / 5120x2160)  -> 10240 MB / 4096 MB (1.33x of 4K)
+    //  12 GiB (Dual 4K / 7680x2160) -> 12288 MB / 6144 MB (2.0x of 4K)
+    //  16 GiB (intermediate)      -> 16384 MB / 8192 MB
+    //  18 GiB (8K / 7680x4320)    -> 18432 MB / 12288 MB (4.0x of 4K)
+    if (direct_memory_gb >= 18) {
+        out_sysmem_mb = 18432;
+        out_xmem_gpu_mb = 12288;
+    } else if (direct_memory_gb >= 16) {
+        out_sysmem_mb = 16384;
+        out_xmem_gpu_mb = 8192;
+    } else if (direct_memory_gb >= 12) {
+        out_sysmem_mb = 12288;
+        out_xmem_gpu_mb = 6144;
+    } else if (direct_memory_gb >= 10) {
+        out_sysmem_mb = 10240;
+        out_xmem_gpu_mb = 4096;
+    } else {
+        out_sysmem_mb = 8192;
+        out_xmem_gpu_mb = 3072;
+    }
+}
+
 std::string FilePatcher::ComputePatchedPkgSettings(
     const std::string& original,
     bool force_60fps,
     bool motion_blur,
     bool unlock_alloc_limits,
+    int direct_memory_gb,
     std::vector<std::string>& out_changes)
 {
     std::string text = original;
@@ -103,6 +140,12 @@ std::string FilePatcher::ComputePatchedPkgSettings(
     out_changes.push_back("MotionBlurEnable = " + val_str + (motion_blur ? " (Motion Blur Enabled)" : " (Motion Blur Disabled)"));
 
     // 3. Unlock Allocation Limits (?orbis section: SystemMemorySize, EnforceLimits, XMemGpu)
+    int sysmem_mb = 4608;
+    int xmem_gpu_mb = 1165;
+    ComputePkgMemoryLimits(direct_memory_gb, unlock_alloc_limits, sysmem_mb, xmem_gpu_mb);
+    const std::string sysmem_str = std::to_string(sysmem_mb);
+    const std::string xmem_gpu_str = std::to_string(xmem_gpu_mb);
+
     size_t pos_orbis = text.find("?orbis");
     if (pos_orbis != std::string::npos) {
         std::string head = text.substr(0, pos_orbis);
@@ -113,21 +156,26 @@ std::string FilePatcher::ComputePatchedPkgSettings(
         std::regex re_xmemgpu(R"((\[Name\s*=\s*"XMemGpu"\s*\]\s*\.Size\s*=\s*)\d+(\s*MB))");
 
         if (unlock_alloc_limits) {
-            ReplaceRegexFirst(tail, re_sysmem, "8192");
+            ReplaceRegexFirst(tail, re_sysmem, sysmem_str);
             ReplaceRegexFirst(tail, re_enforce, "false");
-            ReplaceRegexFirst(tail, re_xmemgpu, "3072");
-            out_changes.push_back("Unlock Allocation Limits: SystemMemorySize = 8192 MB, EnforceLimits = false, XMemGpu = 3072 MB");
+            ReplaceRegexFirst(tail, re_xmemgpu, xmem_gpu_str);
+            out_changes.push_back("Unlock Allocation Limits: SystemMemorySize = " + sysmem_str +
+                                  " MB, EnforceLimits = false, XMemGpu = " + xmem_gpu_str + " MB");
         } else {
-            ReplaceRegexFirst(tail, re_sysmem, "4608");
+            ReplaceRegexFirst(tail, re_sysmem, sysmem_str);
             ReplaceRegexFirst(tail, re_enforce, "true");
-            ReplaceRegexFirst(tail, re_xmemgpu, "1165");
-            out_changes.push_back("Standard Allocation Limits: SystemMemorySize = 4608 MB, EnforceLimits = true, XMemGpu = 1165 MB");
+            ReplaceRegexFirst(tail, re_xmemgpu, xmem_gpu_str);
+            out_changes.push_back("Standard Allocation Limits: SystemMemorySize = " + sysmem_str +
+                                  " MB, EnforceLimits = true, XMemGpu = " + xmem_gpu_str + " MB");
         }
         text = head + tail;
     } else if (unlock_alloc_limits) {
         if (!text.empty() && text.back() != '\n') text += "\n";
-        text += "?orbis {\n  SystemMemory {\n    SystemMemorySize = 8192 MB\n    EnforceLimits = false\n    Limits {\n      [Name=\"XMemGpu\"] .Size = 3072 MB\n    }\n  }\n}\n";
-        out_changes.push_back("Unlock Allocation Limits: Added ?orbis block with 8192MB/3072MB/EnforceLimits=false");
+        text += "?orbis {\n  SystemMemory {\n    SystemMemorySize = " + sysmem_str +
+                " MB\n    EnforceLimits = false\n    Limits {\n      [Name=\"XMemGpu\"] .Size = " +
+                xmem_gpu_str + " MB\n    }\n  }\n}\n";
+        out_changes.push_back("Unlock Allocation Limits: Added ?orbis block with " +
+                              sysmem_str + "MB/" + xmem_gpu_str + "MB/EnforceLimits=false");
     }
 
     return text;
@@ -312,15 +360,23 @@ bool FilePatcher::SyncFromPkgSettings(
         std::regex re_xmemgpu(R"(\[Name\s*=\s*"XMemGpu"\s*\]\s*\.Size\s*=\s*(\d+)\s*MB)");
 
         bool unlocked = false;
+        int file_sysmem_mb = 0;
+        int file_xmem_gpu_mb = 0;
         std::smatch m;
         if (std::regex_search(tail, m, re_enforce) && m[1].str() == "false") {
             unlocked = true;
         }
-        if (std::regex_search(tail, m, re_sysmem) && std::stoi(m[1].str()) > 4608) {
-            unlocked = true;
+        if (std::regex_search(tail, m, re_sysmem)) {
+            file_sysmem_mb = std::stoi(m[1].str());
+            if (file_sysmem_mb > 4608) {
+                unlocked = true;
+            }
         }
-        if (std::regex_search(tail, m, re_xmemgpu) && std::stoi(m[1].str()) > 1165) {
-            unlocked = true;
+        if (std::regex_search(tail, m, re_xmemgpu)) {
+            file_xmem_gpu_mb = std::stoi(m[1].str());
+            if (file_xmem_gpu_mb > 1165) {
+                unlocked = true;
+            }
         }
 
         if (config.graphics.unlock_alloc_limits != unlocked) {
@@ -330,11 +386,18 @@ bool FilePatcher::SyncFromPkgSettings(
                 out_notes->push_back(unlocked ? "UnlockAllocLimits=on" : "UnlockAllocLimits=off");
             }
         }
-        if (unlocked && config.graphics.direct_memory_gb < 8) {
-            config.graphics.direct_memory_gb = 8;
-            changed = true;
-            if (out_notes) {
-                out_notes->push_back("RC_DMEM_MB bumped to 8 GiB for unlocked limits");
+        if (unlocked) {
+            int min_gb = 8;
+            if (file_sysmem_mb > 16384 || file_xmem_gpu_mb > 8192) min_gb = 18;
+            else if (file_sysmem_mb > 12288 || file_xmem_gpu_mb > 6144) min_gb = 16;
+            else if (file_sysmem_mb > 10240 || file_xmem_gpu_mb > 4096) min_gb = 12;
+            else if (file_sysmem_mb > 8192 || file_xmem_gpu_mb > 3072) min_gb = 10;
+            if (config.graphics.direct_memory_gb < min_gb) {
+                config.graphics.direct_memory_gb = min_gb;
+                changed = true;
+                if (out_notes) {
+                    out_notes->push_back("RC_DMEM_MB bumped to " + std::to_string(min_gb) + " GiB for unlocked limits");
+                }
             }
         }
     }
@@ -482,7 +545,7 @@ std::vector<FileModificationPreview> FilePatcher::GeneratePreview(
         if (orig.empty()) {
             orig = "Render {\n    WindowTitle = \"RCPS4\"\n}\n";
         }
-        p.content_preview = ComputePatchedPkgSettings(orig, config.graphics.force_60fps, config.graphics.motion_blur, config.graphics.unlock_alloc_limits, p.changes_applied);
+        p.content_preview = ComputePatchedPkgSettings(orig, config.graphics.force_60fps, config.graphics.motion_blur, config.graphics.unlock_alloc_limits, config.graphics.direct_memory_gb, p.changes_applied);
         previews.push_back(p);
     }
 

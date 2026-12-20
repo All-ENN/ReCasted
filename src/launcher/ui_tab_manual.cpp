@@ -92,11 +92,20 @@ void LauncherUI::RenderManualEditTab() {
         Row("Direct Memory Budget", dmem_val.c_str(), "Environment Variable", false, dmem_rule.c_str());
 
         // 5. Allocation Limits
+        int sysmem_mb = 4608;
+        int xmem_gpu_mb = 1165;
+        FilePatcher::ComputePkgMemoryLimits(
+            config_.graphics.direct_memory_gb,
+            config_.graphics.unlock_alloc_limits,
+            sysmem_mb,
+            xmem_gpu_mb);
+        std::string alloc_rule = "SystemMemorySize=" + std::to_string(sysmem_mb) +
+                                 " MB, EnforceLimits=" + (config_.graphics.unlock_alloc_limits ? "false" : "true") +
+                                 ", XMemGpu=" + std::to_string(xmem_gpu_mb) + " MB";
         Row("Allocation Limits",
             config_.graphics.unlock_alloc_limits ? "Unlocked (High-Res / Ultrawide)" : "Standard (PS4 Base Caps)",
             "pkg_settings.set", true,
-            config_.graphics.unlock_alloc_limits ? "SystemMemorySize=8192 MB, EnforceLimits=false, XMemGpu=3072 MB"
-                                                 : "SystemMemorySize=4608 MB, EnforceLimits=true, XMemGpu=1165 MB");
+            alloc_rule.c_str());
 
         // 6. Output Resolution (Swapchain)
         std::string out_val = std::to_string(res_info.output_w) + "x" + std::to_string(res_info.output_h) +
