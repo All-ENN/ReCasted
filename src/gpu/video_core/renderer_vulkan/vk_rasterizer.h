@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 
@@ -126,6 +127,10 @@ public:
     void OnFence();
     [[nodiscard]] bool OcclusionTranslated() const noexcept;
     void OcclusionEvent(VAddr address, u32 pairs);
+    [[nodiscard]] bool HasPendingOcclusionEvents() const noexcept;
+    [[nodiscard]] bool HasUnflushedOcclusionEvents() const noexcept;
+    void FlushPendingOcclusion(bool wait);
+    bool TryDeferFenceAfterOcclusion(Common::UniqueFunction<void>&& signal_fn);
 
     // Scopes a guest-copy hold to one packet run: the caller yields to guest
     // threads between runs and the submit loop sleeps, so the hold must not
@@ -1010,6 +1015,14 @@ private:
 
     std::unique_ptr<Fsr3::Fsr3Pass> fsr3_pass_;
     Fsr3::PassConfig fsr3_config_{};
+
+    std::atomic<u64> occl_frontend_seq_{0};
+    std::atomic<u64> occl_flushed_seq_{0};
+    std::atomic<u64> last_deferred_eop_tick_{0};
+    std::atomic<u64> deferred_eop_queued_{0};
+    std::atomic<u64> deferred_eop_done_{0};
+    std::mutex deferred_eop_mutex_;
+    std::condition_variable deferred_eop_cv_;
 
     // Kept last so worker is stopped & joined before caches/front_stream_buffer_ destroy.
     std::unique_ptr<CpStageStream> cp_stage_stream_;

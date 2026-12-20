@@ -1163,10 +1163,36 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
         case PM4ItOpcode::EventWriteEos: {
             const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
             FenceDrainAndDownload(rasterizer);
-            event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
-                auto* memory = Core::Memory::Instance();
-                ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
-            });
+            if (event_eos->command == PM4CmdEventWriteEos::Command::SignalFence && rasterizer) {
+                void* write_addr = nullptr;
+                u64 write_data = 0;
+                u32 write_bytes = 0;
+                bool has_write = false;
+                event_eos->SignalFence([&](void* address, u64 data, u32 num_bytes) {
+                    write_addr = address;
+                    write_data = data;
+                    write_bytes = num_bytes;
+                    has_write = true;
+                });
+                if (has_write) {
+                    auto signal = [write_addr, write_data, write_bytes] {
+                        auto* memory = Core::Memory::Instance();
+                        ASSERT(memory->TryWriteBacking(write_addr, &write_data, write_bytes));
+                    };
+                    if (!rasterizer->TryDeferFenceAfterOcclusion(std::move(signal))) {
+                        auto* memory = Core::Memory::Instance();
+                        ASSERT(memory->TryWriteBacking(write_addr, &write_data, write_bytes));
+                    }
+                }
+            } else {
+                if (rasterizer && rasterizer->HasUnflushedOcclusionEvents()) {
+                    rasterizer->FlushPendingOcclusion(true);
+                }
+                event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
+                    auto* memory = Core::Memory::Instance();
+                    ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                });
+            }
             if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
                 ASSERT(event_eos->size == 1);
                 if (rasterizer) {
@@ -1180,14 +1206,37 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
         case PM4ItOpcode::EventWriteEop: {
             const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
             FenceDrainAndDownload(rasterizer);
+            void* write_addr = nullptr;
+            u64 write_data = 0;
+            u32 write_bytes = 0;
+            bool has_write = false;
+            bool has_irq = false;
             event_eop->SignalFence(
-                [](void* address, u64 data, u32 num_bytes) {
-                    auto* memory = Core::Memory::Instance();
-                    if (!memory->TryWriteBacking(address, &data, num_bytes)) {
-                        LOG_ERROR(Render_Vulkan, "EventWriteEop: TryWriteBacking failed at {}", address);
-                    }
+                [&](void* address, u64 data, u32 num_bytes) {
+                    write_addr = address;
+                    write_data = data;
+                    write_bytes = num_bytes;
+                    has_write = true;
                 },
-                [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
+                [&] { has_irq = true; });
+            if (has_write || has_irq) {
+                auto emit_fn = [write_addr, write_data, write_bytes, has_write, has_irq] {
+                    if (has_write) {
+                        auto* memory = Core::Memory::Instance();
+                        if (!memory->TryWriteBacking(write_addr, &write_data, write_bytes)) {
+                            LOG_ERROR(Render_Vulkan, "EventWriteEop: TryWriteBacking failed at {}",
+                                      write_addr);
+                        }
+                    }
+                    if (has_irq) {
+                        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+                    }
+                };
+                auto emit_copy = emit_fn;
+                if (!rasterizer || !rasterizer->TryDeferFenceAfterOcclusion(std::move(emit_copy))) {
+                    emit_fn();
+                }
+            }
             break;
         }
         case PM4ItOpcode::DmaData: {
@@ -1386,6 +1435,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
 
             if (!wait_reg_mem->Test(regs.reg_array)) {
+                if (!is_vo_label && rasterizer && rasterizer->HasPendingOcclusionEvents()) {
+                    rasterizer->FlushPendingOcclusion(true);
+                }
                 const u64 w0 = Common::FencedRDTSC();
                 bool slept_vo = false;
                 while (!wait_reg_mem->Test(regs.reg_array)) {

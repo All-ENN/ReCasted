@@ -24,6 +24,9 @@ Scheduler::Scheduler(const Instance& instance, bool async_backend)
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
     pop_poll_throttle_ = std::max<u32>(EmulatorSettings.GetPendingPopThrottle(), 1u);
+    if (EmulatorSettings.IsOcclusionQueriesEnabled() && !EmulatorSettings.IsOccludeAll()) {
+        occlusion_ = std::make_unique<OcclusionQueries>(instance);
+    }
     BeginSession();
     dynamic_state.Invalidate();
     if (async_backend) {
@@ -722,7 +725,7 @@ void Scheduler::BeginSession() {
     Check(session.primary.begin(begin_info));
 
     BeginSessionTimestamp();
-    if (occlusion_ && occlusion_->IsStarted()) {
+    if (occlusion_ && (occlusion_->IsStarted() || occlusion_->NeedsInitialReset())) {
         occlusion_->OnOutsideRenderPass(session.primary);
     }
 
@@ -752,7 +755,7 @@ void Scheduler::EndSession() {
 
     BackendEndRendering();
     if (occlusion_ && occlusion_->IsStarted()) {
-        pending_occl_batch_ = occlusion_->RecordResolve(session.primary);
+        pending_occl_batch_ = occlusion_->RecordResolve();
     }
     if (active_ts_slot_ >= 0 && ts_pool_) {
         session.primary.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *ts_pool_,
@@ -844,6 +847,7 @@ void Scheduler::BackendSubmit(SubmitInfo& info, u64 signal_value, FlushReason re
     }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
     if (pending_occl_batch_) {
+        last_occl_tick_.store(signal_value, std::memory_order_release);
         DeferPriorityOperationAt(signal_value,
                                  [this, batch = std::move(*pending_occl_batch_)]() mutable {
                                      occlusion_->CompleteResolve(std::move(batch));
@@ -1165,7 +1169,7 @@ void Scheduler::OcclusionEvent(VAddr address, u32 pairs) {
 
 void Scheduler::BackendOcclusionEvent(VAddr address, u32 pairs) {
     if (!occlusion_) {
-        occlusion_ = std::make_unique<OcclusionQueries>(instance);
+        return;
     }
     if (!sessions.empty()) {
         occlusion_->RecordEvent(sessions.back().primary, backend_is_rendering_, address, pairs);
@@ -1195,8 +1199,16 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
                 break;
             }
 
-            op = std::move(priority_pending_ops.front());
-            priority_pending_ops.pop();
+            // Pick the earliest gpu_tick (preserving FIFO order for ties) so a later-tick
+            // deferred op can never block an earlier-tick occlusion resolve.
+            auto best = priority_pending_ops.begin();
+            for (auto it = std::next(best); it != priority_pending_ops.end(); ++it) {
+                if (it->gpu_tick < best->gpu_tick) {
+                    best = it;
+                }
+            }
+            op = std::move(*best);
+            priority_pending_ops.erase(best);
         }
 
         if (cmd_stream_) {

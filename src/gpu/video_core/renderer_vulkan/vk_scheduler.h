@@ -8,6 +8,7 @@
 #include <bit>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -616,6 +617,24 @@ public:
     /// Records a ZpassDone occlusion query counter dump at `address` for `pairs` depth blocks.
     void OcclusionEvent(VAddr address, u32 pairs);
 
+    [[nodiscard]] u64 SubmittedOcclusionEvents() const noexcept {
+        return occlusion_ ? occlusion_->SubmittedEventCount() : 0;
+    }
+
+    [[nodiscard]] u64 CompletedOcclusionEvents() const noexcept {
+        return occlusion_ ? occlusion_->CompletedEventCount() : 0;
+    }
+
+    void WaitForOcclusionEvents(u64 target_seq) {
+        if (occlusion_) {
+            occlusion_->WaitForEvents(target_seq);
+        }
+    }
+
+    [[nodiscard]] u64 LastOcclusionSubmitTick() const noexcept {
+        return last_occl_tick_.load(std::memory_order_acquire);
+    }
+
     /// Starts a new session.
     void BeginSession();
 
@@ -728,7 +747,7 @@ public:
     void DeferPriorityOperationAt(u64 gpu_tick, Common::UniqueFunction<void>&& func) {
         {
             std::unique_lock lk(priority_pending_ops_mutex);
-            priority_pending_ops.emplace(std::move(func), gpu_tick);
+            priority_pending_ops.emplace_back(std::move(func), gpu_tick);
         }
         priority_pending_ops_cv.notify_one();
     }
@@ -794,11 +813,12 @@ private:
     u32 pop_poll_throttle_{};
     u32 pop_poll_counter_{};
     std::recursive_mutex pending_ops_mutex;
-    std::queue<PendingOp> priority_pending_ops;
+    std::deque<PendingOp> priority_pending_ops;
     std::mutex priority_pending_ops_mutex;
     std::condition_variable_any priority_pending_ops_cv;
     std::unique_ptr<OcclusionQueries> occlusion_{};
     std::optional<OcclusionQueries::ResolveBatch> pending_occl_batch_{};
+    std::atomic<u64> last_occl_tick_{0};
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;

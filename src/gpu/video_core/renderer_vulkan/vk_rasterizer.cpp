@@ -2157,6 +2157,7 @@ bool Rasterizer::OcclusionTranslated() const noexcept {
 }
 
 void Rasterizer::OcclusionEvent(VAddr address, u32 pairs) {
+    occl_frontend_seq_.fetch_add(1, std::memory_order_release);
     if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
         u8* dst = cp_stage_stream_->BeginPacket(CpStageOp::OcclusionEvent,
                                                 sizeof(CpOcclusionEventPayload));
@@ -2166,6 +2167,81 @@ void Rasterizer::OcclusionEvent(VAddr address, u32 pairs) {
         return;
     }
     scheduler.OcclusionEvent(address, pairs);
+}
+
+bool Rasterizer::HasPendingOcclusionEvents() const noexcept {
+    return occl_frontend_seq_.load(std::memory_order_acquire) >
+               scheduler.CompletedOcclusionEvents() ||
+           deferred_eop_queued_.load(std::memory_order_acquire) >
+               deferred_eop_done_.load(std::memory_order_acquire);
+}
+
+bool Rasterizer::HasUnflushedOcclusionEvents() const noexcept {
+    return occl_frontend_seq_.load(std::memory_order_acquire) >
+           occl_flushed_seq_.load(std::memory_order_acquire);
+}
+
+void Rasterizer::FlushPendingOcclusion(bool wait) {
+    const u64 front = occl_frontend_seq_.load(std::memory_order_acquire);
+    const bool unflushed = front > occl_flushed_seq_.load(std::memory_order_acquire);
+    if (unflushed) {
+        occl_flushed_seq_.store(front, std::memory_order_release);
+        if (!wait) {
+            Flush(Scheduler::FlushReason::Readback);
+            return;
+        }
+    } else if (!wait) {
+        return;
+    }
+    if (wait) {
+        Finish();
+        scheduler.WaitForOcclusionEvents(scheduler.SubmittedOcclusionEvents());
+        const u64 eop_target = deferred_eop_queued_.load(std::memory_order_acquire);
+        if (deferred_eop_done_.load(std::memory_order_acquire) < eop_target) {
+            std::unique_lock lk{deferred_eop_mutex_};
+            deferred_eop_cv_.wait(lk, [this, eop_target] {
+                return deferred_eop_done_.load(std::memory_order_acquire) >= eop_target;
+            });
+        }
+    }
+}
+
+bool Rasterizer::TryDeferFenceAfterOcclusion(Common::UniqueFunction<void>&& signal_fn) {
+    if (cp_stage_stream_ || scheduler.UseAsyncStream()) {
+        if (HasUnflushedOcclusionEvents()) {
+            FlushPendingOcclusion(true);
+        }
+        return false;
+    }
+    const u64 front = occl_frontend_seq_.load(std::memory_order_acquire);
+    const bool has_unflushed = front > occl_flushed_seq_.load(std::memory_order_acquire);
+    const bool has_pending_occl = front > scheduler.CompletedOcclusionEvents();
+    const bool has_deferred_eop = deferred_eop_queued_.load(std::memory_order_acquire) >
+                                  deferred_eop_done_.load(std::memory_order_acquire);
+    if (!has_unflushed && !has_pending_occl && !has_deferred_eop) {
+        return false;
+    }
+    if (has_unflushed) {
+        occl_flushed_seq_.store(front, std::memory_order_release);
+        Flush(Scheduler::FlushReason::Readback);
+    }
+    const u64 target_tick = std::max(scheduler.LastOcclusionSubmitTick(),
+                                     last_deferred_eop_tick_.load(std::memory_order_acquire));
+    if (target_tick == 0) {
+        return false;
+    }
+    last_deferred_eop_tick_.store(target_tick, std::memory_order_release);
+    const u64 seq = deferred_eop_queued_.fetch_add(1, std::memory_order_release) + 1;
+    scheduler.DeferPriorityOperationAt(
+        target_tick, [this, seq, fn = std::move(signal_fn)]() mutable {
+            fn();
+            {
+                std::scoped_lock lk{deferred_eop_mutex_};
+                deferred_eop_done_.store(seq, std::memory_order_release);
+            }
+            deferred_eop_cv_.notify_all();
+        });
+    return true;
 }
 
 void Rasterizer::EmitVramTelemetry(u64 frame) {

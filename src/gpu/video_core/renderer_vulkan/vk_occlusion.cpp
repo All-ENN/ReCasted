@@ -8,7 +8,6 @@
 
 #include "common/assert.h"
 #include "core/memory.h"
-#include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 
 namespace Vulkan {
@@ -30,9 +29,7 @@ OcclusionQueries::OcclusionQueries(const Instance& instance)
         device.resetQueryPool(*pool_, 0, NumSlots);
         reset_until_ = NumSlots;
     }
-    results_buf_ = std::make_unique<VideoCore::Buffer>(
-        instance_, 0, NumSlots * sizeof(u64), VideoCore::MemoryType::HostCached,
-        "OcclusionQueryResults");
+    readback_tmp_.reserve(ResetBatch);
     std::printf("GPU: ZpassDone occlusion queries enabled (%s counts)\n",
                 precise_ ? "exact" : "approximate");
     std::fflush(stdout);
@@ -53,8 +50,8 @@ void OcclusionQueries::OnEndRenderPass(vk::CommandBuffer cmdbuf) {
 }
 
 void OcclusionQueries::OnOutsideRenderPass(vk::CommandBuffer cmdbuf) {
-    if (started_) {
-        ResetAhead(cmdbuf, false);
+    if (started_ || reset_until_ == 0) {
+        ResetAhead(cmdbuf);
     }
 }
 
@@ -63,7 +60,7 @@ void OcclusionQueries::RecordEvent(vk::CommandBuffer cmdbuf, bool inside_render_
     if (!started_) {
         started_ = true;
         if (!inside_render_pass) {
-            ResetAhead(cmdbuf, false);
+            ResetAhead(cmdbuf);
         }
     }
     if (active_) {
@@ -74,6 +71,7 @@ void OcclusionQueries::RecordEvent(vk::CommandBuffer cmdbuf, bool inside_render_
         .pairs = pairs,
         .upto = ended_,
     });
+    queued_events_.fetch_add(1, std::memory_order_release);
     if (inside_render_pass) {
         BeginSegment(cmdbuf, true);
     }
@@ -81,8 +79,11 @@ void OcclusionQueries::RecordEvent(vk::CommandBuffer cmdbuf, bool inside_render_
 
 void OcclusionQueries::BeginSegment(vk::CommandBuffer cmdbuf, bool inside_render_pass) {
     if (begun_ == reset_until_) {
-        ResetAhead(cmdbuf, inside_render_pass);
+        if (!inside_render_pass) {
+            ResetAhead(cmdbuf);
+        }
         if (begun_ == reset_until_) {
+            // Never call host resetQueryPool while recording inside a render pass.
             ++starved_;
             return;
         }
@@ -102,27 +103,12 @@ void OcclusionQueries::EndSegment(vk::CommandBuffer cmdbuf) {
     active_ = false;
 }
 
-void OcclusionQueries::ResetAhead(vk::CommandBuffer cmdbuf, bool inside_render_pass) {
+void OcclusionQueries::ResetAhead(vk::CommandBuffer cmdbuf) {
     reset_until_ = std::max(reset_until_, begun_);
     const u64 done = completed_until_.load(std::memory_order_acquire);
     const u64 max_reset = done + NumSlots;
     const u64 target = std::min<u64>(begun_ + ResetBatch, max_reset);
     if (target <= reset_until_) {
-        return;
-    }
-    if (inside_render_pass) {
-        if (begun_ != reset_until_ || !host_reset_) {
-            return;
-        }
-        const u32 first = static_cast<u32>(reset_until_ % NumSlots);
-        const u32 count = static_cast<u32>(target - reset_until_);
-        const u32 head = std::min(count, NumSlots - first);
-        const vk::Device device = instance_.GetDevice();
-        device.resetQueryPool(*pool_, first, head);
-        if (count > head) {
-            device.resetQueryPool(*pool_, 0, count - head);
-        }
-        reset_until_ = target;
         return;
     }
     if (begun_ != reset_until_ && reset_until_ - begun_ >= ResetBatch / 2) {
@@ -138,42 +124,20 @@ void OcclusionQueries::ResetAhead(vk::CommandBuffer cmdbuf, bool inside_render_p
     reset_until_ = target;
 }
 
-std::optional<OcclusionQueries::ResolveBatch> OcclusionQueries::RecordResolve(
-    vk::CommandBuffer cmdbuf) {
+std::optional<OcclusionQueries::ResolveBatch> OcclusionQueries::RecordResolve() {
     ASSERT(!active_);
     if (!started_ || (ended_ == copied_ && pending_.empty())) {
         return std::nullopt;
     }
     const u64 from = copied_;
     const u64 to = ended_;
-    if (to > from) {
-        const u32 count = static_cast<u32>(to - from);
-        const u32 first = static_cast<u32>(from % NumSlots);
-        const u32 head = std::min(count, NumSlots - first);
-        cmdbuf.copyQueryPoolResults(*pool_, first, head, results_buf_->Handle(),
-                                    first * sizeof(u64), sizeof(u64),
-                                    vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
-        if (count > head) {
-            cmdbuf.copyQueryPoolResults(*pool_, 0, count - head, results_buf_->Handle(), 0,
-                                        sizeof(u64),
-                                        vk::QueryResultFlagBits::e64 |
-                                            vk::QueryResultFlagBits::eWait);
-        }
-        const vk::MemoryBarrier2 host_barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-            .dstAccessMask = vk::AccessFlagBits2::eHostRead,
-        };
-        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-            .memoryBarrierCount = 1,
-            .pMemoryBarriers = &host_barrier,
-        });
-    }
+    const u64 end_event_seq = queued_events_.load(std::memory_order_acquire);
     copied_ = to;
+    submitted_events_.store(end_event_seq, std::memory_order_release);
     ResolveBatch batch{
         .from_seg = from,
         .to_seg = to,
+        .end_event_seq = end_event_seq,
         .events = std::move(pending_),
     };
     pending_.clear();
@@ -182,27 +146,37 @@ std::optional<OcclusionQueries::ResolveBatch> OcclusionQueries::RecordResolve(
 
 void OcclusionQueries::CompleteResolve(ResolveBatch batch) {
     const u64 count = batch.to_seg - batch.from_seg;
-    if (count > 0 && !results_buf_->mapped_data.empty()) {
+    ASSERT(count <= NumSlots);
+    const u64* slots = nullptr;
+    if (count > 0) {
+        readback_tmp_.resize(static_cast<size_t>(count));
+        const vk::Device device = instance_.GetDevice();
         const u32 first = static_cast<u32>(batch.from_seg % NumSlots);
         const u32 head = std::min<u32>(static_cast<u32>(count), NumSlots - first);
-        results_buf_->Invalidate(first * sizeof(u64), head * sizeof(u64));
+        auto read_range = [&](u32 start_slot, u32 n, u64* dst) {
+            const vk::Result res = device.getQueryPoolResults(
+                *pool_, start_slot, n, n * sizeof(u64), dst, sizeof(u64),
+                vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+            if (res != vk::Result::eSuccess) {
+                std::fill_n(dst, n, 0ULL);
+            }
+        };
+        read_range(first, head, readback_tmp_.data());
         if (count > head) {
-            results_buf_->Invalidate(0, (count - head) * sizeof(u64));
+            read_range(0, static_cast<u32>(count - head), readback_tmp_.data() + head);
         }
+        slots = readback_tmp_.data();
     }
 
-    const u64* slots = reinterpret_cast<const u64*>(results_buf_->mapped_data.data());
-    if (!slots) {
-        completed_until_.store(batch.to_seg, std::memory_order_release);
-        return;
-    }
     auto* memory = Core::Memory::Instance();
     u64 sum = running_total_;
     u64 seg = batch.from_seg;
 
     for (const auto& ev : batch.events) {
         while (seg < ev.upto && seg < batch.to_seg) {
-            sum += slots[seg % NumSlots];
+            if (slots) {
+                sum += slots[seg - batch.from_seg];
+            }
             ++seg;
         }
         if (ev.pairs > 0) {
@@ -217,12 +191,31 @@ void OcclusionQueries::CompleteResolve(ResolveBatch batch) {
     }
 
     while (seg < batch.to_seg) {
-        sum += slots[seg % NumSlots];
+        if (slots) {
+            sum += slots[seg - batch.from_seg];
+        }
         ++seg;
     }
 
     running_total_ = sum;
     completed_until_.store(batch.to_seg, std::memory_order_release);
+    if (batch.end_event_seq > completed_events_.load(std::memory_order_acquire)) {
+        {
+            std::scoped_lock lk{resolve_mutex_};
+            completed_events_.store(batch.end_event_seq, std::memory_order_release);
+        }
+        resolve_cv_.notify_all();
+    }
+}
+
+void OcclusionQueries::WaitForEvents(u64 target_seq) {
+    if (completed_events_.load(std::memory_order_acquire) >= target_seq) {
+        return;
+    }
+    std::unique_lock lk{resolve_mutex_};
+    resolve_cv_.wait(lk, [this, target_seq] {
+        return completed_events_.load(std::memory_order_acquire) >= target_seq;
+    });
 }
 
 } // namespace Vulkan
