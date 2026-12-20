@@ -642,6 +642,54 @@ void LauncherUI::RenderSidebar(float width, float height) {
     DrawNavTab("Manual Edit", LauncherTab::ManualEdit);
     DrawNavTab("Game Setup", LauncherTab::GameSetup);
 
+    // Bottom repository link buttons (GitLab / GitHub)
+    {
+        static constexpr const char* kGitLabUrl = "https://gitlab.com/AndyALRLabs/ReCasted";
+        static constexpr const char* kGitHubUrl = "https://github.com/All-ENN/ReCasted";
+
+        const float pad_x = 12.0f * scale_;
+        const float gap = 8.0f * scale_;
+        const float btn_h = 30.0f * scale_;
+        const float btn_w = (width - pad_x * 2.0f - gap - 1.0f) * 0.5f;
+        const float footer_y = height - btn_h - 14.0f * scale_;
+
+        if (footer_y > ImGui::GetCursorPosY() + 12.0f * scale_ && btn_w > 40.0f * scale_) {
+            const float sep_y = win_pos.y + footer_y - 10.0f * scale_;
+            dl->AddLine(ImVec2(win_pos.x + pad_x, sep_y),
+                        ImVec2(win_pos.x + width - pad_x - 1.0f, sep_y),
+                        IM_COL32(48, 48, 48, 255));
+
+            ImGui::SetCursorPos(ImVec2(pad_x, footer_y));
+            if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(34, 34, 34, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(52, 52, 52, 255));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(42, 42, 42, 255));
+            ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(68, 68, 68, 255));
+            ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f * scale_);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f * scale_);
+
+            if (ImGui::Button("GitLab##SidebarGitLab", ImVec2(btn_w, btn_h))) {
+                SDL_OpenURL(kGitLabUrl);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", kGitLabUrl);
+            }
+
+            ImGui::SameLine(0.0f, gap);
+            if (ImGui::Button("GitHub##SidebarGitHub", ImVec2(btn_w, btn_h))) {
+                SDL_OpenURL(kGitHubUrl);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", kGitHubUrl);
+            }
+
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(5);
+            if (LauncherFonts::Small) ImGui::PopFont();
+        }
+    }
+
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
