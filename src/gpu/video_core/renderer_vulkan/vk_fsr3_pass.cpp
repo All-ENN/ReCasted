@@ -168,7 +168,14 @@ void Fsr3Pass::DestroyFgContexts() {
     if (backend_) {
         backend_->DestroyManagedImage(of_vector_tex_);
         backend_->DestroyManagedImage(of_scd_tex_);
+        backend_->DestroyManagedImage(of_clean_scaled_tex_);
+        backend_->DestroyManagedImage(post_mb_scratch_);
+        for (u32 i = 0; i < 2; ++i) {
+            backend_->DestroyManagedImage(of_clean_tex_[i]);
+            of_clean_valid_[i] = false;
+        }
     }
+    of_prev_used_clean_ = false;
     if (fg_ctx_created_) {
         ffxFrameInterpolationContextDestroy(&fi_ctx_);
         ffxOpticalflowContextDestroy(&of_ctx_);
@@ -610,9 +617,19 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
         first_frame_after_create_ || (std::isfinite(hist_scalar) && hist_scalar >= 0.9999f);
     first_frame_after_create_ = false;
 
+    static const bool fg_post_mb_enabled = []() {
+        const char* v = std::getenv("RC_FSR3_FG_POST_MB");
+        return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
+    }();
+    // When experimental post-FG Motion Blur is enabled, keep the pre-MB Forward target clean all
+    // the way through upscaling/HUD-less/OF/FI, then re-apply depth-aware HUD-safe MB to both
+    // generated and real frames after interpolation.
+    ExternalImageResource& upscaler_color =
+        (fg_enabled_ && fg_post_mb_enabled && use_pre_mb) ? pre_mb_color_tex_.res : ext_color;
+
     FfxFsr3UpscalerDispatchDescription d{};
     d.commandList = reinterpret_cast<FfxCommandList>(1);
-    d.color = MakeExternalFfxResource(&ext_color, FFX_SURFACE_FORMAT_R11G11B10_FLOAT,
+    d.color = MakeExternalFfxResource(&upscaler_color, FFX_SURFACE_FORMAT_R11G11B10_FLOAT,
                                       color_img->info.size.width, color_img->info.size.height,
                                       FFX_RESOURCE_USAGE_READ_ONLY, L"LunaForwardTarget");
     d.depth = MakeExternalFfxResource(&ext_depth, FFX_SURFACE_FORMAT_R32_FLOAT,
@@ -679,6 +696,28 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
     }
     shared_ring_idx_ = ring_idx;
     ++taa_apply_seq_;
+    of_clean_valid_[ring_idx] = false;
+    static const bool of_pre_mb_enabled = []() {
+        const char* v = std::getenv("RC_FSR3_FG_OF_PRE_MB");
+        if (!v || v[0] == '\0') {
+            return true;
+        }
+        return v[0] != '0' && v[0] != 'n' && v[0] != 'N' && v[0] != 'f' && v[0] != 'F';
+    }();
+    if (fg_enabled_ && of_pre_mb_enabled) {
+        // Snapshot the sharp pre-Motion-Blur Forward target solely for Optical Flow so MB stays
+        // intact in both real and interpolated frames while OF stops seeing blurred interference.
+        ExternalImageResource& clean_src = use_pre_mb ? pre_mb_color_tex_.res : ext_color;
+        if (clean_src.image && clean_src.srv_view) {
+            const bool snap_ok = backend_->SnapshotExternalImage(
+                clean_src, of_clean_tex_[ring_idx], FFX_SURFACE_FORMAT_R11G11B10_FLOAT,
+                color_img->info.size.width, color_img->info.size.height, L"FSR3_OFCleanForward");
+            if (!use_pre_mb) {
+                SyncImageState(*color_img, clean_src);
+            }
+            of_clean_valid_[ring_idx] = snap_ok;
+        }
+    }
     if (reset) {
         has_pending_fg_reset_ = true;
     }
@@ -1193,23 +1232,164 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
     const bool has_hudless =
         hudless_color && hudless_color->image && hudless_color->srv_view;
 
-    // 1. Optical Flow (prefer HUD-less source so static UI does not pollute flow vectors).
+    // 1. Optical Flow: prefer sharp pre-MB Forward target (consistent linear HDR scRGB luma,
+    // zero Motion Blur interference, zero HUD) while keeping native MB in FrameInterpolation.
+    static const bool of_pre_mb_enabled = []() {
+        const char* v = std::getenv("RC_FSR3_FG_OF_PRE_MB");
+        if (!v || v[0] == '\0') {
+            return true;
+        }
+        return v[0] != '0' && v[0] != 'n' && v[0] != 'N' && v[0] != 'f' && v[0] != 'F';
+    }();
+    ExternalImageResource* of_color_ptr = has_hudless ? hudless_color : &present_color;
+    const wchar_t* of_color_name = has_hudless ? L"FG_HudlessColor" : L"FG_PresentColor";
+    FfxSurfaceFormat of_color_fmt = present_format;
+    bool using_clean_of = false;
+
+    if (of_pre_mb_enabled && of_clean_valid_[ring] && of_clean_tex_[ring].res.image &&
+        of_clean_tex_[ring].res.srv_view) {
+        if (of_clean_tex_[ring].width == width && of_clean_tex_[ring].height == height) {
+            of_color_ptr = &of_clean_tex_[ring].res;
+            of_color_name = L"FG_OFCleanPreMB";
+            of_color_fmt = FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
+            using_clean_of = true;
+        } else {
+            using FF2 = vk::FormatFeatureFlagBits2;
+            const bool can_blit = instance_.IsOptimalFormatSupported(
+                vk::Format::eB10G11R11UfloatPack32, FF2::eBlitSrc | FF2::eBlitDst);
+            if (can_blit) {
+                FfxCreateResourceDescription sdesc{};
+                sdesc.heapType = FFX_HEAP_TYPE_DEFAULT;
+                sdesc.resourceDescription.type = FFX_RESOURCE_TYPE_TEXTURE2D;
+                sdesc.resourceDescription.format = FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
+                sdesc.resourceDescription.width = width;
+                sdesc.resourceDescription.height = height;
+                sdesc.resourceDescription.depth = 1;
+                sdesc.resourceDescription.mipCount = 1;
+                sdesc.resourceDescription.usage = FFX_RESOURCE_USAGE_UAV;
+                sdesc.initialState = FFX_RESOURCE_STATE_COMPUTE_READ;
+                sdesc.name = L"FG_OFCleanScaled";
+                if (backend_->EnsureManagedImage(of_clean_scaled_tex_, sdesc)) {
+                    scheduler_.EndRendering();
+                    auto& src_ext = of_clean_tex_[ring].res;
+                    auto& dst_ext = of_clean_scaled_tex_.res;
+                    const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0,
+                                                          1};
+                    const std::array pre{
+                        vk::ImageMemoryBarrier2{
+                            .srcStageMask = src_ext.stage != vk::PipelineStageFlagBits2::eNone
+                                                ? src_ext.stage
+                                                : vk::PipelineStageFlagBits2::eAllCommands,
+                            .srcAccessMask = src_ext.access,
+                            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                            .oldLayout = src_ext.layout,
+                            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                            .image = src_ext.image,
+                            .subresourceRange = range,
+                        },
+                        vk::ImageMemoryBarrier2{
+                            .srcStageMask = dst_ext.stage != vk::PipelineStageFlagBits2::eNone
+                                                ? dst_ext.stage
+                                                : vk::PipelineStageFlagBits2::eTopOfPipe,
+                            .srcAccessMask = dst_ext.access,
+                            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                            .oldLayout = dst_ext.layout,
+                            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                            .image = dst_ext.image,
+                            .subresourceRange = range,
+                        },
+                    };
+                    scheduler_.PipelineBarrier2(nullptr, {}, pre);
+                    const vk::ImageBlit blit_region{
+                        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                        .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                                 vk::Offset3D{static_cast<s32>(of_clean_tex_[ring].width),
+                                                              static_cast<s32>(of_clean_tex_[ring].height),
+                                                              1}},
+                        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                        .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                                 vk::Offset3D{static_cast<s32>(width),
+                                                              static_cast<s32>(height), 1}},
+                    };
+                    scheduler_.CommandBuffer().blitImage(
+                        src_ext.image, vk::ImageLayout::eTransferSrcOptimal, dst_ext.image,
+                        vk::ImageLayout::eTransferDstOptimal, blit_region, vk::Filter::eLinear);
+                    const std::array post{
+                        vk::ImageMemoryBarrier2{
+                            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                            .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                            .image = src_ext.image,
+                            .subresourceRange = range,
+                        },
+                        vk::ImageMemoryBarrier2{
+                            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                            .image = dst_ext.image,
+                            .subresourceRange = range,
+                        },
+                    };
+                    scheduler_.PipelineBarrier2(nullptr, {}, post);
+                    src_ext.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+                    src_ext.stage = vk::PipelineStageFlagBits2::eComputeShader;
+                    src_ext.access = vk::AccessFlagBits2::eShaderRead;
+                    dst_ext.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+                    dst_ext.stage = vk::PipelineStageFlagBits2::eComputeShader;
+                    dst_ext.access = vk::AccessFlagBits2::eShaderRead;
+
+                    of_color_ptr = &dst_ext;
+                    of_color_name = L"FG_OFCleanScaled";
+                    of_color_fmt = FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
+                    using_clean_of = true;
+                }
+            }
+        }
+    }
+
+    const bool of_reset = reset || (using_clean_of != of_prev_used_clean_);
+    of_prev_used_clean_ = using_clean_of;
+    if (using_clean_of && !first_of_clean_logged_) {
+        first_of_clean_logged_ = true;
+        std::fprintf(stderr,
+                     "[FSR3-FG] OpticalFlow using sharp pre-MB Forward target (%ux%u -> %ux%u, "
+                     "scRGB luma); native MB preserved in FI (override: RC_FSR3_FG_OF_PRE_MB=0)\n",
+                     of_clean_tex_[ring].width, of_clean_tex_[ring].height, width, height);
+        std::fflush(stderr);
+    }
+
     FfxOpticalflowDispatchDescription of_d{};
     of_d.commandList = reinterpret_cast<FfxCommandList>(1);
-    of_d.color = has_hudless
-                     ? MakeExternalFfxResource(hudless_color, present_format, width, height,
-                                               FFX_RESOURCE_USAGE_READ_ONLY, L"FG_HudlessColor")
-                     : MakeExternalFfxResource(&present_color, present_format, width, height,
-                                               FFX_RESOURCE_USAGE_READ_ONLY, L"FG_PresentColor");
+    of_d.color = MakeExternalFfxResource(of_color_ptr, of_color_fmt, width, height,
+                                         FFX_RESOURCE_USAGE_READ_ONLY, of_color_name);
     of_d.opticalFlowVector = MakeExternalFfxResource(&of_vector_tex_.res, of_vector_tex_.format,
                                                      of_vector_tex_.width, of_vector_tex_.height,
                                                      FFX_RESOURCE_USAGE_UAV, L"FG_OFVector");
     of_d.opticalFlowSCD = MakeExternalFfxResource(&of_scd_tex_.res, of_scd_tex_.format,
                                                   of_scd_tex_.width, of_scd_tex_.height,
                                                   FFX_RESOURCE_USAGE_UAV, L"FG_OFSCD");
-    of_d.reset = reset;
-    of_d.backbufferTransferFunction = static_cast<int>(tf);
-    of_d.minMaxLuminance = {min_luma, max_luma};
+    of_d.reset = of_reset;
+    of_d.backbufferTransferFunction =
+        using_clean_of ? static_cast<int>(FFX_BACKBUFFER_TRANSFER_FUNCTION_SCRGB)
+                       : static_cast<int>(tf);
+    of_d.minMaxLuminance =
+        using_clean_of ? FfxFloatCoords2D{0.0f, 800.0f} : FfxFloatCoords2D{min_luma, max_luma};
 
     const FfxErrorCode of_err = ffxOpticalflowContextDispatch(&of_ctx_, &of_d);
     if (of_err != FFX_OK) {
@@ -1283,6 +1463,47 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
     if (out_frame_delta_ms) {
         *out_frame_delta_ms = last_fg_inputs_.frame_delta_ms;
     }
+
+    // 3. Optional Post-FG Motion Blur (depth-aware, HUD-safe, applied symmetrically to both the
+    // interpolated and real frames using the clean FSR3 dilated velocity & depth buffers).
+    static const bool fg_post_mb_enabled = []() {
+        const char* v = std::getenv("RC_FSR3_FG_POST_MB");
+        return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
+    }();
+    static const float fg_post_mb_strength = []() {
+        const char* v = std::getenv("RC_FSR3_FG_MB_STRENGTH");
+        if (!v || v[0] == '\0') {
+            return 1.0f;
+        }
+        return std::clamp(static_cast<float>(std::strtol(v, nullptr, 10)) / 100.0f, 0.0f, 2.0f);
+    }();
+    if (fg_post_mb_enabled && fg_post_mb_strength > 0.001f && !cfg.debug_view) {
+        const float max_radius_px = 32.0f * (static_cast<float>(height) / 1080.0f);
+        ExternalImageResource* hl_for_mask = has_hudless ? hudless_color : nullptr;
+        const bool ok_i = backend_->DispatchPostMotionBlur(
+            out_interp, present_color, hl_for_mask, dilated_mv_tex_[ring].res,
+            dilated_depth_tex_[ring].res, post_mb_scratch_, interp_format, width, height,
+            fg_post_mb_strength, max_radius_px, last_fg_inputs_.camera_near,
+            last_fg_inputs_.camera_far, is_hdr, /*is_real_frame=*/false);
+        bool ok_r = false;
+        if (present_format == interp_format) {
+            ok_r = backend_->DispatchPostMotionBlur(
+                present_color, present_color, hl_for_mask, dilated_mv_tex_[ring].res,
+                dilated_depth_tex_[ring].res, post_mb_scratch_, interp_format, width, height,
+                fg_post_mb_strength, max_radius_px, last_fg_inputs_.camera_near,
+                last_fg_inputs_.camera_far, is_hdr, /*is_real_frame=*/true);
+        }
+        if ((ok_i || ok_r) && !first_post_mb_logged_) {
+            first_post_mb_logged_ = true;
+            std::fprintf(stderr,
+                         "[FSR3-FG] Post-FG Motion Blur active: strength=%.2f maxRadius=%.1fpx "
+                         "interp=%d real=%d hudlessMask=%d\n",
+                         fg_post_mb_strength, max_radius_px, ok_i ? 1 : 0, ok_r ? 1 : 0,
+                         has_hudless ? 1 : 0);
+            std::fflush(stderr);
+        }
+    }
+
     if (has_hudless) {
         ++fg_hudless_frames_;
     }

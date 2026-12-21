@@ -85,6 +85,16 @@ public:
                                 ExternalImageResource& output_uav, u32 width, u32 height,
                                 float sharpness);
 
+    /// Dispatches depth-aware, HUD-safe post-FG motion blur in-place via @p scratch.
+    bool DispatchPostMotionBlur(ExternalImageResource& color_inplace,
+                                ExternalImageResource& present_srv,
+                                ExternalImageResource* hudless_srv,
+                                ExternalImageResource& dilated_mv_srv,
+                                ExternalImageResource& dilated_depth_srv, ManagedImage& scratch,
+                                FfxSurfaceFormat format, u32 width, u32 height, float strength,
+                                float max_radius_px, float camera_near, float camera_far,
+                                bool is_hdr, bool is_real_frame);
+
     /// Copies @p src into @p dst before in-place post-processing (e.g. Motion Blur) mutates @p src,
     /// then restores @p src to its original layout for the immediately following guest dispatch.
     bool SnapshotExternalImage(ExternalImageResource& src, ManagedImage& dst,

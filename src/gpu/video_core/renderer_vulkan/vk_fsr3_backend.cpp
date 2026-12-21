@@ -21,6 +21,7 @@
 #include "common/logging/log.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/host_shaders/fsr3_post_mb_comp.h"
 #include "video_core/host_shaders/fsr3_reactive_luna_comp.h"
 #include "video_core/renderer_vulkan/vk_fsr3_shaders.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -226,6 +227,17 @@ struct ReactivePushConstants {
     u32 use_taa_mask;
 };
 
+struct PostMbPushConstants {
+    s32 size[2];
+    float strength;
+    float max_radius_px;
+    float camera_near;
+    float camera_far;
+    u32 has_hudless;
+    u32 is_hdr;
+    u32 is_real_frame;
+};
+
 struct alignas(16) RcasFsr3CbSubset {
     s32 iRenderSize[2]{};
     s32 iPreviousFrameRenderSize[2]{};
@@ -280,6 +292,10 @@ struct Backend::Impl {
     vk::PipelineLayout reactive_pipeline_layout{};
     vk::Pipeline reactive_pipeline{};
 
+    vk::DescriptorSetLayout post_mb_set_layout{};
+    vk::PipelineLayout post_mb_pipeline_layout{};
+    vk::Pipeline post_mb_pipeline{};
+
     PipelineObject* standalone_rcas_pipeline{};
     u32 default_exposure_slot{0};
     u32 default_uint2_slot{0};
@@ -302,6 +318,7 @@ struct Backend::Impl {
                                                      kFsr3PoolSizes, 2048u)} {
         CreateSamplers();
         CreateReactivePipeline();
+        CreatePostMbPipeline();
         CreateDefaultExposure();
         CreateDefaultUint2Texture();
     }
@@ -393,6 +410,58 @@ struct Backend::Impl {
             .layout = reactive_pipeline_layout,
         };
         reactive_pipeline = device.createComputePipeline({}, pipe_ci).value;
+        device.destroyShaderModule(mod);
+    }
+
+    void CreatePostMbPipeline() {
+        const auto device = instance.GetDevice();
+        const std::array bindings = {
+            vk::DescriptorSetLayoutBinding{0, vk::DescriptorType::eSampledImage, 1,
+                                           vk::ShaderStageFlagBits::eCompute},
+            vk::DescriptorSetLayoutBinding{1, vk::DescriptorType::eSampledImage, 1,
+                                           vk::ShaderStageFlagBits::eCompute},
+            vk::DescriptorSetLayoutBinding{2, vk::DescriptorType::eSampledImage, 1,
+                                           vk::ShaderStageFlagBits::eCompute},
+            vk::DescriptorSetLayoutBinding{3, vk::DescriptorType::eSampledImage, 1,
+                                           vk::ShaderStageFlagBits::eCompute},
+            vk::DescriptorSetLayoutBinding{4, vk::DescriptorType::eSampledImage, 1,
+                                           vk::ShaderStageFlagBits::eCompute},
+            vk::DescriptorSetLayoutBinding{5, vk::DescriptorType::eStorageImage, 1,
+                                           vk::ShaderStageFlagBits::eCompute},
+            vk::DescriptorSetLayoutBinding{6, vk::DescriptorType::eSampler, 1,
+                                           vk::ShaderStageFlagBits::eCompute},
+        };
+        const vk::DescriptorSetLayoutCreateInfo set_ci{
+            .flags = vk::DescriptorSetLayoutCreateFlags{},
+            .bindingCount = static_cast<u32>(bindings.size()),
+            .pBindings = bindings.data(),
+        };
+        post_mb_set_layout = device.createDescriptorSetLayout(set_ci).value;
+
+        const vk::PushConstantRange pc_range{
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .offset = 0,
+            .size = sizeof(Shader::PushData),
+        };
+        const vk::PipelineLayoutCreateInfo layout_ci{
+            .setLayoutCount = 1,
+            .pSetLayouts = &post_mb_set_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &pc_range,
+        };
+        post_mb_pipeline_layout = device.createPipelineLayout(layout_ci).value;
+
+        const vk::ShaderModule mod = CompileSPV(FSR3_POST_MB_COMP, device);
+        const vk::ComputePipelineCreateInfo pipe_ci{
+            .stage =
+                {
+                    .stage = vk::ShaderStageFlagBits::eCompute,
+                    .module = mod,
+                    .pName = "main",
+                },
+            .layout = post_mb_pipeline_layout,
+        };
+        post_mb_pipeline = device.createComputePipeline({}, pipe_ci).value;
         device.destroyShaderModule(mod);
     }
 
@@ -608,6 +677,21 @@ struct Backend::Impl {
         owned_pipelines.clear();
         standalone_rcas_pipeline = nullptr;
 
+        if (post_mb_pipeline) {
+            device.destroyPipeline(post_mb_pipeline);
+            post_mb_pipeline = nullptr;
+        }
+        if (post_mb_pipeline_layout) {
+            device.destroyPipelineLayout(post_mb_pipeline_layout);
+            post_mb_pipeline_layout = nullptr;
+        }
+        if (post_mb_set_layout) {
+            if (desc_heap) {
+                desc_heap->Forget(post_mb_set_layout);
+            }
+            device.destroyDescriptorSetLayout(post_mb_set_layout);
+            post_mb_set_layout = nullptr;
+        }
         if (reactive_pipeline) {
             device.destroyPipeline(reactive_pipeline);
             reactive_pipeline = nullptr;
@@ -2076,6 +2160,129 @@ bool Backend::DispatchLunaReactiveMask(ExternalImageResource& post_alpha_srv,
     impl_->BindAndPushCompute(impl_->reactive_pipeline, impl_->reactive_pipeline_layout,
                               impl_->reactive_set_layout, SamplerLayout::None, writes, &push_data);
     impl_->scheduler.Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+    return true;
+}
+
+bool Backend::DispatchPostMotionBlur(ExternalImageResource& color_inplace,
+                                     ExternalImageResource& present_srv,
+                                     ExternalImageResource* hudless_srv,
+                                     ExternalImageResource& dilated_mv_srv,
+                                     ExternalImageResource& dilated_depth_srv,
+                                     ManagedImage& scratch, FfxSurfaceFormat format, u32 width,
+                                     u32 height, float strength, float max_radius_px,
+                                     float camera_near, float camera_far, bool is_hdr,
+                                     bool is_real_frame) {
+    if (!impl_->post_mb_pipeline || !color_inplace.image || !color_inplace.srv_view ||
+        !present_srv.image || !present_srv.srv_view || !dilated_mv_srv.image ||
+        !dilated_mv_srv.srv_view || !dilated_depth_srv.image || !dilated_depth_srv.srv_view ||
+        width == 0 || height == 0 || strength <= 0.001f) {
+        return false;
+    }
+
+    FfxCreateResourceDescription sdesc{};
+    sdesc.heapType = FFX_HEAP_TYPE_DEFAULT;
+    sdesc.resourceDescription.type = FFX_RESOURCE_TYPE_TEXTURE2D;
+    sdesc.resourceDescription.format = format;
+    sdesc.resourceDescription.width = width;
+    sdesc.resourceDescription.height = height;
+    sdesc.resourceDescription.depth = 1;
+    sdesc.resourceDescription.mipCount = 1;
+    sdesc.resourceDescription.usage = FFX_RESOURCE_USAGE_UAV;
+    sdesc.initialState = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
+    sdesc.name = L"FSR3_PostMbScratch";
+    if (!EnsureManagedImage(scratch, sdesc)) {
+        return false;
+    }
+
+    const bool has_hudless = hudless_srv && hudless_srv->image && hudless_srv->srv_view;
+    ExternalImageResource& hl_ref = has_hudless ? *hudless_srv : present_srv;
+
+    impl_->scheduler.EndRendering();
+    Impl::TransitionExternal(impl_->scheduler, color_inplace,
+                             vk::ImageLayout::eShaderReadOnlyOptimal,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderRead);
+    if (&present_srv != &color_inplace) {
+        Impl::TransitionExternal(impl_->scheduler, present_srv,
+                                 vk::ImageLayout::eShaderReadOnlyOptimal,
+                                 vk::PipelineStageFlagBits2::eComputeShader,
+                                 vk::AccessFlagBits2::eShaderRead);
+    }
+    if (has_hudless && &hl_ref != &color_inplace && &hl_ref != &present_srv) {
+        Impl::TransitionExternal(impl_->scheduler, hl_ref, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                 vk::PipelineStageFlagBits2::eComputeShader,
+                                 vk::AccessFlagBits2::eShaderRead);
+    }
+    Impl::TransitionExternal(impl_->scheduler, dilated_mv_srv,
+                             vk::ImageLayout::eShaderReadOnlyOptimal,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderRead);
+    Impl::TransitionExternal(impl_->scheduler, dilated_depth_srv,
+                             vk::ImageLayout::eShaderReadOnlyOptimal,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderRead);
+    Impl::TransitionExternal(impl_->scheduler, scratch.res, vk::ImageLayout::eGeneral,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderWrite);
+
+    const std::array<vk::DescriptorImageInfo, 7> img_infos = {{
+        {.imageView = color_inplace.srv_view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
+        {.imageView = present_srv.srv_view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
+        {.imageView = hl_ref.srv_view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
+        {.imageView = dilated_mv_srv.srv_view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
+        {.imageView = dilated_depth_srv.srv_view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
+        {.imageView = scratch.res.uav_view, .imageLayout = vk::ImageLayout::eGeneral},
+        {.sampler = impl_->linear_clamp_sampler},
+    }};
+    const std::array<vk::WriteDescriptorSet, 7> writes = {{
+        {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &img_infos[0]},
+        {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &img_infos[1]},
+        {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &img_infos[2]},
+        {.dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &img_infos[3]},
+        {.dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &img_infos[4]},
+        {.dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &img_infos[5]},
+        {.dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &img_infos[6]},
+    }};
+
+    const PostMbPushConstants pc{
+        .size = {static_cast<s32>(width), static_cast<s32>(height)},
+        .strength = strength,
+        .max_radius_px = max_radius_px,
+        .camera_near = camera_near,
+        .camera_far = camera_far,
+        .has_hudless = has_hudless ? 1u : 0u,
+        .is_hdr = is_hdr ? 1u : 0u,
+        .is_real_frame = is_real_frame ? 1u : 0u,
+    };
+    const Shader::PushData push_data = [&] {
+        Shader::PushData pd{};
+        static_assert(sizeof(pc) <= sizeof(pd));
+        std::memcpy(reinterpret_cast<u8*>(&pd), &pc, sizeof(pc));
+        return pd;
+    }();
+
+    impl_->BindAndPushCompute(impl_->post_mb_pipeline, impl_->post_mb_pipeline_layout,
+                              impl_->post_mb_set_layout, SamplerLayout::None, writes, &push_data);
+    impl_->scheduler.Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+
+    // Copy blurred result from scratch back into color_inplace.
+    Impl::TransitionExternal(impl_->scheduler, scratch.res, vk::ImageLayout::eTransferSrcOptimal,
+                             vk::PipelineStageFlagBits2::eTransfer,
+                             vk::AccessFlagBits2::eTransferRead);
+    Impl::TransitionExternal(impl_->scheduler, color_inplace, vk::ImageLayout::eTransferDstOptimal,
+                             vk::PipelineStageFlagBits2::eTransfer,
+                             vk::AccessFlagBits2::eTransferWrite);
+    const vk::ImageCopy region{
+        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .extent = {width, height, 1u},
+    };
+    impl_->scheduler.CopyImage(scratch.res.image, vk::ImageLayout::eTransferSrcOptimal,
+                               color_inplace.image, vk::ImageLayout::eTransferDstOptimal,
+                               std::span{&region, 1});
+    Impl::TransitionExternal(impl_->scheduler, color_inplace, vk::ImageLayout::eGeneral,
+                             vk::PipelineStageFlagBits2::eTransfer,
+                             vk::AccessFlagBits2::eTransferRead);
     return true;
 }
 
