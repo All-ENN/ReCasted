@@ -119,6 +119,7 @@ public:
     bool IsFsr3FgPaceEnabled() { static const auto value = Flag("RC_FSR3_FG_PACE", nullptr, false); return value; }
     bool IsFsr3FgDebugViewEnabled() { static const auto value = Flag("RC_FSR3_FG_DEBUG", nullptr, false); return value; }
     bool IsFsr3FgTearLinesEnabled() { static const auto value = Flag("RC_FSR3_FG_TEAR_LINES", nullptr, false); return value; }
+    bool IsFsr3FgOfHalfEnabled() { static const auto value = Flag("RC_FSR3_FG_OF_HALF", nullptr, false); return value; }
     bool IsFsr3FgPostMbEnabled() { static const auto value = Flag("RC_FSR3_FG_POST_MB", nullptr, false); return value; }
     float GetFsr3FgMbStrength() {
         static const auto value =

@@ -85,6 +85,14 @@ void SyncImageState(VideoCore::Image& img, const ExternalImageResource& ext) {
     VideoCore::Skipcache::Framework::Instance().BumpLayoutGen();
 }
 
+bool IsOfHalfEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("RC_FSR3_FG_OF_HALF");
+        return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
+    }();
+    return enabled;
+}
+
 const BoundImageSlot* FindByFormat(std::span<const BoundImageSlot> slots,
                                    const VideoCore::TextureCache& /*tc*/,
                                    const std::function<const VideoCore::Image*(VideoCore::ImageId)>& resolve,
@@ -167,6 +175,7 @@ void Fsr3Pass::DestroyFgContexts() {
     DestroyHudlessRaw();
     if (backend_) {
         backend_->DestroyManagedImage(of_vector_tex_);
+        backend_->DestroyManagedImage(of_vector_scaled_tex_);
         backend_->DestroyManagedImage(of_scd_tex_);
         backend_->DestroyManagedImage(of_clean_scaled_tex_);
         backend_->DestroyManagedImage(post_mb_scratch_);
@@ -183,6 +192,8 @@ void Fsr3Pass::DestroyFgContexts() {
     }
     fg_display_w_ = 0;
     fg_display_h_ = 0;
+    fg_of_w_ = 0;
+    fg_of_h_ = 0;
     fg_max_render_w_ = 0;
     fg_max_render_h_ = 0;
     fg_present_format_ = FFX_SURFACE_FORMAT_UNKNOWN;
@@ -707,11 +718,17 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
     if (fg_enabled_ && of_pre_mb_enabled) {
         // Snapshot the sharp pre-Motion-Blur Forward target solely for Optical Flow so MB stays
         // intact in both real and interpolated frames while OF stops seeing blurred interference.
+        // When half-res OF is enabled, downsample directly here to skip an extra 1080p copy pass.
         ExternalImageResource& clean_src = use_pre_mb ? pre_mb_color_tex_.res : ext_color;
         if (clean_src.image && clean_src.srv_view) {
-            const bool snap_ok = backend_->SnapshotExternalImage(
-                clean_src, of_clean_tex_[ring_idx], FFX_SURFACE_FORMAT_R11G11B10_FLOAT,
-                color_img->info.size.width, color_img->info.size.height, L"FSR3_OFCleanForward");
+            const u32 src_w = color_img->info.size.width;
+            const u32 src_h = color_img->info.size.height;
+            const bool of_half = IsOfHalfEnabled();
+            const u32 dst_w = of_half ? std::max((clamped_upscale_w + 1u) / 2u, 64u) : src_w;
+            const u32 dst_h = of_half ? std::max((clamped_upscale_h + 1u) / 2u, 64u) : src_h;
+            const bool snap_ok = backend_->BlitExternalImage(
+                clean_src, of_clean_tex_[ring_idx], FFX_SURFACE_FORMAT_R11G11B10_FLOAT, src_w, src_h,
+                dst_w, dst_h, L"FSR3_OFCleanForward");
             if (!use_pre_mb) {
                 SyncImageState(*color_img, clean_src);
             }
@@ -825,13 +842,13 @@ bool Fsr3Pass::HandleTaaSharpen(const ComputePassInput& input, const PassConfig&
     return ok;
 }
 
-bool Fsr3Pass::EnsureFgContexts(u32 display_w, u32 display_h, u32 max_render_w, u32 max_render_h,
-                                FfxSurfaceFormat present_format, FfxSurfaceFormat interp_format,
-                                bool is_hdr) {
+bool Fsr3Pass::EnsureFgContexts(u32 display_w, u32 display_h, u32 of_w, u32 of_h, u32 max_render_w,
+                                u32 max_render_h, FfxSurfaceFormat present_format,
+                                FfxSurfaceFormat interp_format, bool is_hdr) {
     if (fg_ctx_created_ && display_w == fg_display_w_ && display_h == fg_display_h_ &&
-        max_render_w <= fg_max_render_w_ && max_render_h <= fg_max_render_h_ &&
-        present_format == fg_present_format_ && interp_format == fg_interp_format_ &&
-        is_hdr == fg_is_hdr_) {
+        of_w == fg_of_w_ && of_h == fg_of_h_ && max_render_w <= fg_max_render_w_ &&
+        max_render_h <= fg_max_render_h_ && present_format == fg_present_format_ &&
+        interp_format == fg_interp_format_ && is_hdr == fg_is_hdr_) {
         return true;
     }
 
@@ -843,7 +860,7 @@ bool Fsr3Pass::EnsureFgContexts(u32 display_w, u32 display_h, u32 max_render_w, 
     FfxOpticalflowContextDescription of_desc{};
     of_desc.backendInterface = backend_->MakeFfxInterface();
     of_desc.flags = 0u;
-    of_desc.resolution = {display_w, display_h};
+    of_desc.resolution = {of_w, of_h};
     const FfxErrorCode of_err = ffxOpticalflowContextCreate(&of_ctx_, &of_desc);
     if (of_err != FFX_OK) {
         LOG_ERROR(Render_Vulkan, "ffxOpticalflowContextCreate failed: {}", static_cast<s32>(of_err));
@@ -862,11 +879,15 @@ bool Fsr3Pass::EnsureFgContexts(u32 display_w, u32 display_h, u32 max_render_w, 
         return false;
     }
 
+    const bool need_of_scaled = (of_w != display_w || of_h != display_h);
     if (!backend_->EnsureManagedImage(of_vector_tex_, of_shared.opticalFlowVector) ||
+        (need_of_scaled &&
+         !backend_->EnsureManagedImage(of_vector_scaled_tex_, of_shared.opticalFlowVector)) ||
         !backend_->EnsureManagedImage(of_scd_tex_, of_shared.opticalFlowSCD)) {
         LOG_ERROR(Render_Vulkan, "FSR3-FG failed to allocate Optical Flow shared textures");
         ffxOpticalflowContextDestroy(&of_ctx_);
         backend_->DestroyManagedImage(of_vector_tex_);
+        backend_->DestroyManagedImage(of_vector_scaled_tex_);
         backend_->DestroyManagedImage(of_scd_tex_);
         return false;
     }
@@ -889,6 +910,7 @@ bool Fsr3Pass::EnsureFgContexts(u32 display_w, u32 display_h, u32 max_render_w, 
                      static_cast<int>(fi_err));
         std::fflush(stderr);
         backend_->DestroyManagedImage(of_vector_tex_);
+        backend_->DestroyManagedImage(of_vector_scaled_tex_);
         backend_->DestroyManagedImage(of_scd_tex_);
         ffxOpticalflowContextDestroy(&of_ctx_);
         return false;
@@ -897,6 +919,8 @@ bool Fsr3Pass::EnsureFgContexts(u32 display_w, u32 display_h, u32 max_render_w, 
     fg_ctx_created_ = true;
     fg_display_w_ = display_w;
     fg_display_h_ = display_h;
+    fg_of_w_ = of_w;
+    fg_of_h_ = of_h;
     fg_max_render_w_ = max_render_w;
     fg_max_render_h_ = max_render_h;
     fg_present_format_ = present_format;
@@ -905,13 +929,13 @@ bool Fsr3Pass::EnsureFgContexts(u32 display_w, u32 display_h, u32 max_render_w, 
     first_fg_frame_ = true;
 
     LOG_INFO(Render_Vulkan,
-             "FSR3-FG contexts ready: display={}x{}, maxRender={}x{}, hdr={}, ofVec={}x{}",
-             display_w, display_h, max_render_w, max_render_h, is_hdr, of_vector_tex_.width,
-             of_vector_tex_.height);
+             "FSR3-FG contexts ready: display={}x{}, of={}x{}, maxRender={}x{}, hdr={}, ofVec={}x{}",
+             display_w, display_h, of_w, of_h, max_render_w, max_render_h, is_hdr,
+             of_vector_tex_.width, of_vector_tex_.height);
     std::fprintf(stderr,
-                 "[FSR3-FG] Contexts ready: display=%ux%u, maxRender=%ux%u, hdr=%d, "
+                 "[FSR3-FG] Contexts ready: display=%ux%u, of=%ux%u, maxRender=%ux%u, hdr=%d, "
                  "presentFmt=%d, interpFmt=%d, ofVec=%ux%u\n",
-                 display_w, display_h, max_render_w, max_render_h, is_hdr ? 1 : 0,
+                 display_w, display_h, of_w, of_h, max_render_w, max_render_h, is_hdr ? 1 : 0,
                  static_cast<int>(present_format), static_cast<int>(interp_format),
                  of_vector_tex_.width, of_vector_tex_.height);
     std::fflush(stderr);
@@ -1211,8 +1235,11 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
         !reconstructed_depth_tex_[ring].res.image) {
         return false;
     }
-    if (!EnsureFgContexts(width, height, ctx_max_render_w_, ctx_max_render_h_, present_format,
-                          interp_format, is_hdr)) {
+    const bool of_half_enabled = IsOfHalfEnabled();
+    const u32 of_w = of_half_enabled ? std::max((width + 1u) / 2u, 64u) : width;
+    const u32 of_h = of_half_enabled ? std::max((height + 1u) / 2u, 64u) : height;
+    if (!EnsureFgContexts(width, height, of_w, of_h, ctx_max_render_w_, ctx_max_render_h_,
+                          present_format, interp_format, is_hdr)) {
         fg_unsupported_logged_ = true;
         return false;
     }
@@ -1244,123 +1271,27 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
     ExternalImageResource* of_color_ptr = has_hudless ? hudless_color : &present_color;
     const wchar_t* of_color_name = has_hudless ? L"FG_HudlessColor" : L"FG_PresentColor";
     FfxSurfaceFormat of_color_fmt = present_format;
+    u32 of_src_w = width;
+    u32 of_src_h = height;
     bool using_clean_of = false;
 
     if (of_pre_mb_enabled && of_clean_valid_[ring] && of_clean_tex_[ring].res.image &&
         of_clean_tex_[ring].res.srv_view) {
-        if (of_clean_tex_[ring].width == width && of_clean_tex_[ring].height == height) {
-            of_color_ptr = &of_clean_tex_[ring].res;
-            of_color_name = L"FG_OFCleanPreMB";
-            of_color_fmt = FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
-            using_clean_of = true;
-        } else {
-            using FF2 = vk::FormatFeatureFlagBits2;
-            const bool can_blit = instance_.IsOptimalFormatSupported(
-                vk::Format::eB10G11R11UfloatPack32, FF2::eBlitSrc | FF2::eBlitDst);
-            if (can_blit) {
-                FfxCreateResourceDescription sdesc{};
-                sdesc.heapType = FFX_HEAP_TYPE_DEFAULT;
-                sdesc.resourceDescription.type = FFX_RESOURCE_TYPE_TEXTURE2D;
-                sdesc.resourceDescription.format = FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
-                sdesc.resourceDescription.width = width;
-                sdesc.resourceDescription.height = height;
-                sdesc.resourceDescription.depth = 1;
-                sdesc.resourceDescription.mipCount = 1;
-                sdesc.resourceDescription.usage = FFX_RESOURCE_USAGE_UAV;
-                sdesc.initialState = FFX_RESOURCE_STATE_COMPUTE_READ;
-                sdesc.name = L"FG_OFCleanScaled";
-                if (backend_->EnsureManagedImage(of_clean_scaled_tex_, sdesc)) {
-                    scheduler_.EndRendering();
-                    auto& src_ext = of_clean_tex_[ring].res;
-                    auto& dst_ext = of_clean_scaled_tex_.res;
-                    const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0,
-                                                          1};
-                    const std::array pre{
-                        vk::ImageMemoryBarrier2{
-                            .srcStageMask = src_ext.stage != vk::PipelineStageFlagBits2::eNone
-                                                ? src_ext.stage
-                                                : vk::PipelineStageFlagBits2::eAllCommands,
-                            .srcAccessMask = src_ext.access,
-                            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
-                            .oldLayout = src_ext.layout,
-                            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
-                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                            .image = src_ext.image,
-                            .subresourceRange = range,
-                        },
-                        vk::ImageMemoryBarrier2{
-                            .srcStageMask = dst_ext.stage != vk::PipelineStageFlagBits2::eNone
-                                                ? dst_ext.stage
-                                                : vk::PipelineStageFlagBits2::eTopOfPipe,
-                            .srcAccessMask = dst_ext.access,
-                            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                            .oldLayout = dst_ext.layout,
-                            .newLayout = vk::ImageLayout::eTransferDstOptimal,
-                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                            .image = dst_ext.image,
-                            .subresourceRange = range,
-                        },
-                    };
-                    scheduler_.PipelineBarrier2(nullptr, {}, pre);
-                    const vk::ImageBlit blit_region{
-                        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                        .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
-                                                 vk::Offset3D{static_cast<s32>(of_clean_tex_[ring].width),
-                                                              static_cast<s32>(of_clean_tex_[ring].height),
-                                                              1}},
-                        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                        .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
-                                                 vk::Offset3D{static_cast<s32>(width),
-                                                              static_cast<s32>(height), 1}},
-                    };
-                    scheduler_.CommandBuffer().blitImage(
-                        src_ext.image, vk::ImageLayout::eTransferSrcOptimal, dst_ext.image,
-                        vk::ImageLayout::eTransferDstOptimal, blit_region, vk::Filter::eLinear);
-                    const std::array post{
-                        vk::ImageMemoryBarrier2{
-                            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                            .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
-                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-                            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
-                            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                            .image = src_ext.image,
-                            .subresourceRange = range,
-                        },
-                        vk::ImageMemoryBarrier2{
-                            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-                            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-                            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                            .image = dst_ext.image,
-                            .subresourceRange = range,
-                        },
-                    };
-                    scheduler_.PipelineBarrier2(nullptr, {}, post);
-                    src_ext.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-                    src_ext.stage = vk::PipelineStageFlagBits2::eComputeShader;
-                    src_ext.access = vk::AccessFlagBits2::eShaderRead;
-                    dst_ext.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-                    dst_ext.stage = vk::PipelineStageFlagBits2::eComputeShader;
-                    dst_ext.access = vk::AccessFlagBits2::eShaderRead;
+        of_color_ptr = &of_clean_tex_[ring].res;
+        of_color_name = L"FG_OFCleanPreMB";
+        of_color_fmt = FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
+        of_src_w = of_clean_tex_[ring].width;
+        of_src_h = of_clean_tex_[ring].height;
+        using_clean_of = true;
+    }
 
-                    of_color_ptr = &dst_ext;
-                    of_color_name = L"FG_OFCleanScaled";
-                    of_color_fmt = FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
-                    using_clean_of = true;
-                }
-            }
+    if (of_src_w != of_w || of_src_h != of_h) {
+        if (!backend_->BlitExternalImage(*of_color_ptr, of_clean_scaled_tex_, of_color_fmt,
+                                         of_src_w, of_src_h, of_w, of_h, L"FG_OFInputScaled")) {
+            return false;
         }
+        of_color_ptr = &of_clean_scaled_tex_.res;
+        of_color_name = L"FG_OFInputScaled";
     }
 
     const bool of_reset = reset || (using_clean_of != of_prev_used_clean_);
@@ -1369,14 +1300,14 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
         first_of_clean_logged_ = true;
         std::fprintf(stderr,
                      "[FSR3-FG] OpticalFlow using sharp pre-MB Forward target (%ux%u -> %ux%u, "
-                     "scRGB luma); native MB preserved in FI (override: RC_FSR3_FG_OF_PRE_MB=0)\n",
-                     of_clean_tex_[ring].width, of_clean_tex_[ring].height, width, height);
+                     "scRGB luma, half=%d); native MB preserved in FI\n",
+                     of_src_w, of_src_h, of_w, of_h, of_half_enabled ? 1 : 0);
         std::fflush(stderr);
     }
 
     FfxOpticalflowDispatchDescription of_d{};
     of_d.commandList = reinterpret_cast<FfxCommandList>(1);
-    of_d.color = MakeExternalFfxResource(of_color_ptr, of_color_fmt, width, height,
+    of_d.color = MakeExternalFfxResource(of_color_ptr, of_color_fmt, of_w, of_h,
                                          FFX_RESOURCE_USAGE_READ_ONLY, of_color_name);
     of_d.opticalFlowVector = MakeExternalFfxResource(&of_vector_tex_.res, of_vector_tex_.format,
                                                      of_vector_tex_.width, of_vector_tex_.height,
@@ -1398,6 +1329,18 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
         return false;
     }
 
+    // For half-res OF, double integer pixel vectors so FI callbacks can use opticalFlowScale =
+    // 1/displaySize and blockSize = 16 consistently for both GetOpticalFlowSize() and LoadOpticalFlow().
+    ManagedImage* fi_of_vec = &of_vector_tex_;
+    int fi_of_block_size = 8;
+    if (of_half_enabled && of_vector_scaled_tex_.res.image) {
+        if (backend_->DispatchScaleOfVector(of_vector_tex_.res, of_vector_scaled_tex_.res,
+                                            of_vector_tex_.width, of_vector_tex_.height, 2)) {
+            fi_of_vec = &of_vector_scaled_tex_;
+            fi_of_block_size = 16;
+        }
+    }
+
     // 2. Frame Interpolation (uses dilated depth/MV/reconstructed depth from FSR3 upscaler)
     FfxFrameInterpolationDispatchDescription fi_d{};
     fi_d.commandList = reinterpret_cast<FfxCommandList>(1);
@@ -1413,15 +1356,15 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
     fi_d.output = MakeExternalFfxResource(&out_interp, interp_format, width, height,
                                           FFX_RESOURCE_USAGE_UAV, L"FG_InterpolatedOutput");
     fi_d.interpolationRect = {0, 0, static_cast<s32>(width), static_cast<s32>(height)};
-    fi_d.opticalFlowVector = MakeExternalFfxResource(&of_vector_tex_.res, of_vector_tex_.format,
-                                                     of_vector_tex_.width, of_vector_tex_.height,
+    fi_d.opticalFlowVector = MakeExternalFfxResource(&fi_of_vec->res, fi_of_vec->format,
+                                                     fi_of_vec->width, fi_of_vec->height,
                                                      FFX_RESOURCE_USAGE_READ_ONLY, L"FG_OFVector");
     fi_d.opticalFlowSceneChangeDetection = MakeExternalFfxResource(
         &of_scd_tex_.res, of_scd_tex_.format, of_scd_tex_.width, of_scd_tex_.height,
         FFX_RESOURCE_USAGE_READ_ONLY, L"FG_OFSCD");
-    fi_d.opticalFlowBufferSize = {of_vector_tex_.width, of_vector_tex_.height};
+    fi_d.opticalFlowBufferSize = {fi_of_vec->width, fi_of_vec->height};
     fi_d.opticalFlowScale = {1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height)};
-    fi_d.opticalFlowBlockSize = 8;
+    fi_d.opticalFlowBlockSize = fi_of_block_size;
     fi_d.cameraNear = last_fg_inputs_.camera_near;
     fi_d.cameraFar = last_fg_inputs_.camera_far;
     fi_d.cameraFovAngleVertical = last_fg_inputs_.camera_fov_y_rad;

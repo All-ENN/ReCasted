@@ -179,9 +179,9 @@ private:
     bool EnsureContext(u32 max_render_w, u32 max_render_h, u32 max_upscale_w, u32 max_upscale_h,
                        bool allow_fp16);
     void DestroyContext();
-    bool EnsureFgContexts(u32 display_w, u32 display_h, u32 max_render_w, u32 max_render_h,
-                          FfxSurfaceFormat present_format, FfxSurfaceFormat interp_format,
-                          bool is_hdr);
+    bool EnsureFgContexts(u32 display_w, u32 display_h, u32 of_w, u32 of_h, u32 max_render_w,
+                          u32 max_render_h, FfxSurfaceFormat present_format,
+                          FfxSurfaceFormat interp_format, bool is_hdr);
     void DestroyFgContexts();
     void DestroyHudlessRaw();
     void ObserveMbDownsampleHalf(const ComputePassInput& input);
@@ -229,11 +229,14 @@ private:
     bool fg_is_hdr_{false};
     u32 fg_display_w_{0};
     u32 fg_display_h_{0};
+    u32 fg_of_w_{0};
+    u32 fg_of_h_{0};
     u32 fg_max_render_w_{0};
     u32 fg_max_render_h_{0};
     FfxSurfaceFormat fg_present_format_{FFX_SURFACE_FORMAT_UNKNOWN};
     FfxSurfaceFormat fg_interp_format_{FFX_SURFACE_FORMAT_UNKNOWN};
     ManagedImage of_vector_tex_{};
+    ManagedImage of_vector_scaled_tex_{};
     ManagedImage of_scd_tex_{};
     u64 fg_frame_id_{0};
     u64 fg_dispatched_frames_{0};

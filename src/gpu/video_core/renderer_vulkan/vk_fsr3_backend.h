@@ -95,11 +95,21 @@ public:
                                 float max_radius_px, float camera_near, float camera_far,
                                 bool is_hdr, bool is_real_frame);
 
+    /// Scales an R16G16_SINT Optical Flow vector image by integer @p scale into @p dst (for
+    /// half-res OpticalFlow where displaySize/blockSize stays consistent with FI callbacks).
+    bool DispatchScaleOfVector(ExternalImageResource& src_srv, ExternalImageResource& dst_uav,
+                               u32 width, u32 height, s32 scale);
+
     /// Copies @p src into @p dst before in-place post-processing (e.g. Motion Blur) mutates @p src,
     /// then restores @p src to its original layout for the immediately following guest dispatch.
     bool SnapshotExternalImage(ExternalImageResource& src, ManagedImage& dst,
                                FfxSurfaceFormat format, u32 width, u32 height,
                                const wchar_t* name);
+
+    /// Copies (when sizes match) or blits (with linear filter fallback to nearest) @p src into
+    /// @p dst at @p dst_w x @p dst_h, then restores @p src to its original layout.
+    bool BlitExternalImage(ExternalImageResource& src, ManagedImage& dst, FfxSurfaceFormat format,
+                           u32 src_w, u32 src_h, u32 dst_w, u32 dst_h, const wchar_t* name);
 
     /// Waits for GPU idle and releases any remaining backend objects (for clean shutdown).
     void Shutdown();

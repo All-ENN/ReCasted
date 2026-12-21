@@ -21,6 +21,7 @@
 #include "common/logging/log.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/host_shaders/fsr3_of_double_vec_comp.h"
 #include "video_core/host_shaders/fsr3_post_mb_comp.h"
 #include "video_core/host_shaders/fsr3_reactive_luna_comp.h"
 #include "video_core/renderer_vulkan/vk_fsr3_shaders.h"
@@ -296,6 +297,10 @@ struct Backend::Impl {
     vk::PipelineLayout post_mb_pipeline_layout{};
     vk::Pipeline post_mb_pipeline{};
 
+    vk::DescriptorSetLayout of_scale_set_layout{};
+    vk::PipelineLayout of_scale_pipeline_layout{};
+    vk::Pipeline of_scale_pipeline{};
+
     PipelineObject* standalone_rcas_pipeline{};
     u32 default_exposure_slot{0};
     u32 default_uint2_slot{0};
@@ -319,6 +324,7 @@ struct Backend::Impl {
         CreateSamplers();
         CreateReactivePipeline();
         CreatePostMbPipeline();
+        CreateOfScalePipeline();
         CreateDefaultExposure();
         CreateDefaultUint2Texture();
     }
@@ -462,6 +468,48 @@ struct Backend::Impl {
             .layout = post_mb_pipeline_layout,
         };
         post_mb_pipeline = device.createComputePipeline({}, pipe_ci).value;
+        device.destroyShaderModule(mod);
+    }
+
+    void CreateOfScalePipeline() {
+        const auto device = instance.GetDevice();
+        const std::array bindings = {
+            vk::DescriptorSetLayoutBinding{0, vk::DescriptorType::eSampledImage, 1,
+                                           vk::ShaderStageFlagBits::eCompute},
+            vk::DescriptorSetLayoutBinding{1, vk::DescriptorType::eStorageImage, 1,
+                                           vk::ShaderStageFlagBits::eCompute},
+        };
+        const vk::DescriptorSetLayoutCreateInfo set_ci{
+            .flags = vk::DescriptorSetLayoutCreateFlags{},
+            .bindingCount = static_cast<u32>(bindings.size()),
+            .pBindings = bindings.data(),
+        };
+        of_scale_set_layout = device.createDescriptorSetLayout(set_ci).value;
+
+        const vk::PushConstantRange pc_range{
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .offset = 0,
+            .size = sizeof(Shader::PushData),
+        };
+        const vk::PipelineLayoutCreateInfo layout_ci{
+            .setLayoutCount = 1,
+            .pSetLayouts = &of_scale_set_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &pc_range,
+        };
+        of_scale_pipeline_layout = device.createPipelineLayout(layout_ci).value;
+
+        const vk::ShaderModule mod = CompileSPV(FSR3_OF_DOUBLE_VEC_COMP, device);
+        const vk::ComputePipelineCreateInfo pipe_ci{
+            .stage =
+                {
+                    .stage = vk::ShaderStageFlagBits::eCompute,
+                    .module = mod,
+                    .pName = "main",
+                },
+            .layout = of_scale_pipeline_layout,
+        };
+        of_scale_pipeline = device.createComputePipeline({}, pipe_ci).value;
         device.destroyShaderModule(mod);
     }
 
@@ -677,6 +725,21 @@ struct Backend::Impl {
         owned_pipelines.clear();
         standalone_rcas_pipeline = nullptr;
 
+        if (of_scale_pipeline) {
+            device.destroyPipeline(of_scale_pipeline);
+            of_scale_pipeline = nullptr;
+        }
+        if (of_scale_pipeline_layout) {
+            device.destroyPipelineLayout(of_scale_pipeline_layout);
+            of_scale_pipeline_layout = nullptr;
+        }
+        if (of_scale_set_layout) {
+            if (desc_heap) {
+                desc_heap->Forget(of_scale_set_layout);
+            }
+            device.destroyDescriptorSetLayout(of_scale_set_layout);
+            of_scale_set_layout = nullptr;
+        }
         if (post_mb_pipeline) {
             device.destroyPipeline(post_mb_pipeline);
             post_mb_pipeline = nullptr;
@@ -2286,6 +2349,46 @@ bool Backend::DispatchPostMotionBlur(ExternalImageResource& color_inplace,
     return true;
 }
 
+bool Backend::DispatchScaleOfVector(ExternalImageResource& src_srv,
+                                    ExternalImageResource& dst_uav, u32 width, u32 height,
+                                    s32 scale) {
+    if (!impl_->of_scale_pipeline || !src_srv.image || !src_srv.srv_view || !dst_uav.image ||
+        !dst_uav.uav_view || width == 0 || height == 0) {
+        return false;
+    }
+    impl_->scheduler.EndRendering();
+    Impl::TransitionExternal(impl_->scheduler, src_srv, vk::ImageLayout::eShaderReadOnlyOptimal,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderRead);
+    Impl::TransitionExternal(impl_->scheduler, dst_uav, vk::ImageLayout::eGeneral,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderWrite);
+
+    const std::array<vk::DescriptorImageInfo, 2> img_infos = {{
+        {.imageView = src_srv.srv_view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal},
+        {.imageView = dst_uav.uav_view, .imageLayout = vk::ImageLayout::eGeneral},
+    }};
+    const std::array<vk::WriteDescriptorSet, 2> writes = {{
+        {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &img_infos[0]},
+        {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &img_infos[1]},
+    }};
+    struct {
+        s32 size[2];
+        s32 scale;
+        s32 pad;
+    } pc{{static_cast<s32>(width), static_cast<s32>(height)}, scale, 0};
+    const Shader::PushData push_data = [&] {
+        Shader::PushData pd{};
+        static_assert(sizeof(pc) <= sizeof(pd));
+        std::memcpy(reinterpret_cast<u8*>(&pd), &pc, sizeof(pc));
+        return pd;
+    }();
+    impl_->BindAndPushCompute(impl_->of_scale_pipeline, impl_->of_scale_pipeline_layout,
+                              impl_->of_scale_set_layout, SamplerLayout::None, writes, &push_data);
+    impl_->scheduler.Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+    return true;
+}
+
 bool Backend::SnapshotExternalImage(ExternalImageResource& src, ManagedImage& dst,
                                     FfxSurfaceFormat format, u32 width, u32 height,
                                     const wchar_t* name) {
@@ -2337,6 +2440,134 @@ bool Backend::SnapshotExternalImage(ExternalImageResource& src, ManagedImage& ds
     Impl::TransitionExternal(impl_->scheduler, dst.res, vk::ImageLayout::eShaderReadOnlyOptimal,
                              vk::PipelineStageFlagBits2::eComputeShader,
                              vk::AccessFlagBits2::eShaderRead);
+    return true;
+}
+
+bool Backend::BlitExternalImage(ExternalImageResource& src, ManagedImage& dst,
+                                FfxSurfaceFormat format, u32 src_w, u32 src_h, u32 dst_w,
+                                u32 dst_h, const wchar_t* name) {
+    if (!impl_ || !src.image || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) {
+        return false;
+    }
+    if (src_w == dst_w && src_h == dst_h) {
+        return SnapshotExternalImage(src, dst, format, src_w, src_h, name);
+    }
+
+    using FF2 = vk::FormatFeatureFlagBits2;
+    const vk::Format dst_vk_fmt = ToVkFormat(format);
+    if (dst_vk_fmt == vk::Format::eUndefined ||
+        !impl_->instance.IsOptimalFormatSupported(src.vk_format, FF2::eBlitSrc) ||
+        !impl_->instance.IsOptimalFormatSupported(dst_vk_fmt, FF2::eBlitDst)) {
+        return false;
+    }
+    const vk::Filter filter =
+        impl_->instance.IsOptimalFormatSupported(src.vk_format, FF2::eSampledImageFilterLinear)
+            ? vk::Filter::eLinear
+            : vk::Filter::eNearest;
+
+    FfxCreateResourceDescription desc{};
+    desc.heapType = FFX_HEAP_TYPE_DEFAULT;
+    desc.resourceDescription.type = FFX_RESOURCE_TYPE_TEXTURE2D;
+    desc.resourceDescription.format = format;
+    desc.resourceDescription.width = dst_w;
+    desc.resourceDescription.height = dst_h;
+    desc.resourceDescription.depth = 1u;
+    desc.resourceDescription.mipCount = 1u;
+    desc.resourceDescription.usage = FFX_RESOURCE_USAGE_UAV;
+    desc.initialState = FFX_RESOURCE_STATE_COMPUTE_READ;
+    desc.name = name;
+    if (!EnsureManagedImage(dst, desc)) {
+        return false;
+    }
+
+    impl_->scheduler.EndRendering();
+    const vk::ImageLayout restore_layout =
+        (src.layout == vk::ImageLayout::eUndefined ||
+         src.layout == vk::ImageLayout::ePreinitialized)
+            ? vk::ImageLayout::eShaderReadOnlyOptimal
+            : src.layout;
+
+    const vk::ImageSubresourceRange range{src.aspect, 0, 1, 0, 1};
+    const vk::ImageSubresourceRange dst_range{dst.res.aspect, 0, 1, 0, 1};
+    const std::array pre{
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = src.stage != vk::PipelineStageFlagBits2::eNone
+                                ? src.stage
+                                : vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = src.access,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .oldLayout = src.layout,
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = src.image,
+            .subresourceRange = range,
+        },
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = dst.res.stage != vk::PipelineStageFlagBits2::eNone
+                                ? dst.res.stage
+                                : vk::PipelineStageFlagBits2::eTopOfPipe,
+            .srcAccessMask = dst.res.access,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = dst.res.layout,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = dst.res.image,
+            .subresourceRange = dst_range,
+        },
+    };
+    impl_->scheduler.PipelineBarrier2(nullptr, {}, pre);
+
+    const vk::ImageBlit blit_region{
+        .srcSubresource = {src.aspect, 0, 0, 1},
+        .srcOffsets =
+            std::array{vk::Offset3D{0, 0, 0},
+                       vk::Offset3D{static_cast<s32>(src_w), static_cast<s32>(src_h), 1}},
+        .dstSubresource = {dst.res.aspect, 0, 0, 1},
+        .dstOffsets =
+            std::array{vk::Offset3D{0, 0, 0},
+                       vk::Offset3D{static_cast<s32>(dst_w), static_cast<s32>(dst_h), 1}},
+    };
+    impl_->scheduler.CommandBuffer().blitImage(src.image, vk::ImageLayout::eTransferSrcOptimal,
+                                               dst.res.image, vk::ImageLayout::eTransferDstOptimal,
+                                               blit_region, filter);
+
+    const std::array post{
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .newLayout = restore_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = src.image,
+            .subresourceRange = range,
+        },
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = dst.res.image,
+            .subresourceRange = dst_range,
+        },
+    };
+    impl_->scheduler.PipelineBarrier2(nullptr, {}, post);
+    src.layout = restore_layout;
+    src.stage = vk::PipelineStageFlagBits2::eComputeShader;
+    src.access = vk::AccessFlagBits2::eShaderRead;
+    dst.res.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    dst.res.stage = vk::PipelineStageFlagBits2::eComputeShader;
+    dst.res.access = vk::AccessFlagBits2::eShaderRead;
     return true;
 }
 
