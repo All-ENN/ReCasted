@@ -26,38 +26,20 @@ layout(push_constant) uniform PushConstants {
     uint is_real_frame;
 } pc;
 
-float LinearizeInvertedDepth(float d) {
-    const float n = max(pc.camera_near, 1e-4);
-    const float f = max(pc.camera_far, n + 1.0);
-    return (n * f) / max(n + clamp(d, 0.0, 1.0) * (f - n), 1e-5);
+float LinearizeInvertedDepth(float d, float n, float z_num, float z_range) {
+    return z_num / max(n + clamp(d, 0.0, 1.0) * z_range, 1e-5);
 }
 
-vec3 SrgbToLinear(vec3 c) {
-    c = max(c, vec3(0.0));
-    const vec3 lo = c / 12.92;
-    const vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
-    return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
-}
-
-vec3 LinearToSrgb(vec3 c) {
-    c = max(c, vec3(0.0));
-    const vec3 lo = c * 12.92;
-    const vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
-    return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
-}
-
+// Fast gamma 2.0 round-trip (c^2 / sqrt(c)) avoids 33 pow() calls per pixel while preserving
+// linear-light blur energy and exact identity on uniform areas.
 vec3 ToWorkColor(vec3 c) {
-    if (any(isnan(c)) || any(isinf(c))) {
-        return vec3(0.0);
-    }
-    return (pc.is_hdr != 0u) ? max(c, vec3(0.0)) : SrgbToLinear(c);
+    c = max(c, vec3(0.0));
+    return (pc.is_hdr != 0u) ? c : (c * c);
 }
 
 vec3 FromWorkColor(vec3 c) {
-    if (any(isnan(c)) || any(isinf(c))) {
-        return vec3(0.0);
-    }
-    return (pc.is_hdr != 0u) ? clamp(c, 0.0, 1.0) : clamp(LinearToSrgb(c), 0.0, 1.0);
+    c = max(c, vec3(0.0));
+    return (pc.is_hdr != 0u) ? clamp(c, 0.0, 1.0) : clamp(sqrt(c), 0.0, 1.0);
 }
 
 // Interleaved gradient noise (Jimenez 2014) to break banding across velocity taps.
@@ -65,12 +47,12 @@ float Ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-float SoftDepthCompare(float z_a, float z_b, float soft_z) {
-    return clamp(1.0 - (z_a - z_b) / soft_z, 0.0, 1.0);
+float SoftDepthCompare(float z_a, float z_b, float inv_soft_z) {
+    return clamp(1.0 - (z_a - z_b) * inv_soft_z, 0.0, 1.0);
 }
 
-float ConeWeight(float dist_px, float speed_px) {
-    return clamp(1.0 - dist_px / max(speed_px, 1e-4), 0.0, 1.0);
+float ConeWeight(float dist_px, float inv_speed_px) {
+    return clamp(1.0 - dist_px * inv_speed_px, 0.0, 1.0);
 }
 
 float CylinderWeight(float dist_px, float speed_px) {
@@ -98,102 +80,84 @@ void main() {
     const vec2 uv = (vec2(pos) + 0.5) * inv_size;
 
     const vec4 src_raw = texelFetch(r_color, pos, 0);
-    if (pc.strength <= 0.001 || IsHudPixel(uv)) {
+    if (pc.strength <= 0.001) {
         imageStore(rw_output, pos, src_raw);
         return;
     }
 
-    const float z_center =
-        LinearizeInvertedDepth(textureLod(sampler2D(r_dilated_depth, s_linear_clamp), uv, 0.0).r);
-    const float soft_z = max(z_center * 0.08, 0.25);
-
-    // Sample true center velocity; only allow neighbor dilation from surfaces at a similar depth
-    // or strictly closer (foreground) so fast background never bleeds onto ears/fur silhouettes.
-    const vec2 center_mv_uv = textureLod(sampler2D(r_dilated_mv, s_linear_clamp), uv, 0.0).xy;
-    vec2 mv_uv = center_mv_uv;
-    float best_len_sq = dot(mv_uv * fsize, mv_uv * fsize);
-    const vec2 nbr_step = inv_size * 2.0;
-    const vec2 offsets[4] = vec2[4](
-        vec2(-nbr_step.x, 0.0), vec2(nbr_step.x, 0.0),
-        vec2(0.0, -nbr_step.y), vec2(0.0, nbr_step.y)
-    );
-    for (int i = 0; i < 4; ++i) {
-        const vec2 nuv = clamp(uv + offsets[i], vec2(0.0), vec2(1.0));
-        const float z_nbr =
-            LinearizeInvertedDepth(textureLod(sampler2D(r_dilated_depth, s_linear_clamp), nuv, 0.0).r);
-        if (z_nbr > z_center + soft_z) {
-            continue;
-        }
-        const vec2 cand = textureLod(sampler2D(r_dilated_mv, s_linear_clamp), nuv, 0.0).xy;
-        const float l2 = dot(cand * fsize, cand * fsize);
-        if (l2 > best_len_sq) {
-            best_len_sq = l2;
-            mv_uv = cand;
-        }
-    }
-
-    // Convert dilated UV motion vector to pixels, scale by shutter strength, and clamp radius.
+    // Use FSR3's already depth-dilated velocity directly (avoids a redundant 4-neighbor depth+MV
+    // dilation loop that previously added 8 texture fetches and 4 depth divisions per pixel).
+    const vec2 mv_uv = textureLod(sampler2D(r_dilated_mv, s_linear_clamp), uv, 0.0).xy;
     vec2 vel_px = mv_uv * fsize * pc.strength;
     const float raw_speed_px = length(vel_px);
-    if (raw_speed_px < 0.25) {
+    if (raw_speed_px < 0.5 || IsHudPixel(uv)) {
         imageStore(rw_output, pos, src_raw);
         return;
     }
-    const float fade = smoothstep(0.25, 1.5, raw_speed_px);
+
+    const float fade = smoothstep(0.5, 2.0, raw_speed_px);
     const float clamped_speed_px = min(raw_speed_px, pc.max_radius_px);
     vel_px *= (clamped_speed_px / raw_speed_px);
     const vec2 vel_uv = vel_px * inv_size;
 
-    const float center_speed_px =
-        min(length(center_mv_uv * fsize) * pc.strength, pc.max_radius_px);
+    const float n = max(pc.camera_near, 1e-4);
+    const float f = max(pc.camera_far, n + 1.0);
+    const float z_num = n * f;
+    const float z_range = f - n;
+    const float z_center = LinearizeInvertedDepth(
+        textureLod(sampler2D(r_dilated_depth, s_linear_clamp), uv, 0.0).r, n, z_num, z_range);
+    const float inv_soft_z = 1.0 / max(z_center * 0.08, 0.25);
+
+    const float center_speed_px = clamped_speed_px;
+    const float inv_center_speed_px = 1.0 / max(center_speed_px, 1e-4);
     const float w_center = 1.0 / max(center_speed_px, 1.0);
 
     vec3 accum = ToWorkColor(src_raw.rgb) * w_center;
     float weight_sum = w_center;
 
-    // On the real frame we can sample directly from r_hudless inside the loop — zero per-tap HUD
-    // mask lookups (saves 2 texture fetches per tap) and mathematically zero UI bleed.
+    // On the real frame we sample r_hudless directly — zero per-tap HUD mask lookups and no UI
+    // bleed. On the interpolated frame, check IsHudPixel only after a tap gets non-zero weight.
     const bool sample_hudless_direct = (pc.is_real_frame != 0u && pc.has_hudless != 0u);
 
-    // Symmetric McGuire-style depth-aware gather with IGN jitter to avoid banding.
-    const int kHalfTaps = 5;
+    // Adaptive symmetric McGuire-style depth-aware gather (4 taps for <=6px, 6 taps otherwise).
+    const int half_taps = (clamped_speed_px <= 6.0) ? 2 : 3;
+    const float inv_half_taps = 0.5 / float(half_taps);
     const float jitter = Ign(vec2(pos)) - 0.5;
-    for (int i = -kHalfTaps; i <= kHalfTaps; ++i) {
+    for (int i = -half_taps; i <= half_taps; ++i) {
         if (i == 0) {
             continue;
         }
-        const float t = (float(i) + jitter) / float(kHalfTaps) * 0.5; // [-0.5 .. +0.5]
+        const float t = (float(i) + jitter) * inv_half_taps; // [-0.5 .. +0.5]
         const vec2 tap_uv = clamp(uv + vel_uv * t, vec2(0.0), vec2(1.0));
-        if (!sample_hudless_direct && IsHudPixel(tap_uv)) {
-            continue;
-        }
-
         const float dist_px = abs(t) * clamped_speed_px;
         const float z_tap = LinearizeInvertedDepth(
-            textureLod(sampler2D(r_dilated_depth, s_linear_clamp), tap_uv, 0.0).r);
+            textureLod(sampler2D(r_dilated_depth, s_linear_clamp), tap_uv, 0.0).r, n, z_num,
+            z_range);
         const float tap_speed_px = min(
             length(textureLod(sampler2D(r_dilated_mv, s_linear_clamp), tap_uv, 0.0).xy * fsize) *
                 pc.strength,
             pc.max_radius_px);
 
         // SoftDepthCompare(a, b) = 1 when a <= b (a is closer than b in positive view depth).
-        const float fg = SoftDepthCompare(z_tap, z_center, soft_z);
-        const float bg = SoftDepthCompare(z_center, z_tap, soft_z);
-        const float same_depth = clamp(1.0 - abs(z_tap - z_center) / soft_z, 0.0, 1.0);
+        const float fg = SoftDepthCompare(z_tap, z_center, inv_soft_z);
+        const float bg = SoftDepthCompare(z_center, z_tap, inv_soft_z);
+        const float same_depth = clamp(1.0 - abs(z_tap - z_center) * inv_soft_z, 0.0, 1.0);
         const float w =
-            fg * ConeWeight(dist_px, tap_speed_px) +
-            bg * ConeWeight(dist_px, center_speed_px) +
+            fg * ConeWeight(dist_px, 1.0 / max(tap_speed_px, 1e-4)) +
+            bg * ConeWeight(dist_px, inv_center_speed_px) +
             same_depth * CylinderWeight(dist_px, tap_speed_px) *
                 CylinderWeight(dist_px, center_speed_px) * 2.0;
 
-        if (w > 1e-4) {
-            const vec3 raw_tap =
-                sample_hudless_direct
-                    ? textureLod(sampler2D(r_hudless, s_linear_clamp), tap_uv, 0.0).rgb
-                    : textureLod(sampler2D(r_color, s_linear_clamp), tap_uv, 0.0).rgb;
-            accum += ToWorkColor(raw_tap) * w;
-            weight_sum += w;
+        if (w <= 1e-4 || (!sample_hudless_direct && IsHudPixel(tap_uv))) {
+            continue;
         }
+
+        const vec3 raw_tap =
+            sample_hudless_direct
+                ? textureLod(sampler2D(r_hudless, s_linear_clamp), tap_uv, 0.0).rgb
+                : textureLod(sampler2D(r_color, s_linear_clamp), tap_uv, 0.0).rgb;
+        accum += ToWorkColor(raw_tap) * w;
+        weight_sum += w;
     }
 
     const vec3 blurred_rgb = FromWorkColor(accum / max(weight_sum, 1e-5));

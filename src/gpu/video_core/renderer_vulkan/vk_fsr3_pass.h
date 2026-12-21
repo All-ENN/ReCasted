@@ -246,6 +246,7 @@ private:
     bool fg_enabled_{false};
     bool of_prev_used_clean_{false};
     bool first_of_clean_logged_{false};
+    bool first_mb_bypass_logged_{false};
     bool first_post_mb_logged_{false};
     bool first_hudless_logged_{false};
     std::array<VAddr, 8> vo_addrs_{};
