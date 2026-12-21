@@ -169,12 +169,13 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
             fg_config_.debug_view = EmulatorSettings.IsFsr3FgDebugViewEnabled();
             fg_config_.tear_lines = EmulatorSettings.IsFsr3FgTearLinesEnabled();
             fg_pace_enabled_ = EmulatorSettings.IsFsr3FgPaceEnabled();
+            rasterizer->GetFsr3Pass()->SetFrameGenEnabled(true);
             LOG_INFO(Render_Vulkan,
                      "FSR3-FG enabled: pace={}, debug_view={}, tear_lines={}", fg_pace_enabled_,
                      fg_config_.debug_view, fg_config_.tear_lines);
             std::fprintf(stderr,
-                         "[FSR3-FG] Enabled: pace=%d debug=%d tearLines=%d (Phase 1 MVP: no "
-                         "HUD-less)\n",
+                         "[FSR3-FG] Enabled: pace=%d debug=%d tearLines=%d (HUD-less hook: "
+                         "universal VO surface)\n",
                          fg_pace_enabled_ ? 1 : 0, fg_config_.debug_view ? 1 : 0,
                          fg_config_.tear_lines ? 1 : 0);
             std::fflush(stderr);
@@ -252,6 +253,12 @@ Presenter::~Presenter() {
 
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {
+        if (frame.hudless_image_view) {
+            device.destroyImageView(frame.hudless_image_view);
+        }
+        if (frame.hudless_image) {
+            vmaDestroyImage(instance.GetAllocator(), frame.hudless_image, frame.hudless_allocation);
+        }
         if (frame.interp_image_view) {
             device.destroyImageView(frame.interp_image_view);
         }
@@ -345,7 +352,46 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     }
     frame->interp_format = vk::Format::eUndefined;
 
+    if (frame->hudless_image_view) {
+        device.destroyImageView(frame->hudless_image_view);
+        frame->hudless_image_view = nullptr;
+    }
+    if (frame->hudless_image) {
+        vmaDestroyImage(instance.GetAllocator(), frame->hudless_image, frame->hudless_allocation);
+        frame->hudless_image = nullptr;
+        frame->hudless_allocation = nullptr;
+    }
+
     if (fg_config_.enabled) {
+        // Allocate HUD-less post-processed color target matching frame->image format/size.
+        {
+            VkImage raw_hl{};
+            VkImageCreateInfo raw_hl_ci = static_cast<VkImageCreateInfo>(image_info);
+            const VkResult hres = vmaCreateImage(instance.GetAllocator(), &raw_hl_ci, &alloc_info,
+                                                 &raw_hl, &frame->hudless_allocation, nullptr);
+            if (hres == VK_SUCCESS && raw_hl) {
+                frame->hudless_image = vk::Image{raw_hl};
+                SetObjectName(device, frame->hudless_image, "Frame hudless image #{}", frame->id);
+                const vk::ImageViewCreateInfo hv_ci = {
+                    .image = frame->hudless_image,
+                    .viewType = vk::ImageViewType::e2D,
+                    .format = format,
+                    .subresourceRange =
+                        {
+                            .aspectMask = vk::ImageAspectFlagBits::eColor,
+                            .baseMipLevel = 0,
+                            .levelCount = 1,
+                            .baseArrayLayer = 0,
+                            .layerCount = 1,
+                        },
+                };
+                frame->hudless_image_view =
+                    Check<"create frame hudless image view">(device.createImageView(hv_ci));
+            } else {
+                LOG_ERROR(Render_Vulkan, "FSR3-FG failed to allocate hudless image: {}",
+                          static_cast<s32>(hres));
+            }
+        }
         vk::Format interp_fmt = format;
         if (!Fsr3::IsFrameGenStorageFormatSupported(instance, interp_fmt)) {
             if (!is_hdr &&
@@ -501,6 +547,9 @@ Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGro
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
     texture_cache.UpdateImage(image_id);
+    if (fg_config_.enabled && rasterizer && rasterizer->GetFsr3Pass()) {
+        rasterizer->GetFsr3Pass()->RegisterVideoOutAddress(cpu_address);
+    }
 
     Frame* frame = GetRenderFrame();
 
@@ -587,6 +636,49 @@ Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGro
 
         if (present_ffx_fmt != FFX_SURFACE_FORMAT_UNKNOWN &&
             interp_ffx_fmt != FFX_SURFACE_FORMAT_UNKNOWN) {
+            Fsr3::ExternalImageResource ext_hudless{};
+            bool has_hudless = false;
+            Fsr3::HudlessRawView raw_hl{};
+            if (frame->hudless_image && frame->hudless_image_view &&
+                rasterizer->GetFsr3Pass()->AcquireHudlessRawView(cpu_address, view_info.format,
+                                                                 raw_hl)) {
+                const vk::ImageMemoryBarrier2 hl_pre{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                    .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                    .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                    .oldLayout = vk::ImageLayout::eUndefined,
+                    .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = frame->hudless_image,
+                    .subresourceRange = frame_subresources,
+                };
+                cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                    .imageMemoryBarrierCount = 1,
+                    .pImageMemoryBarriers = &hl_pre,
+                });
+                Frame hl_proxy{};
+                hl_proxy.width = frame->width;
+                hl_proxy.height = frame->height;
+                hl_proxy.image = frame->hudless_image;
+                hl_proxy.image_view = frame->hudless_image_view;
+                hl_proxy.is_hdr = frame->is_hdr;
+                pp_pass.Render(cmdbuf, raw_hl.view, {raw_hl.width, raw_hl.height}, hl_proxy, pp);
+
+                ext_hudless = Fsr3::ExternalImageResource{
+                    .image = frame->hudless_image,
+                    .srv_view = frame->hudless_image_view,
+                    .uav_view = {},
+                    .vk_format = present_vk_fmt,
+                    .aspect = vk::ImageAspectFlagBits::eColor,
+                    .layout = vk::ImageLayout::eGeneral,
+                    .stage = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                    .access = vk::AccessFlagBits2::eColorAttachmentWrite,
+                };
+                has_hudless = true;
+            }
+
             Fsr3::ExternalImageResource ext_present{
                 .image = frame->image,
                 .srv_view = frame->image_view,
@@ -609,12 +701,11 @@ Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGro
             };
             float dt_ms = 16.667f;
             const bool fg_ok = rasterizer->GetFsr3Pass()->ExecuteFrameGen(
-                ext_present, present_ffx_fmt, ext_interp, interp_ffx_fmt, frame->width,
-                frame->height, frame->is_hdr, fg_config_, &dt_ms);
+                ext_present, present_ffx_fmt, has_hudless ? &ext_hudless : nullptr, ext_interp,
+                interp_ffx_fmt, frame->width, frame->height, frame->is_hdr, fg_config_, &dt_ms);
 
-            // Restore both images to eGeneral so Present()'s pre_barrier (eGeneral ->
-            // eTransferSrcOptimal) matches their actual Vulkan layout exactly.
-            std::array<vk::ImageMemoryBarrier2, 2> restore{};
+            // Restore used images to eGeneral so Present() and next frame transitions match reality.
+            std::array<vk::ImageMemoryBarrier2, 3> restore{};
             u32 rc = 0;
             if (ext_present.layout != vk::ImageLayout::eGeneral ||
                 ext_present.stage != vk::PipelineStageFlagBits2::eNone) {
@@ -630,6 +721,22 @@ Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGro
                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                     .image = frame->image,
+                    .subresourceRange = frame_subresources,
+                };
+            }
+            if (has_hudless && ext_hudless.layout != vk::ImageLayout::eGeneral) {
+                restore[rc++] = vk::ImageMemoryBarrier2{
+                    .srcStageMask = ext_hudless.stage != vk::PipelineStageFlagBits2::eNone
+                                        ? ext_hudless.stage
+                                        : vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = ext_hudless.access,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                    .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                    .oldLayout = ext_hudless.layout,
+                    .newLayout = vk::ImageLayout::eGeneral,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = frame->hudless_image,
                     .subresourceRange = frame_subresources,
                 };
             }

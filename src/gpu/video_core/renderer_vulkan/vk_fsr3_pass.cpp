@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include <FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_resources.h>
+#include <vk_mem_alloc.h>
 
 #include "common/logging/log.h"
 #include "video_core/amdgpu/resource.h"
@@ -131,7 +132,39 @@ void Fsr3Pass::Shutdown() {
     }
 }
 
+void Fsr3Pass::DestroyHudlessRaw() {
+    const auto device = instance_.GetDevice();
+    const auto allocator = instance_.GetAllocator();
+    for (auto& slot : hudless_raw_) {
+        if (slot.cached_view) {
+            auto v = slot.cached_view;
+            auto img = slot.image;
+            auto alloc = slot.allocation;
+            slot = {};
+            scheduler_.DeferOperation([device, allocator, v, img, alloc]() {
+                if (v) {
+                    device.destroyImageView(v);
+                }
+                if (img && alloc) {
+                    vmaDestroyImage(allocator, static_cast<VkImage>(img), alloc);
+                }
+            });
+        } else if (slot.image && slot.allocation) {
+            auto img = slot.image;
+            auto alloc = slot.allocation;
+            slot = {};
+            scheduler_.DeferOperation([allocator, img, alloc]() {
+                vmaDestroyImage(allocator, static_cast<VkImage>(img), alloc);
+            });
+        } else {
+            slot = {};
+        }
+    }
+    hudless_next_slot_ = 0;
+}
+
 void Fsr3Pass::DestroyFgContexts() {
+    DestroyHudlessRaw();
     if (backend_) {
         backend_->DestroyManagedImage(of_vector_tex_);
         backend_->DestroyManagedImage(of_scd_tex_);
@@ -645,6 +678,7 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
         return false;
     }
     shared_ring_idx_ = ring_idx;
+    ++taa_apply_seq_;
     if (reset) {
         has_pending_fg_reset_ = true;
     }
@@ -845,10 +879,273 @@ bool Fsr3Pass::EnsureFgContexts(u32 display_w, u32 display_h, u32 max_render_w, 
     return true;
 }
 
+bool Fsr3Pass::CaptureHudlessSnapshot(VideoCore::Image& vo_img) {
+    if (!fg_enabled_ || !vo_img.backing) {
+        return false;
+    }
+    const u32 w = vo_img.info.size.width;
+    const u32 h = vo_img.info.size.height;
+    const vk::Format fmt = vo_img.info.pixel_format;
+    const VAddr addr = vo_img.info.guest_address;
+    if (w < 64 || h < 64 || fmt == vk::Format::eUndefined || addr == 0) {
+        return false;
+    }
+
+    // Reuse slot matching guest_address (ping-pong swapchain targets) or overwrite oldest slot.
+    HudlessRawSlot* slot = nullptr;
+    for (auto& s : hudless_raw_) {
+        if (s.guest_addr == addr && s.image) {
+            slot = &s;
+            break;
+        }
+    }
+    if (!slot) {
+        slot = &hudless_raw_[hudless_next_slot_ & 1u];
+        hudless_next_slot_ = (hudless_next_slot_ + 1u) & 1u;
+    }
+
+    const auto device = instance_.GetDevice();
+    const auto allocator = instance_.GetAllocator();
+    if (!slot->image || slot->width != w || slot->height != h || slot->image_fmt != fmt) {
+        if (slot->cached_view || slot->image) {
+            auto old_v = slot->cached_view;
+            auto old_i = slot->image;
+            auto old_a = slot->allocation;
+            scheduler_.DeferOperation([device, allocator, old_v, old_i, old_a]() {
+                if (old_v) {
+                    device.destroyImageView(old_v);
+                }
+                if (old_i && old_a) {
+                    vmaDestroyImage(allocator, static_cast<VkImage>(old_i), old_a);
+                }
+            });
+            slot->cached_view = nullptr;
+            slot->cached_view_fmt = vk::Format::eUndefined;
+            slot->image = nullptr;
+            slot->allocation = nullptr;
+        }
+        const VkImageCreateInfo ci{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = static_cast<VkFormat>(fmt),
+            .extent = {w, h, 1u},
+            .mipLevels = 1u,
+            .arrayLayers = 1u,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        const VmaAllocationCreateInfo alloc_ci{
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        };
+        VkImage raw_img = VK_NULL_HANDLE;
+        VmaAllocation alloc = VK_NULL_HANDLE;
+        const VkResult res =
+            vmaCreateImage(allocator, &ci, &alloc_ci, &raw_img, &alloc, nullptr);
+        if (res != VK_SUCCESS || !raw_img) {
+            LOG_ERROR(Render_Vulkan, "FSR3-FG failed to allocate HUD-less snapshot: {}",
+                      static_cast<s32>(res));
+            return false;
+        }
+        slot->image = vk::Image{raw_img};
+        slot->allocation = alloc;
+        slot->width = w;
+        slot->height = h;
+        slot->image_fmt = fmt;
+        slot->layout = vk::ImageLayout::eUndefined;
+    }
+
+    scheduler_.EndRendering();
+
+    const vk::ImageLayout orig_layout = vo_img.backing->state.layout;
+    const vk::PipelineStageFlags2 orig_stage = vo_img.backing->state.pl_stage;
+    const vk::AccessFlags2 orig_access = vo_img.backing->state.access_mask;
+    const vk::ImageSubresourceRange color_range{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
+
+    const std::array pre_barriers{
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = orig_stage != vk::PipelineStageFlagBits2::eNone
+                                ? orig_stage
+                                : vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = orig_access,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .oldLayout = orig_layout,
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = vo_img.GetImage(),
+            .subresourceRange = color_range,
+        },
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = slot->layout == vk::ImageLayout::eUndefined
+                                ? vk::PipelineStageFlagBits2::eTopOfPipe
+                                : vk::PipelineStageFlagBits2::eFragmentShader,
+            .srcAccessMask = slot->layout == vk::ImageLayout::eUndefined
+                                 ? vk::AccessFlagBits2::eNone
+                                 : vk::AccessFlagBits2::eShaderRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = slot->layout,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = slot->image,
+            .subresourceRange = color_range,
+        },
+    };
+    scheduler_.PipelineBarrier2(nullptr, {}, pre_barriers);
+
+    const vk::ImageCopy region{
+        .srcSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                           .mipLevel = 0,
+                           .baseArrayLayer = 0,
+                           .layerCount = 1},
+        .dstSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                           .mipLevel = 0,
+                           .baseArrayLayer = 0,
+                           .layerCount = 1},
+        .extent = {w, h, 1u},
+    };
+    scheduler_.CopyImage(vo_img.GetImage(), vk::ImageLayout::eTransferSrcOptimal, slot->image,
+                         vk::ImageLayout::eTransferDstOptimal, std::span{&region, 1});
+
+    const vk::ImageLayout restore_layout = orig_layout != vk::ImageLayout::eUndefined
+                                               ? orig_layout
+                                               : vk::ImageLayout::eColorAttachmentOptimal;
+    const std::array post_barriers{
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                             vk::AccessFlagBits2::eColorAttachmentWrite,
+            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .newLayout = restore_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = vo_img.GetImage(),
+            .subresourceRange = color_range,
+        },
+        vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = slot->image,
+            .subresourceRange = color_range,
+        },
+    };
+    scheduler_.PipelineBarrier2(nullptr, {}, post_barriers);
+
+    // Sync guest VideoOut image state so subsequent UI pass transitions match Vulkan reality.
+    vo_img.backing->state.layout = restore_layout;
+    vo_img.backing->state.pl_stage = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+    vo_img.backing->state.access_mask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                        vk::AccessFlagBits2::eColorAttachmentWrite;
+    if (!vo_img.backing->subresource_states.empty()) {
+        vo_img.backing->subresource_states.clear();
+        vo_img.backing->subres_divergent = 0;
+        vo_img.backing->subres_stage_union = {};
+    }
+    vo_img.BumpStateEpoch();
+    VideoCore::Skipcache::Framework::Instance().BumpLayoutGen();
+
+    slot->guest_addr = addr;
+    slot->layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    slot->valid = true;
+
+    if (!first_hudless_logged_) {
+        first_hudless_logged_ = true;
+        std::fprintf(stderr,
+                     "[FSR3-FG] First HUD-less snapshot captured: addr=0x%llx %ux%u fmt=%s\n",
+                     static_cast<unsigned long long>(addr), w, h, vk::to_string(fmt).c_str());
+        std::fflush(stderr);
+    }
+    return true;
+}
+
+bool Fsr3Pass::AcquireHudlessRawView(VAddr guest_addr, vk::Format view_fmt, HudlessRawView& out) {
+    out = {};
+    if (!fg_enabled_ || guest_addr == 0 || view_fmt == vk::Format::eUndefined) {
+        return false;
+    }
+    for (auto& slot : hudless_raw_) {
+        if (!slot.valid || slot.guest_addr != guest_addr || !slot.image) {
+            continue;
+        }
+        if (!slot.cached_view || slot.cached_view_fmt != view_fmt) {
+            const auto device = instance_.GetDevice();
+            if (slot.cached_view) {
+                auto old_v = slot.cached_view;
+                scheduler_.DeferOperation([device, old_v]() {
+                    if (old_v) {
+                        device.destroyImageView(old_v);
+                    }
+                });
+                slot.cached_view = nullptr;
+            }
+            const vk::ImageViewCreateInfo ci{
+                .image = slot.image,
+                .viewType = vk::ImageViewType::e2D,
+                .format = view_fmt,
+                .components =
+                    {
+                        .r = vk::ComponentSwizzle::eIdentity,
+                        .g = vk::ComponentSwizzle::eIdentity,
+                        .b = vk::ComponentSwizzle::eIdentity,
+                        .a = vk::ComponentSwizzle::eOne,
+                    },
+                .subresourceRange =
+                    {
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .baseMipLevel = 0,
+                        .levelCount = 1,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+            };
+            auto [vres, view] = device.createImageView(ci);
+            if (vres != vk::Result::eSuccess || !view) {
+                LOG_ERROR(Render_Vulkan, "FSR3-FG HUD-less createImageView({}) failed: {}",
+                          vk::to_string(view_fmt), vk::to_string(vres));
+                return false;
+            }
+            slot.cached_view = view;
+            slot.cached_view_fmt = view_fmt;
+        }
+        slot.valid = false; // Consume once per flip so stale frames are never reused.
+        out = HudlessRawView{
+            .image = slot.image,
+            .view = slot.cached_view,
+            .view_format = view_fmt,
+            .width = slot.width,
+            .height = slot.height,
+        };
+        return true;
+    }
+    return false;
+}
+
 bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
-                               FfxSurfaceFormat present_format, ExternalImageResource& out_interp,
-                               FfxSurfaceFormat interp_format, u32 width, u32 height, bool is_hdr,
-                               const FgConfig& cfg, float* out_frame_delta_ms) {
+                               FfxSurfaceFormat present_format,
+                               ExternalImageResource* hudless_color,
+                               ExternalImageResource& out_interp, FfxSurfaceFormat interp_format,
+                               u32 width, u32 height, bool is_hdr, const FgConfig& cfg,
+                               float* out_frame_delta_ms) {
     if (!cfg.enabled || !ctx_created_ || !backend_ || !last_fg_inputs_.valid) {
         return false;
     }
@@ -893,11 +1190,17 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
     const float min_luma = 0.0f;
     const float max_luma = is_hdr ? 1000.0f : 1.0f;
 
-    // 1. Optical Flow
+    const bool has_hudless =
+        hudless_color && hudless_color->image && hudless_color->srv_view;
+
+    // 1. Optical Flow (prefer HUD-less source so static UI does not pollute flow vectors).
     FfxOpticalflowDispatchDescription of_d{};
     of_d.commandList = reinterpret_cast<FfxCommandList>(1);
-    of_d.color = MakeExternalFfxResource(&present_color, present_format, width, height,
-                                         FFX_RESOURCE_USAGE_READ_ONLY, L"FG_PresentColor");
+    of_d.color = has_hudless
+                     ? MakeExternalFfxResource(hudless_color, present_format, width, height,
+                                               FFX_RESOURCE_USAGE_READ_ONLY, L"FG_HudlessColor")
+                     : MakeExternalFfxResource(&present_color, present_format, width, height,
+                                               FFX_RESOURCE_USAGE_READ_ONLY, L"FG_PresentColor");
     of_d.opticalFlowVector = MakeExternalFfxResource(&of_vector_tex_.res, of_vector_tex_.format,
                                                      of_vector_tex_.width, of_vector_tex_.height,
                                                      FFX_RESOURCE_USAGE_UAV, L"FG_OFVector");
@@ -923,7 +1226,10 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
     fi_d.currentBackBuffer = MakeExternalFfxResource(
         &present_color, present_format, width, height, FFX_RESOURCE_USAGE_READ_ONLY,
         L"FG_CurrentBackBuffer");
-    fi_d.currentBackBuffer_HUDLess = {}; // Phase 1 MVP: no HUD-less buffer yet
+    fi_d.currentBackBuffer_HUDLess =
+        has_hudless ? MakeExternalFfxResource(hudless_color, present_format, width, height,
+                                              FFX_RESOURCE_USAGE_READ_ONLY, L"FG_HudlessBackBuffer")
+                    : FfxResource{};
     fi_d.output = MakeExternalFfxResource(&out_interp, interp_format, width, height,
                                           FFX_RESOURCE_USAGE_UAV, L"FG_InterpolatedOutput");
     fi_d.interpolationRect = {0, 0, static_cast<s32>(width), static_cast<s32>(height)};
@@ -977,19 +1283,25 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
     if (out_frame_delta_ms) {
         *out_frame_delta_ms = last_fg_inputs_.frame_delta_ms;
     }
+    if (has_hudless) {
+        ++fg_hudless_frames_;
+    }
     ++fg_dispatched_frames_;
     if (!first_fg_logged_) {
         first_fg_logged_ = true;
         std::fprintf(stderr,
                      "[FSR3-FG] First frame interpolated: display=%ux%u render=%ux%u dt=%.2fms "
-                     "reset=%d debug=%d tear=%d\n",
+                     "reset=%d hudless=%d debug=%d tear=%d\n",
                      width, height, last_fg_inputs_.render_w, last_fg_inputs_.render_h,
-                     last_fg_inputs_.frame_delta_ms, reset ? 1 : 0, cfg.debug_view ? 1 : 0,
-                     cfg.tear_lines ? 1 : 0);
+                     last_fg_inputs_.frame_delta_ms, reset ? 1 : 0, has_hudless ? 1 : 0,
+                     cfg.debug_view ? 1 : 0, cfg.tear_lines ? 1 : 0);
         std::fflush(stderr);
     } else if ((fg_dispatched_frames_ % 300ULL) == 0ULL) {
-        std::fprintf(stderr, "[FSR3-FG] Alive: interpFrames=%llu resets=%llu lastDt=%.2fms\n",
+        std::fprintf(stderr,
+                     "[FSR3-FG] Alive: interpFrames=%llu hudlessFrames=%llu resets=%llu "
+                     "lastDt=%.2fms\n",
                      static_cast<unsigned long long>(fg_dispatched_frames_),
+                     static_cast<unsigned long long>(fg_hudless_frames_),
                      static_cast<unsigned long long>(fg_reset_frames_),
                      last_fg_inputs_.frame_delta_ms);
         std::fflush(stderr);

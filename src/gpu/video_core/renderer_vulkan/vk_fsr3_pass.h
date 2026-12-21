@@ -18,6 +18,7 @@
 #include <FidelityFX/host/ffx_opticalflow.h>
 
 namespace VideoCore {
+struct Image;
 class TextureCache;
 }
 
@@ -35,6 +36,7 @@ inline constexpr u64 kHashMbDownsampleHalf = 0x000000002655cbd4ULL;
 inline constexpr u64 kHashTaaApply = 0x000000004595ddd5ULL;
 inline constexpr u64 kHashTaaApplyUpsample = 0x00000000282474e9ULL;
 inline constexpr u64 kHashTaaSharpen = 0x0000000017f7e64aULL;
+inline constexpr u64 kHashTonemapFinal = 0x00000000f71f0962ULL;
 
 enum class ReactiveMode : u8 {
     Luna = 0,
@@ -54,6 +56,14 @@ struct FgConfig {
     bool enabled{false};
     bool debug_view{false};
     bool tear_lines{false};
+};
+
+struct HudlessRawView {
+    vk::Image image{};
+    vk::ImageView view{};
+    vk::Format view_format{vk::Format::eUndefined};
+    u32 width{0};
+    u32 height{0};
 };
 
 struct FgFrameInputs {
@@ -106,11 +116,61 @@ public:
 
     /// Runs FSR 3.1.4 Optical Flow + Frame Interpolation on the finalized backbuffer image
     /// (called on draw_scheduler inside Presenter::PrepareFrameImpl).
+    /// When @p hudless_color is non-null, OF and FI use it as the pre-UI interpolation source while
+    /// keeping @p present_color as the UI-composited backbuffer.
     /// Returns true if @p out_interp now holds a valid interpolated frame.
     bool ExecuteFrameGen(ExternalImageResource& present_color, FfxSurfaceFormat present_format,
-                         ExternalImageResource& out_interp, FfxSurfaceFormat interp_format,
-                         u32 width, u32 height, bool is_hdr, const FgConfig& cfg,
-                         float* out_frame_delta_ms = nullptr);
+                         ExternalImageResource* hudless_color, ExternalImageResource& out_interp,
+                         FfxSurfaceFormat interp_format, u32 width, u32 height, bool is_hdr,
+                         const FgConfig& cfg, float* out_frame_delta_ms = nullptr);
+
+    void SetFrameGenEnabled(bool enabled) noexcept {
+        fg_enabled_ = enabled;
+    }
+
+    [[nodiscard]] bool IsFrameGenEnabled() const noexcept {
+        return fg_enabled_;
+    }
+
+    /// Registers a VideoOut swapchain guest address for universal pre-UI HUD-less capture.
+    void RegisterVideoOutAddress(VAddr guest_addr) noexcept {
+        if (guest_addr == 0) {
+            return;
+        }
+        for (u32 i = 0; i < vo_addr_count_; ++i) {
+            if (vo_addrs_[i] == guest_addr) {
+                return;
+            }
+        }
+        if (vo_addr_count_ < vo_addrs_.size()) {
+            vo_addrs_[vo_addr_count_++] = guest_addr;
+        }
+    }
+
+    [[nodiscard]] bool IsVideoOutAddress(VAddr guest_addr) const noexcept {
+        if (guest_addr == 0) {
+            return false;
+        }
+        for (u32 i = 0; i < vo_addr_count_; ++i) {
+            if (vo_addrs_[i] == guest_addr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Signals start of a new frame's post-process/VO sequence (resets per-frame HUD-less latch).
+    u64 GetTaaApplySeq() const noexcept {
+        return taa_apply_seq_;
+    }
+
+    /// Copies the finalized post-tonemap / pre-UI VideoOut image into a persistent 2-slot ring
+    /// keyed by guest address, restoring @p vo_img back to its original layout/state afterward.
+    bool CaptureHudlessSnapshot(VideoCore::Image& vo_img);
+
+    /// Returns a cached image view (with @p view_fmt and alpha swizzled to One) for the HUD-less
+    /// raw snapshot matching @p guest_addr, if captured for the current frame.
+    bool AcquireHudlessRawView(VAddr guest_addr, vk::Format view_fmt, HudlessRawView& out);
 
     /// Releases GPU resources cleanly before Vulkan device teardown.
     void Shutdown();
@@ -123,6 +183,7 @@ private:
                           FfxSurfaceFormat present_format, FfxSurfaceFormat interp_format,
                           bool is_hdr);
     void DestroyFgContexts();
+    void DestroyHudlessRaw();
     void ObserveMbDownsampleHalf(const ComputePassInput& input);
     bool HandleTaaApply(const ComputePassInput& input, const PassConfig& cfg);
     bool HandleTaaSharpen(const ComputePassInput& input, const PassConfig& cfg);
@@ -173,6 +234,27 @@ private:
     u64 fg_frame_id_{0};
     u64 fg_dispatched_frames_{0};
     u64 fg_reset_frames_{0};
+    u64 fg_hudless_frames_{0};
+    u64 taa_apply_seq_{0};
+    bool fg_enabled_{false};
+    bool first_hudless_logged_{false};
+    std::array<VAddr, 8> vo_addrs_{};
+    u32 vo_addr_count_{0};
+
+    struct HudlessRawSlot {
+        vk::Image image{};
+        VmaAllocation allocation{};
+        vk::ImageView cached_view{};
+        vk::Format cached_view_fmt{vk::Format::eUndefined};
+        vk::Format image_fmt{vk::Format::eUndefined};
+        u32 width{0};
+        u32 height{0};
+        VAddr guest_addr{0};
+        vk::ImageLayout layout{vk::ImageLayout::eUndefined};
+        bool valid{false};
+    };
+    std::array<HudlessRawSlot, 2> hudless_raw_{};
+    u32 hudless_next_slot_{0};
 
     VideoCore::ImageId cached_depth_id_{};
     u64 cached_depth_uid_{0};

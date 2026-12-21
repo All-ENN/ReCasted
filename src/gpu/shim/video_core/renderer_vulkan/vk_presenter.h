@@ -39,6 +39,9 @@ struct Frame {
     vk::Image interp_image{};
     vk::ImageView interp_image_view{};
     vk::Format interp_format{vk::Format::eUndefined};
+    VmaAllocation hudless_allocation{};
+    vk::Image hudless_image{};
+    vk::ImageView hudless_image_view{};
     bool has_interp{false};
     float fg_frame_delta_ms{16.667f};
     vk::Fence present_done;
