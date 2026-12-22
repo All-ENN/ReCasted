@@ -27,19 +27,23 @@ for s in "$ROOT"/libs/libatrac9/*.c; do
 done
 ar rcs "$OUT/libatrac9.a" "$OUT"/atrac9/*.o
 
+OPT_FLAGS="-O2 -march=x86-64-v3 -mprefer-vector-width=128 -fno-strict-aliasing"
+
 cob() { # cob <src> [cflags] — compile C if stale
     local o="$OUT/objs/$(basename "${1%.*}").o"
-    local flags="${2:--O2}"
+    local flags="${2:-$OPT_FLAGS}"
     [[ "$o" -nt "$1" ]] || "$CC" -std=c11 $flags -g -Wall -pthread -no-pie \
         $INCL -I"$ROOT/src" -I"$ROOT/src/runtime" -I"$ROOT/libs/libatrac9" -I"$BB" -c "$1" -o "$o"
 }
 cxxob() { # cxxob <src> — compile C++ if stale
     local o="$OUT/objs/$(basename "${1%.*}").o"
-    [[ "$o" -nt "$1" ]] || "$CXX" -std=c++20 -O2 -g -Wall -pthread -no-pie \
+    [[ "$o" -nt "$1" ]] || "$CXX" -std=c++20 $OPT_FLAGS -g -Wall -pthread -no-pie \
         -I"$ROOT/src" -I"$ROOT/src/runtime" -I"$ROOT/libs" -c "$1" -o "$o"
 }
 
-for s in "$ROOT"/src/loader/probe.c "$ROOT"/src/loader/stub_gpu.c \
+# Keep probe.c at baseline x86-64 so check_cpu() runs cleanly before any v3 instruction.
+cob "$ROOT/src/loader/probe.c" "-O2 -fno-strict-aliasing"
+for s in "$ROOT"/src/loader/stub_gpu.c \
          "$ROOT"/src/runtime/runtime_kernel.c "$ROOT"/src/runtime/runtime_memory.c \
          "$ROOT"/src/runtime/runtime_thread.c "$ROOT"/src/runtime/runtime_mutex.c \
          "$ROOT"/src/runtime/runtime_rwlock.c "$ROOT"/src/runtime/runtime_sema.c \
