@@ -6388,11 +6388,8 @@ void Rasterizer::ObserveFsr3GraphicsStage(const Shader::Info& stage, u32 stage_b
                     (seen_tm.begin() + seen_tm_count) &&
                 seen_tm_count < seen_tm.size()) {
                 seen_tm[seen_tm_count++] = stage.pgm_hash;
-                std::fprintf(stderr,
-                             "[FSR3-FG] VO tonemap pass detected: ps=0x%016llx addr=0x%llx\n",
-                             static_cast<unsigned long long>(stage.pgm_hash),
-                             static_cast<unsigned long long>(rt0_addr));
-                std::fflush(stderr);
+                LOG_DEBUG(Render_Vulkan, "FSR3-FG VO tonemap pass detected: ps={:#018x} addr={:#x}",
+                          stage.pgm_hash, rt0_addr);
             }
         } else if (fg_hudless_tonemap_seen_ && !fg_hudless_captured_ &&
                    rt0_addr == fg_hudless_pending_addr_ &&

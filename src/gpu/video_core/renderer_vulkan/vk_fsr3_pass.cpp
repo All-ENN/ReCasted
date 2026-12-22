@@ -1482,14 +1482,10 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
                      cfg.debug_view ? 1 : 0, cfg.tear_lines ? 1 : 0);
         std::fflush(stderr);
     } else if ((fg_dispatched_frames_ % 300ULL) == 0ULL) {
-        std::fprintf(stderr,
-                     "[FSR3-FG] Alive: interpFrames=%llu hudlessFrames=%llu resets=%llu "
-                     "lastDt=%.2fms\n",
-                     static_cast<unsigned long long>(fg_dispatched_frames_),
-                     static_cast<unsigned long long>(fg_hudless_frames_),
-                     static_cast<unsigned long long>(fg_reset_frames_),
-                     last_fg_inputs_.frame_delta_ms);
-        std::fflush(stderr);
+        LOG_DEBUG(Render_Vulkan,
+                  "FSR3-FG alive: interpFrames={} hudlessFrames={} resets={} lastDt={:.2f}ms",
+                  fg_dispatched_frames_, fg_hudless_frames_, fg_reset_frames_,
+                  last_fg_inputs_.frame_delta_ms);
     }
     return true;
 }
