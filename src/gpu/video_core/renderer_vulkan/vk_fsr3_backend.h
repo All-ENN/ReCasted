@@ -85,11 +85,21 @@ public:
                                 ExternalImageResource& output_uav, u32 width, u32 height,
                                 float sharpness);
 
+    /// Scales an R16G16_SINT Optical Flow vector image by integer @p scale into @p dst (for
+    /// half-res OpticalFlow where displaySize/blockSize stays consistent with FI callbacks).
+    bool DispatchScaleOfVector(ExternalImageResource& src_srv, ExternalImageResource& dst_uav,
+                               u32 width, u32 height, s32 scale);
+
     /// Copies @p src into @p dst before in-place post-processing (e.g. Motion Blur) mutates @p src,
     /// then restores @p src to its original layout for the immediately following guest dispatch.
     bool SnapshotExternalImage(ExternalImageResource& src, ManagedImage& dst,
                                FfxSurfaceFormat format, u32 width, u32 height,
                                const wchar_t* name);
+
+    /// Copies (when sizes match) or blits (with linear filter fallback to nearest) @p src into
+    /// @p dst at @p dst_w x @p dst_h, then restores @p src to its original layout.
+    bool BlitExternalImage(ExternalImageResource& src, ManagedImage& dst, FfxSurfaceFormat format,
+                           u32 src_w, u32 src_h, u32 dst_w, u32 dst_h, const wchar_t* name);
 
     /// Waits for GPU idle and releases any remaining backend objects (for clean shutdown).
     void Shutdown();
@@ -104,6 +114,13 @@ private:
 /// Returns true if the Vulkan physical/logical device supports all features and image formats
 /// required by FSR 3.1.4 + RCAS; optionally populates out_reason on failure.
 [[nodiscard]] bool CheckDeviceSupport(const Instance& instance, std::string* out_reason = nullptr);
+
+/// Returns true if the Vulkan device supports the additional formats required by FSR 3.1.4
+/// Optical Flow and Frame Interpolation (e.g. R16G16_SINT storage images).
+[[nodiscard]] bool CheckFrameGenSupport(const Instance& instance, std::string* out_reason = nullptr);
+
+/// Returns true if @p fmt can be used as a Frame Interpolation output image (optimal tiling).
+[[nodiscard]] bool IsFrameGenStorageFormatSupported(const Instance& instance, vk::Format fmt);
 
 /// Builds an FfxResource wrapping a caller-owned ExternalImageResource.
 [[nodiscard]] FfxResource MakeExternalFfxResource(ExternalImageResource* ext,

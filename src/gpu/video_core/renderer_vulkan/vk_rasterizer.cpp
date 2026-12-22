@@ -2749,14 +2749,19 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         push_data = MakeUserData(CacheRegs());
     }
     const bool fsr3_active = static_cast<bool>(fsr3_pass_);
+    const bool fsr3_fg_active = fsr3_active && fsr3_pass_->IsFrameGenEnabled();
+    const bool check_fg_hudless =
+        fsr3_fg_active && !pipeline->IsCompute() &&
+        (!fg_hudless_captured_ || fsr3_pass_->GetTaaApplySeq() != fg_hudless_taa_seq_);
     for (const auto* stage : pipeline->GetStages()) {
         if (!stage) {
             continue;
         }
         const bool observe_fsr3_gfx =
             fsr3_active && !pipeline->IsCompute() &&
-            (stage->pgm_hash == Fsr3::kHashDepthLinearize ||
-             stage->pgm_hash == Fsr3::kHashGenLinFloatDepth);
+            ((stage->pgm_hash == Fsr3::kHashDepthLinearize ||
+              stage->pgm_hash == Fsr3::kHashGenLinFloatDepth) ||
+             (check_fg_hudless && stage->sw_stage == Shader::SwStage::Fragment));
         const u32 observe_buf_base =
             (observe_fsr3_gfx && active_stage_view_) ? active_stage_view_->stage_buf_base : 0;
         // A stage's buffers and its samplers each collapse into one write; the
@@ -5215,6 +5220,11 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) 
             image = &texture_cache.GetImage(image_id);
         }
         texture_cache.MaybeUpdateImage(image_id, VideoCore::RefreshSite::RT);
+        if (cb == 0 && fg_hudless_pending_addr_ != 0 && !fg_hudless_captured_ &&
+            image->info.guest_address == fg_hudless_pending_addr_) {
+            fg_hudless_pending_id_ = image_id;
+            fg_hudless_pending_uid_ = image->image_uid;
+        }
         if (const u32 samples = key.color_samples[cb]; image->backing_num_samples != samples) {
             runtime.SetBackingSamples(image, samples);
         }
@@ -6342,11 +6352,57 @@ void Rasterizer::ObserveFsr3GraphicsStage(const Shader::Info& stage, u32 stage_b
     if (!fsr3_pass_) {
         return;
     }
-    const VideoCore::ImageId depth_id =
-        (image_bindings.n > 0) ? image_bindings.slots[0].image_id : VideoCore::ImageId{};
-    std::array<u32, 128> cb0_dwords{};
-    const u32 dw = ReadStageRoBufferDwords(stage, stage_buf_base, 0, cb0_dwords);
-    fsr3_pass_->ObserveDepthLinearize(depth_id, std::span{cb0_dwords.data(), dw});
+    if (stage.pgm_hash == Fsr3::kHashDepthLinearize ||
+        stage.pgm_hash == Fsr3::kHashGenLinFloatDepth) {
+        const VideoCore::ImageId depth_id =
+            (image_bindings.n > 0) ? image_bindings.slots[0].image_id : VideoCore::ImageId{};
+        std::array<u32, 128> cb0_dwords{};
+        const u32 dw = ReadStageRoBufferDwords(stage, stage_buf_base, 0, cb0_dwords);
+        fsr3_pass_->ObserveDepthLinearize(depth_id, std::span{cb0_dwords.data(), dw});
+    }
+    if (fsr3_pass_->IsFrameGenEnabled() && stage.sw_stage == Shader::SwStage::Fragment) {
+        const u64 taa_seq = fsr3_pass_->GetTaaApplySeq();
+        if (taa_seq != fg_hudless_taa_seq_) {
+            fg_hudless_taa_seq_ = taa_seq;
+            fg_hudless_tonemap_seen_ = false;
+            fg_hudless_captured_ = false;
+            fg_hudless_pending_addr_ = 0;
+            fg_hudless_pending_id_ = {};
+            fg_hudless_pending_uid_ = 0;
+            fg_hudless_tonemap_hash_ = 0;
+        }
+        const auto& cb0 = CacheRegs().color_buffers[0];
+        const VAddr rt0_addr = cb0.Address();
+        if (!fg_hudless_tonemap_seen_ && fsr3_pass_->IsVideoOutAddress(rt0_addr)) {
+            // First Fragment pass targeting a VideoOut surface after TAA_APPLY is the final
+            // tonemap/composite pass (works across land, underwater, menus, HDR, etc.).
+            fg_hudless_tonemap_seen_ = true;
+            fg_hudless_tonemap_hash_ = stage.pgm_hash;
+            fg_hudless_pending_addr_ = rt0_addr;
+            fg_hudless_pending_id_ = {};
+            fg_hudless_pending_uid_ = 0;
+            fg_hudless_captured_ = false;
+            static std::array<u64, 16> seen_tm{};
+            static u32 seen_tm_count = 0;
+            if (std::find(seen_tm.begin(), seen_tm.begin() + seen_tm_count, stage.pgm_hash) ==
+                    (seen_tm.begin() + seen_tm_count) &&
+                seen_tm_count < seen_tm.size()) {
+                seen_tm[seen_tm_count++] = stage.pgm_hash;
+                LOG_DEBUG(Render_Vulkan, "FSR3-FG VO tonemap pass detected: ps={:#018x} addr={:#x}",
+                          stage.pgm_hash, rt0_addr);
+            }
+        } else if (fg_hudless_tonemap_seen_ && !fg_hudless_captured_ &&
+                   rt0_addr == fg_hudless_pending_addr_ &&
+                   stage.pgm_hash != fg_hudless_tonemap_hash_ && fg_hudless_pending_id_) {
+            auto& vo_img = texture_cache.GetImage(fg_hudless_pending_id_);
+            if (vo_img.image_uid == fg_hudless_pending_uid_ && vo_img.backing) {
+                fsr3_pass_->CaptureHudlessSnapshot(vo_img);
+            }
+            fg_hudless_captured_ = true;
+            fg_hudless_pending_addr_ = 0;
+            fg_hudless_pending_id_ = {};
+        }
+    }
 }
 
 bool Rasterizer::TryExecuteFsr3Compute(const ComputePipeline& pipeline, u32 dim_x, u32 dim_y,

@@ -154,9 +154,12 @@ void LauncherUI::RenderPlayTab() {
     const ActiveResolutionInfo res_info = GetActiveResolutionInfo();
     const int active_fps = GetActiveFpsTarget();
     const bool is_native_render = (res_info.effective_render_w == res_info.effective_output_w && res_info.effective_render_h == res_info.effective_output_h);
+    const bool fg_active = (config_.graphics.fsr3 && config_.graphics.fsr3_fg);
     const std::string aa_str = is_native_render
-        ? (config_.graphics.fsr3 ? "FSR 3.1.4 Native AA" : "Native TAA")
-        : (config_.graphics.fsr3 ? "FSR 3.1.4 Upscaling" : "Engine IGTI Upscaling");
+        ? (config_.graphics.fsr3 ? (fg_active ? "FSR 3.1.4 Native AA + FG" : "FSR 3.1.4 Native AA")
+                                 : "Native TAA")
+        : (config_.graphics.fsr3 ? (fg_active ? "FSR 3.1.4 Upscaling + FG" : "FSR 3.1.4 Upscaling")
+                                 : "Engine IGTI Upscaling");
     std::string fps_str = std::to_string(active_fps) + " FPS";
     if (config_.graphics.fps_limit > 0 && config_.graphics.fps_limit != active_fps) {
         fps_str += " (Cap: " + std::to_string(config_.graphics.fps_limit) + ")";

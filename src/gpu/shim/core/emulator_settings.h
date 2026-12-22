@@ -115,6 +115,11 @@ public:
         return value;
     }
     bool IsFsr3DebugViewEnabled() { static const auto value = Flag("RC_FSR3_DEBUG_VIEW", nullptr, false); return value; }
+    bool IsFsr3FgEnabled() { static const auto value = Flag("RC_FSR3_FG", nullptr, false); return value; }
+    bool IsFsr3FgPaceEnabled() { static const auto value = Flag("RC_FSR3_FG_PACE", nullptr, true); return value; }
+    bool IsFsr3FgDebugViewEnabled() { static const auto value = Flag("RC_FSR3_FG_DEBUG", nullptr, false); return value; }
+    bool IsFsr3FgTearLinesEnabled() { static const auto value = Flag("RC_FSR3_FG_TEAR_LINES", nullptr, false); return value; }
+    bool IsFsr3FgOfHalfEnabled() { static const auto value = Flag("RC_FSR3_FG_OF_HALF", nullptr, false); return value; }
     bool IsHdrAllowed() { static const auto value = Flag("RC_HDR", "BB_HDR", false); return value; }
     bool IsNullGPU() { static const auto value = Flag("RC_NULL_GPU", "BB_NULL_GPU", false); return value; }
     bool IsPatchShaders() { return false; }

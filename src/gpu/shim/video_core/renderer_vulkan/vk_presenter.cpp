@@ -37,6 +37,7 @@
 #include <span>
 #include <sstream>
 #include <system_error>
+#include <thread>
 #include <vector>
 #include <vk_mem_alloc.h>
 
@@ -155,6 +156,32 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     fsr_settings.rcas_attenuation =
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 
+    if (EmulatorSettings.IsFsr3FgEnabled()) {
+        if (!EmulatorSettings.IsFsr3Enabled() || !rasterizer->GetFsr3Pass()) {
+            LOG_WARNING(Render_Vulkan,
+                        "RC_FSR3_FG=1 requires RC_FSR3=1 and a supported GPU; Frame Generation "
+                        "disabled.");
+            std::fprintf(stderr,
+                         "[FSR3-FG] Disabled: RC_FSR3_FG=1 requires RC_FSR3=1 and active FSR3.\n");
+            std::fflush(stderr);
+        } else {
+            fg_config_.enabled = true;
+            fg_config_.debug_view = EmulatorSettings.IsFsr3FgDebugViewEnabled();
+            fg_config_.tear_lines = EmulatorSettings.IsFsr3FgTearLinesEnabled();
+            fg_pace_enabled_ = EmulatorSettings.IsFsr3FgPaceEnabled();
+            rasterizer->GetFsr3Pass()->SetFrameGenEnabled(true);
+            LOG_INFO(Render_Vulkan,
+                     "FSR3-FG enabled: pace={}, debug_view={}, tear_lines={}", fg_pace_enabled_,
+                     fg_config_.debug_view, fg_config_.tear_lines);
+            std::fprintf(stderr,
+                         "[FSR3-FG] Enabled: pace=%d debug=%d tearLines=%d (HUD-less hook: "
+                         "universal VO surface)\n",
+                         fg_pace_enabled_ ? 1 : 0, fg_config_.debug_view ? 1 : 0,
+                         fg_config_.tear_lines ? 1 : 0);
+            std::fflush(stderr);
+        }
+    }
+
     fsr_pass.Create(device, instance.GetAllocator(), num_images);
     pp_pass.Create(device, swapchain.GetSurfaceFormat().format,
                    swapchain.HasHDR() ? Swapchain::SURFACE_FORMAT_HDR.format
@@ -226,6 +253,18 @@ Presenter::~Presenter() {
 
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {
+        if (frame.hudless_image_view) {
+            device.destroyImageView(frame.hudless_image_view);
+        }
+        if (frame.hudless_image) {
+            vmaDestroyImage(instance.GetAllocator(), frame.hudless_image, frame.hudless_allocation);
+        }
+        if (frame.interp_image_view) {
+            device.destroyImageView(frame.interp_image_view);
+        }
+        if (frame.interp_image) {
+            vmaDestroyImage(instance.GetAllocator(), frame.interp_image, frame.interp_allocation);
+        }
         vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyImageView(frame.image_view);
         device.destroyFence(frame.present_done);
@@ -300,6 +339,114 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     frame->height = height;
 
     frame->is_hdr = is_hdr;
+    frame->has_interp = false;
+
+    if (frame->interp_image_view) {
+        device.destroyImageView(frame->interp_image_view);
+        frame->interp_image_view = nullptr;
+    }
+    if (frame->interp_image) {
+        vmaDestroyImage(instance.GetAllocator(), frame->interp_image, frame->interp_allocation);
+        frame->interp_image = nullptr;
+        frame->interp_allocation = nullptr;
+    }
+    frame->interp_format = vk::Format::eUndefined;
+
+    if (frame->hudless_image_view) {
+        device.destroyImageView(frame->hudless_image_view);
+        frame->hudless_image_view = nullptr;
+    }
+    if (frame->hudless_image) {
+        vmaDestroyImage(instance.GetAllocator(), frame->hudless_image, frame->hudless_allocation);
+        frame->hudless_image = nullptr;
+        frame->hudless_allocation = nullptr;
+    }
+
+    if (fg_config_.enabled) {
+        // Allocate HUD-less post-processed color target matching frame->image format/size.
+        {
+            VkImage raw_hl{};
+            VkImageCreateInfo raw_hl_ci = static_cast<VkImageCreateInfo>(image_info);
+            const VkResult hres = vmaCreateImage(instance.GetAllocator(), &raw_hl_ci, &alloc_info,
+                                                 &raw_hl, &frame->hudless_allocation, nullptr);
+            if (hres == VK_SUCCESS && raw_hl) {
+                frame->hudless_image = vk::Image{raw_hl};
+                SetObjectName(device, frame->hudless_image, "Frame hudless image #{}", frame->id);
+                const vk::ImageViewCreateInfo hv_ci = {
+                    .image = frame->hudless_image,
+                    .viewType = vk::ImageViewType::e2D,
+                    .format = format,
+                    .subresourceRange =
+                        {
+                            .aspectMask = vk::ImageAspectFlagBits::eColor,
+                            .baseMipLevel = 0,
+                            .levelCount = 1,
+                            .baseArrayLayer = 0,
+                            .layerCount = 1,
+                        },
+                };
+                frame->hudless_image_view =
+                    Check<"create frame hudless image view">(device.createImageView(hv_ci));
+            } else {
+                LOG_ERROR(Render_Vulkan, "FSR3-FG failed to allocate hudless image: {}",
+                          static_cast<s32>(hres));
+            }
+        }
+        vk::Format interp_fmt = format;
+        if (!Fsr3::IsFrameGenStorageFormatSupported(instance, interp_fmt)) {
+            if (!is_hdr &&
+                Fsr3::IsFrameGenStorageFormatSupported(instance, vk::Format::eR8G8B8A8Unorm)) {
+                interp_fmt = vk::Format::eR8G8B8A8Unorm;
+            } else {
+                LOG_WARNING(Render_Vulkan,
+                            "FSR3-FG: format {} lacks storage image support; skipping interp image",
+                            vk::to_string(interp_fmt));
+                interp_fmt = vk::Format::eUndefined;
+            }
+        }
+        if (interp_fmt != vk::Format::eUndefined) {
+            const vk::ImageCreateInfo interp_ci = {
+                .imageType = vk::ImageType::e2D,
+                .format = interp_fmt,
+                .extent = {width, height, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = vk::SampleCountFlagBits::e1,
+                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                         vk::ImageUsageFlagBits::eTransferSrc |
+                         vk::ImageUsageFlagBits::eTransferDst |
+                         vk::ImageUsageFlagBits::eColorAttachment,
+            };
+            VkImage raw_interp{};
+            VkImageCreateInfo raw_interp_ci = static_cast<VkImageCreateInfo>(interp_ci);
+            const VkResult ires =
+                vmaCreateImage(instance.GetAllocator(), &raw_interp_ci, &alloc_info, &raw_interp,
+                               &frame->interp_allocation, nullptr);
+            if (ires == VK_SUCCESS && raw_interp) {
+                frame->interp_image = vk::Image{raw_interp};
+                SetObjectName(device, frame->interp_image, "Frame interp image #{}", frame->id);
+                const vk::ImageViewCreateInfo iv_ci = {
+                    .image = frame->interp_image,
+                    .viewType = vk::ImageViewType::e2D,
+                    .format = interp_fmt,
+                    .subresourceRange =
+                        {
+                            .aspectMask = vk::ImageAspectFlagBits::eColor,
+                            .baseMipLevel = 0,
+                            .levelCount = 1,
+                            .baseArrayLayer = 0,
+                            .layerCount = 1,
+                        },
+                };
+                frame->interp_image_view =
+                    Check<"create frame interp image view">(device.createImageView(iv_ci));
+                frame->interp_format = interp_fmt;
+            } else {
+                LOG_ERROR(Render_Vulkan, "FSR3-FG failed to allocate interp image: {}",
+                          static_cast<s32>(ires));
+            }
+        }
+    }
 }
 
 Frame* Presenter::PrepareLastFrame() {
@@ -400,6 +547,9 @@ Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGro
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
     texture_cache.UpdateImage(image_id);
+    if (fg_config_.enabled && rasterizer && rasterizer->GetFsr3Pass()) {
+        rasterizer->GetFsr3Pass()->RegisterVideoOutAddress(cpu_address);
+    }
 
     Frame* frame = GetRenderFrame();
 
@@ -461,6 +611,161 @@ Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGro
     pp.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
     pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp);
+
+    frame->has_interp = false;
+    if (fg_config_.enabled && frame->interp_image && frame->interp_image_view &&
+        rasterizer && rasterizer->GetFsr3Pass()) {
+        const auto to_ffx_fmt = [](vk::Format f) -> FfxSurfaceFormat {
+            switch (f) {
+            case vk::Format::eR8G8B8A8Unorm:
+                return FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;
+            case vk::Format::eB8G8R8A8Unorm:
+                return FFX_SURFACE_FORMAT_B8G8R8A8_UNORM;
+            case vk::Format::eA2B10G10R10UnormPack32:
+            case vk::Format::eA2R10G10B10UnormPack32:
+                return FFX_SURFACE_FORMAT_R10G10B10A2_UNORM;
+            default:
+                return FFX_SURFACE_FORMAT_UNKNOWN;
+            }
+        };
+        const vk::Format present_vk_fmt = frame->is_hdr
+                                              ? Swapchain::SURFACE_FORMAT_HDR.format
+                                              : swapchain.GetSDRSurfaceFormat().format;
+        const FfxSurfaceFormat present_ffx_fmt = to_ffx_fmt(present_vk_fmt);
+        const FfxSurfaceFormat interp_ffx_fmt = to_ffx_fmt(frame->interp_format);
+
+        if (present_ffx_fmt != FFX_SURFACE_FORMAT_UNKNOWN &&
+            interp_ffx_fmt != FFX_SURFACE_FORMAT_UNKNOWN) {
+            Fsr3::ExternalImageResource ext_hudless{};
+            bool has_hudless = false;
+            Fsr3::HudlessRawView raw_hl{};
+            if (frame->hudless_image && frame->hudless_image_view &&
+                rasterizer->GetFsr3Pass()->AcquireHudlessRawView(cpu_address, view_info.format,
+                                                                 raw_hl)) {
+                const vk::ImageMemoryBarrier2 hl_pre{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                    .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                    .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                    .oldLayout = vk::ImageLayout::eUndefined,
+                    .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = frame->hudless_image,
+                    .subresourceRange = frame_subresources,
+                };
+                cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                    .imageMemoryBarrierCount = 1,
+                    .pImageMemoryBarriers = &hl_pre,
+                });
+                Frame hl_proxy{};
+                hl_proxy.width = frame->width;
+                hl_proxy.height = frame->height;
+                hl_proxy.image = frame->hudless_image;
+                hl_proxy.image_view = frame->hudless_image_view;
+                hl_proxy.is_hdr = frame->is_hdr;
+                pp_pass.Render(cmdbuf, raw_hl.view, {raw_hl.width, raw_hl.height}, hl_proxy, pp);
+
+                ext_hudless = Fsr3::ExternalImageResource{
+                    .image = frame->hudless_image,
+                    .srv_view = frame->hudless_image_view,
+                    .uav_view = {},
+                    .vk_format = present_vk_fmt,
+                    .aspect = vk::ImageAspectFlagBits::eColor,
+                    .layout = vk::ImageLayout::eGeneral,
+                    .stage = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                    .access = vk::AccessFlagBits2::eColorAttachmentWrite,
+                };
+                has_hudless = true;
+            }
+
+            Fsr3::ExternalImageResource ext_present{
+                .image = frame->image,
+                .srv_view = frame->image_view,
+                .uav_view = {},
+                .vk_format = present_vk_fmt,
+                .aspect = vk::ImageAspectFlagBits::eColor,
+                .layout = vk::ImageLayout::eGeneral,
+                .stage = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .access = vk::AccessFlagBits2::eColorAttachmentWrite,
+            };
+            Fsr3::ExternalImageResource ext_interp{
+                .image = frame->interp_image,
+                .srv_view = frame->interp_image_view,
+                .uav_view = frame->interp_image_view,
+                .vk_format = frame->interp_format,
+                .aspect = vk::ImageAspectFlagBits::eColor,
+                .layout = vk::ImageLayout::eUndefined,
+                .stage = vk::PipelineStageFlagBits2::eNone,
+                .access = vk::AccessFlagBits2::eNone,
+            };
+            float dt_ms = 16.667f;
+            const bool fg_ok = rasterizer->GetFsr3Pass()->ExecuteFrameGen(
+                ext_present, present_ffx_fmt, has_hudless ? &ext_hudless : nullptr, ext_interp,
+                interp_ffx_fmt, frame->width, frame->height, frame->is_hdr, fg_config_, &dt_ms);
+
+            // Restore used images to eGeneral so Present() and next frame transitions match reality.
+            std::array<vk::ImageMemoryBarrier2, 3> restore{};
+            u32 rc = 0;
+            if (ext_present.layout != vk::ImageLayout::eGeneral ||
+                ext_present.stage != vk::PipelineStageFlagBits2::eNone) {
+                restore[rc++] = vk::ImageMemoryBarrier2{
+                    .srcStageMask = ext_present.stage != vk::PipelineStageFlagBits2::eNone
+                                        ? ext_present.stage
+                                        : vk::PipelineStageFlagBits2::eAllCommands,
+                    .srcAccessMask = ext_present.access,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                    .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                    .oldLayout = ext_present.layout,
+                    .newLayout = vk::ImageLayout::eGeneral,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = frame->image,
+                    .subresourceRange = frame_subresources,
+                };
+            }
+            if (has_hudless && ext_hudless.layout != vk::ImageLayout::eGeneral) {
+                restore[rc++] = vk::ImageMemoryBarrier2{
+                    .srcStageMask = ext_hudless.stage != vk::PipelineStageFlagBits2::eNone
+                                        ? ext_hudless.stage
+                                        : vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = ext_hudless.access,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                    .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                    .oldLayout = ext_hudless.layout,
+                    .newLayout = vk::ImageLayout::eGeneral,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = frame->hudless_image,
+                    .subresourceRange = frame_subresources,
+                };
+            }
+            if (fg_ok && ext_interp.layout != vk::ImageLayout::eUndefined) {
+                restore[rc++] = vk::ImageMemoryBarrier2{
+                    .srcStageMask = ext_interp.stage != vk::PipelineStageFlagBits2::eNone
+                                        ? ext_interp.stage
+                                        : vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = ext_interp.access,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                    .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                    .oldLayout = ext_interp.layout,
+                    .newLayout = vk::ImageLayout::eGeneral,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = frame->interp_image,
+                    .subresourceRange = frame_subresources,
+                };
+            }
+            if (rc > 0) {
+                cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                    .imageMemoryBarrierCount = rc,
+                    .pImageMemoryBarriers = restore.data(),
+                });
+            }
+            frame->has_interp = fg_ok;
+            frame->fg_frame_delta_ms = dt_ms;
+        }
+    }
 
     DebugState.game_resolution = {image_size.width, image_size.height};
     DebugState.output_resolution = {frame->width, frame->height};
@@ -569,48 +874,27 @@ void Presenter::WaitRendered(const Frame* frame) {
     }
 }
 
-void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
-    // Free the frame for reuse
-    const auto free_frame = [&] {
-        if (!is_reusing_frame) {
-            last_submit_frame = frame;
-            std::scoped_lock fl{free_mutex};
-            free_queue.push(frame);
-            free_cv.notify_one();
-        }
-    };
-
-    // bbport: nothing to present to while the window is closing or minimised (a 0x0 surface, issue #31).
-    if (!window.IsOpen() || window.GetWidth() == 0 || window.GetHeight() == 0) {
-        free_frame();
-        return;
-    }
-    // Recreate the swapchain if the window was resized.
-    if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
-        swapchain.Recreate(window.GetWidth(), window.GetHeight());
-    }
-
+void Presenter::PresentSingleImage(vk::Image src_image, u32 src_w, u32 src_h, Frame* frame,
+                                   bool is_reusing_frame, bool wait_frame_ready,
+                                   bool signal_present_done) {
     const u64 acq_t0 = Common::FencedRDTSC();
     if (!swapchain.AcquireNextImage()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
         if (!swapchain.AcquireNextImage()) {
             VideoCore::g_perf_stats.pres_acq_ticks.fetch_add(Common::FencedRDTSC() - acq_t0,
                                                              std::memory_order_relaxed);
-            // User resizes the window too fast and GPU can't keep up. Skip this frame.
             LOG_WARNING(Render_Vulkan, "Skipping frame!");
-            free_frame();
+            if (signal_present_done) {
+                // Ensure present_done fence is signaled so GetRenderFrame() never deadlocks.
+                SubmitInfo empty_info{};
+                empty_info.AddSignal(frame->present_done);
+                present_scheduler.Flush(empty_info, Scheduler::FlushReason::Present);
+            }
             return;
         }
     }
     VideoCore::g_perf_stats.pres_acq_ticks.fetch_add(Common::FencedRDTSC() - acq_t0,
                                                      std::memory_order_relaxed);
-
-    // Reset fence for queue submission. Do it here instead of GetRenderFrame() because we may
-    // skip frame because of slow swapchain recreation. If a frame skip occurs, we skip signal
-    // the frame's present fence and future GetRenderFrame() call will hang waiting for this frame.
-    const auto reset_result = instance.GetDevice().resetFences(frame->present_done);
-    ASSERT_MSG(reset_result == vk::Result::eSuccess,
-               "Unexpected error resetting present done fence: {}", vk::to_string(reset_result));
 
     const vk::Image swapchain_image = swapchain.Image();
     auto& scheduler = present_scheduler;
@@ -644,13 +928,14 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                 .subresourceRange = color_range,
             },
             vk::ImageMemoryBarrier{
-                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite |
+                                 vk::AccessFlagBits::eShaderWrite,
                 .dstAccessMask = vk::AccessFlagBits::eTransferRead,
                 .oldLayout = vk::ImageLayout::eGeneral,
                 .newLayout = vk::ImageLayout::eTransferSrcOptimal,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = frame->image,
+                .image = src_image,
                 .subresourceRange = color_range,
             },
         };
@@ -665,9 +950,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         };
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
                                vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
-        cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+        cmdbuf.blitImage(src_image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
                          vk::ImageLayout::eTransferDstOptimal,
-                         MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height),
+                         MakeImageBlitFit(s32(src_w), s32(src_h), s32(extent.width),
+                                          s32(extent.height)),
                          vk::Filter::eLinear);
         // 1. Transition swapchain_image to eColorAttachmentOptimal for ImGui overlay
         const std::array to_color_barriers{
@@ -688,7 +974,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                 .newLayout = vk::ImageLayout::eGeneral,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = frame->image,
+                .image = src_image,
                 .subresourceRange = color_range,
             },
         };
@@ -718,19 +1004,20 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         cmdbuf.endDebugUtilsLabelEXT();
     }
 
-    // Flush vulkan commands.
-
     SubmitInfo info{};
     info.AddWait(swapchain.GetImageAcquiredSemaphore());
-    info.AddWait(frame->ready_semaphore, frame->ready_tick);
+    if (wait_frame_ready) {
+        info.AddWait(frame->ready_semaphore, frame->ready_tick);
+    }
     info.AddSignal(swapchain.GetPresentReadySemaphore());
-    info.AddSignal(frame->present_done);
+    if (signal_present_done) {
+        info.AddSignal(frame->present_done);
+    }
     const u64 sub_t0 = Common::FencedRDTSC();
     scheduler.Flush(info, Scheduler::FlushReason::Present);
     VideoCore::g_perf_stats.pres_submit_ticks.fetch_add(Common::FencedRDTSC() - sub_t0,
                                                         std::memory_order_relaxed);
 
-    // Present to swapchain.
     {
         const u64 lock_t0 = Common::FencedRDTSC();
         std::unique_lock submit_lock{Scheduler::submit_mutex};
@@ -743,6 +1030,107 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         if (!ok) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }
+    }
+}
+
+static void WaitUntilPrecise(std::chrono::steady_clock::time_point deadline) {
+    using namespace std::chrono;
+    constexpr auto kSpinMargin = microseconds(1500);
+    auto now = steady_clock::now();
+    if (now >= deadline) {
+        return;
+    }
+    if (deadline - now > kSpinMargin) {
+        std::this_thread::sleep_until(deadline - kSpinMargin);
+    }
+    while (steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+}
+
+void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
+    // Free the frame for reuse
+    const auto free_frame = [&] {
+        if (!is_reusing_frame) {
+            last_submit_frame = frame;
+            std::scoped_lock fl{free_mutex};
+            free_queue.push(frame);
+            free_cv.notify_one();
+        }
+    };
+
+    // bbport: nothing to present to while the window is closing or minimised (a 0x0 surface, issue #31).
+    if (!window.IsOpen() || window.GetWidth() == 0 || window.GetHeight() == 0) {
+        free_frame();
+        return;
+    }
+    // Recreate the swapchain if the window was resized.
+    if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
+        swapchain.Recreate(window.GetWidth(), window.GetHeight());
+    }
+
+    // Reset present_done once per game frame; signal it only on the final (real) submit.
+    const auto reset_result = instance.GetDevice().resetFences(frame->present_done);
+    ASSERT_MSG(reset_result == vk::Result::eSuccess,
+               "Unexpected error resetting present done fence: {}", vk::to_string(reset_result));
+
+    if (is_game_frame && frame->has_interp && frame->interp_image) {
+        using Clock = std::chrono::steady_clock;
+        constexpr double kMinPeriodUs = 2000.0;   // 500 FPS real cap
+        constexpr double kMaxPeriodUs = 100000.0; // 10 FPS real floor
+        constexpr double kResetGapUs = 150000.0;  // pause / load screen gap
+
+        const auto entry_now = Clock::now();
+        if (fg_pace_enabled_) {
+            if (!fg_pacing_initialized_) {
+                fg_smoothed_period_us_ =
+                    std::clamp(static_cast<double>(frame->fg_frame_delta_ms) * 1000.0,
+                               kMinPeriodUs, kMaxPeriodUs);
+                fg_prev_entry_time_ = entry_now;
+                fg_last_real_present_time_ = entry_now;
+                fg_pacing_initialized_ = true;
+            } else {
+                const double raw_dt_us =
+                    std::chrono::duration<double, std::micro>(entry_now - fg_prev_entry_time_)
+                        .count();
+                fg_prev_entry_time_ = entry_now;
+                if (raw_dt_us > kResetGapUs) {
+                    // Reset anchor after loading screens / pauses to avoid catch-up bursts.
+                    fg_last_real_present_time_ = entry_now;
+                } else if (raw_dt_us >= kMinPeriodUs && raw_dt_us <= kMaxPeriodUs) {
+                    const double rel_diff =
+                        std::fabs(raw_dt_us - fg_smoothed_period_us_) / fg_smoothed_period_us_;
+                    const double alpha = (rel_diff > 0.20) ? 0.25 : 0.08;
+                    fg_smoothed_period_us_ += alpha * (raw_dt_us - fg_smoothed_period_us_);
+                    fg_smoothed_period_us_ =
+                        std::clamp(fg_smoothed_period_us_, kMinPeriodUs, kMaxPeriodUs);
+                }
+            }
+        }
+
+        const auto half_period =
+            std::chrono::microseconds(static_cast<s64>(std::llround(fg_smoothed_period_us_ * 0.5)));
+
+        // 1. Present interpolated midpoint frame first (reuse UI state; wait on frame->ready).
+        const auto interp_start = Clock::now();
+        PresentSingleImage(frame->interp_image, frame->width, frame->height, frame,
+                           /*is_reusing_frame=*/true, /*wait_frame_ready=*/true,
+                           /*signal_present_done=*/false);
+
+        if (fg_pace_enabled_) {
+            // Anchor the real frame to interp_start + half_period so PresentSingleImage(interp)
+            // CPU/submit cost is absorbed instead of inflating the interval (eliminates spikes).
+            WaitUntilPrecise(interp_start + half_period);
+        }
+
+        // 2. Present real game frame and signal present_done fence.
+        PresentSingleImage(frame->image, frame->width, frame->height, frame, is_reusing_frame,
+                           /*wait_frame_ready=*/false, /*signal_present_done=*/true);
+        fg_last_real_present_time_ = Clock::now();
+    } else {
+        fg_pacing_initialized_ = false;
+        PresentSingleImage(frame->image, frame->width, frame->height, frame, is_reusing_frame,
+                           /*wait_frame_ready=*/true, /*signal_present_done=*/true);
     }
 
     free_frame();

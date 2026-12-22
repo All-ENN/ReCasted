@@ -82,6 +82,10 @@ public:
         return cp_async_;
     }
 
+    [[nodiscard]] Fsr3::Fsr3Pass* GetFsr3Pass() const noexcept {
+        return fsr3_pass_.get();
+    }
+
     [[nodiscard]] VideoCore::TextureCache& GetTextureCache() noexcept {
         return texture_cache;
     }
@@ -1015,6 +1019,13 @@ private:
 
     std::unique_ptr<Fsr3::Fsr3Pass> fsr3_pass_;
     Fsr3::PassConfig fsr3_config_{};
+    u64 fg_hudless_taa_seq_{0};
+    u64 fg_hudless_tonemap_hash_{0};
+    VAddr fg_hudless_pending_addr_{0};
+    VideoCore::ImageId fg_hudless_pending_id_{};
+    u64 fg_hudless_pending_uid_{0};
+    bool fg_hudless_tonemap_seen_{false};
+    bool fg_hudless_captured_{false};
 
     std::atomic<u64> occl_frontend_seq_{0};
     std::atomic<u64> occl_flushed_seq_{0};

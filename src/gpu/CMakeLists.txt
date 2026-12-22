@@ -59,6 +59,7 @@ add_host_shader(fs_tri.vert fs_tri_vert)
 add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
 add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
 add_host_shader(fsr3_reactive_luna.comp fsr3_reactive_luna_comp)
+add_host_shader(fsr3_of_double_vec.comp fsr3_of_double_vec_comp)
 add_host_shader(post_process.frag post_process_frag)
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
@@ -119,6 +120,76 @@ foreach(HALF IN ITEMS 0 1)
     add_fsr3_shader(ffx_fsr3upscaler_accumulate_pass.glsl ffx_fsr3_accumulate_${PFX}_lut1_comp FFX_HALF=${HALF} FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE=1)
 endforeach()
 
+set(FFX_OF_SHADER_SRC_DIR ${FFX_SDK_DIR}/src/backends/vk/shaders/opticalflow)
+function(add_of_shader PASS_GLSL SHADER_NAME)
+    set(OUT ${SHADER_DIR}/${SHADER_NAME}.h)
+    string(TOUPPER ${SHADER_NAME} SYMBOL)
+    set(DEFINES ${ARGN})
+    list(TRANSFORM DEFINES PREPEND "-D")
+    add_custom_command(OUTPUT ${OUT}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
+        COMMAND ${GLSLANG_COMPILER} -S comp --target-env vulkan1.3 -Os
+            -o ${OUT} --vn ${SYMBOL}
+            -DFFX_GPU=1 -DFFX_GLSL=1 -DFFX_HALF=0
+            ${DEFINES}
+            -I${FFX_GPU_INC_DIR}
+            -I${FFX_SDK_DIR}/include
+            ${FFX_OF_SHADER_SRC_DIR}/${PASS_GLSL}
+        COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${SHADER_SRC}/AddShaderHeaderInclude.cmake
+        DEPENDS ${FFX_OF_SHADER_SRC_DIR}/${PASS_GLSL} ${FFX_SHADER_DEPS} VERBATIM)
+    set(SHADER_HEADERS ${SHADER_HEADERS} ${OUT} PARENT_SCOPE)
+endfunction()
+
+add_of_shader(ffx_opticalflow_prepare_luma_pass.glsl ffx_of_prepare_luma_sdr_comp FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+add_of_shader(ffx_opticalflow_prepare_luma_pass.glsl ffx_of_prepare_luma_hdr_comp FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1)
+add_of_shader(ffx_opticalflow_compute_luminance_pyramid_pass.glsl ffx_of_compute_luminance_pyramid_comp FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+add_of_shader(ffx_opticalflow_generate_scd_histogram_pass.glsl ffx_of_generate_scd_histogram_comp FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+add_of_shader(ffx_opticalflow_compute_scd_divergence_pass.glsl ffx_of_compute_scd_divergence_comp FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+add_of_shader(ffx_opticalflow_compute_optical_flow_advanced_pass_v5.glsl ffx_of_compute_optical_flow_v5_comp FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+add_of_shader(ffx_opticalflow_filter_optical_flow_pass_v5.glsl ffx_of_filter_optical_flow_v5_comp FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+add_of_shader(ffx_opticalflow_scale_optical_flow_advanced_pass_v5.glsl ffx_of_scale_optical_flow_v5_comp FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+
+set(FFX_FI_SHADER_SRC_DIR ${FFX_SDK_DIR}/src/backends/vk/shaders/frameinterpolation)
+function(add_fi_shader PASS_GLSL SHADER_NAME)
+    set(OUT ${SHADER_DIR}/${SHADER_NAME}.h)
+    string(TOUPPER ${SHADER_NAME} SYMBOL)
+    set(DEFINES ${ARGN})
+    list(TRANSFORM DEFINES PREPEND "-D")
+    add_custom_command(OUTPUT ${OUT}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
+        COMMAND ${GLSLANG_COMPILER} -S comp --target-env vulkan1.3 -Os
+            -o ${OUT} --vn ${SYMBOL}
+            -DFFX_GPU=1 -DFFX_GLSL=1 -DFFX_HALF=0
+            -DFFX_FRAMEINTERPOLATION_OPTION_UPSAMPLE_SAMPLERS_USE_DATA_HALF=0
+            -DFFX_FRAMEINTERPOLATION_OPTION_ACCUMULATE_SAMPLERS_USE_DATA_HALF=0
+            -DFFX_FRAMEINTERPOLATION_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF=1
+            -DFFX_FRAMEINTERPOLATION_OPTION_POSTPROCESSLOCKSTATUS_SAMPLERS_USE_DATA_HALF=0
+            -DFFX_FRAMEINTERPOLATION_OPTION_UPSAMPLE_USE_LANCZOS_TYPE=2
+            -DFFX_FRAMEINTERPOLATION_OPTION_LOW_RES_MOTION_VECTORS=1
+            -DFFX_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS=0
+            -DFFX_FRAMEINTERPOLATION_OPTION_JITTERED_MOTION_VECTORS=0
+            -DFFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=1
+            ${DEFINES}
+            -I${FFX_GPU_INC_DIR}
+            -I${FFX_SDK_DIR}/include
+            ${FFX_FI_SHADER_SRC_DIR}/${PASS_GLSL}
+        COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${SHADER_SRC}/AddShaderHeaderInclude.cmake
+        DEPENDS ${FFX_FI_SHADER_SRC_DIR}/${PASS_GLSL} ${FFX_SHADER_DEPS} VERBATIM)
+    set(SHADER_HEADERS ${SHADER_HEADERS} ${OUT} PARENT_SCOPE)
+endfunction()
+
+add_fi_shader(ffx_frameinterpolation_reconstruct_and_dilate_pass.glsl ffx_fi_reconstruct_and_dilate_comp)
+add_fi_shader(ffx_frameinterpolation_setup_pass.glsl ffx_fi_setup_comp)
+add_fi_shader(ffx_frameinterpolation_reconstruct_previous_depth_pass.glsl ffx_fi_reconstruct_prev_depth_comp)
+add_fi_shader(ffx_frameinterpolation_game_motion_vector_field_pass.glsl ffx_fi_game_mv_field_comp)
+add_fi_shader(ffx_frameinterpolation_optical_flow_vector_field_pass.glsl ffx_fi_of_mv_field_comp)
+add_fi_shader(ffx_frameinterpolation_disocclusion_mask_pass.glsl ffx_fi_disocclusion_mask_comp)
+add_fi_shader(ffx_frameinterpolation_pass.glsl ffx_fi_interpolation_comp)
+add_fi_shader(ffx_frameinterpolation_compute_inpainting_pyramid_pass.glsl ffx_fi_inpainting_pyramid_comp)
+add_fi_shader(ffx_frameinterpolation_inpainting_pass.glsl ffx_fi_inpainting_comp)
+add_fi_shader(ffx_frameinterpolation_compute_game_vector_field_inpainting_pyramid_pass.glsl ffx_fi_game_vf_inpainting_pyramid_comp)
+add_fi_shader(ffx_frameinterpolation_debug_view_pass.glsl ffx_fi_debug_view_comp)
+
 add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS})
 
 file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/video_core/*.cpp)
@@ -174,12 +245,14 @@ endif()
 
 set(FFX_SOURCES
     ${FFX_SDK_DIR}/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp
+    ${FFX_SDK_DIR}/src/components/opticalflow/ffx_opticalflow.cpp
+    ${FFX_SDK_DIR}/src/components/frameinterpolation/ffx_frameinterpolation.cpp
     ${FFX_SDK_DIR}/src/shared/ffx_assert.cpp
     ${FFX_SDK_DIR}/src/shared/ffx_message.cpp
     ${FFX_SDK_DIR}/src/shared/ffx_object_management.cpp
 )
 set_source_files_properties(${FFX_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "-Wno-missing-field-initializers;-Wno-unknown-pragmas;-Wno-unused-variable;-Wno-sign-compare;-Wno-unused-function;-Wno-unused-but-set-variable;-Wno-missing-braces"
+    COMPILE_OPTIONS "-include;cstring;-Wno-missing-field-initializers;-Wno-unknown-pragmas;-Wno-unused-variable;-Wno-sign-compare;-Wno-unused-function;-Wno-unused-but-set-variable;-Wno-missing-braces"
 )
 
 add_library(rcgpu ${RCGPU_KIND}
@@ -208,6 +281,8 @@ target_include_directories(rcgpu PRIVATE
     ${FFX_SDK_DIR}/include
     ${FFX_SDK_DIR}/src/shared
     ${FFX_SDK_DIR}/src/components/fsr3upscaler
+    ${FFX_SDK_DIR}/src/components/opticalflow
+    ${FFX_SDK_DIR}/src/components/frameinterpolation
     ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${SHADER_INCLUDE}
     ${CMAKE_CURRENT_SOURCE_DIR}/externals/gcn/include
