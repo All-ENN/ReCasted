@@ -391,9 +391,10 @@ static ABI int32_t ajm_initialize(int64_t reserved, uint32_t *out) {
     if (!out || reserved) return ERR_INVALID_PARAMETER;
     pthread_mutex_lock(&lock);
     for (uint32_t i=1;i<=MAX_CONTEXTS;++i) if (!contexts[i]) {
-        contexts[i]=calloc(1,sizeof(Context));
+        Context *c=calloc(1,sizeof(Context));
+        if (!c) { pthread_mutex_unlock(&lock); return ERR_OUT_OF_RESOURCES; }
+        contexts[i]=c;
         pthread_mutex_unlock(&lock);
-        if (!contexts[i]) return ERR_OUT_OF_RESOURCES;
         *out=i; puts("Runtime: Ajm context initialized (ATRAC9 via LibAtrac9)");
         return 0;
     }

@@ -188,14 +188,18 @@ static ABI int32_t attr_init(ThreadAttr **out) {
     *out=a; return 0;
 }
 static ABI int32_t attr_destroy(ThreadAttr **slot) {
-    ThreadAttr *a=find_attr(slot);
-    if (!a) return ERR(22);
+    if (!slot) return ERR(22);
     pthread_mutex_lock(&lock);
+    ThreadAttr *target=*slot;
+    if (!target) { pthread_mutex_unlock(&lock); return ERR(22); }
     ThreadAttr **link=&attributes;
-    while (*link!=a) link=&(*link)->next;
+    while (*link && (*link!=target || (*link)->magic!=ATTR_MAGIC)) link=&(*link)->next;
+    ThreadAttr *a=*link;
+    if (!a) { pthread_mutex_unlock(&lock); return ERR(22); }
     *link=a->next; a->magic=0;
+    *slot=NULL;
     pthread_mutex_unlock(&lock);
-    free(a); *slot=NULL; return 0;
+    free(a); return 0;
 }
 static ABI int32_t attr_get(void *thread,ThreadAttr **out) {
     ThreadAttr *a=find_attr(out);

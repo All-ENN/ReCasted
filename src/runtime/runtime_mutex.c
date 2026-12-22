@@ -110,10 +110,24 @@ static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
-    if (!mutex || (uintptr_t)*mutex == THR_MUTEX_DESTROYED) return orbis_error(EINVAL);
-    if ((uintptr_t)*mutex < 2) return 0;
-    int e = pthread_mutex_destroy(&(*mutex)->native);
-    if (!e) { free(*mutex); *mutex = (GuestMutex *)THR_MUTEX_DESTROYED; }
+    if (!mutex) return orbis_error(EINVAL);
+    pthread_mutex_lock(&static_init);
+    uintptr_t value = (uintptr_t)*mutex;
+    if (value == THR_MUTEX_DESTROYED) {
+        pthread_mutex_unlock(&static_init);
+        return orbis_error(EINVAL);
+    }
+    if (value < 2) {
+        pthread_mutex_unlock(&static_init);
+        return 0;
+    }
+    GuestMutex *target = *mutex;
+    int e = pthread_mutex_destroy(&target->native);
+    if (!e) {
+        __atomic_store_n(mutex, (GuestMutex *)THR_MUTEX_DESTROYED, __ATOMIC_RELEASE);
+        free(target);
+    }
+    pthread_mutex_unlock(&static_init);
     return orbis_error(e);
 }
 static int deadline_after(struct timespec *end, uint64_t usec) {
@@ -161,9 +175,18 @@ static int32_t ensure_cond(GuestCond **cond) {
 }
 static ABI int32_t cond_destroy(GuestCond **cond) {
     if (!cond) return orbis_error(EINVAL);
-    if ((uintptr_t)*cond < 2) return 0;
-    int e = pthread_cond_destroy(&(*cond)->native);
-    if (!e) { free(*cond); *cond = NULL; }
+    pthread_mutex_lock(&static_init);
+    if ((uintptr_t)*cond < 2) {
+        pthread_mutex_unlock(&static_init);
+        return 0;
+    }
+    GuestCond *target = *cond;
+    int e = pthread_cond_destroy(&target->native);
+    if (!e) {
+        __atomic_store_n(cond, NULL, __ATOMIC_RELEASE);
+        free(target);
+    }
+    pthread_mutex_unlock(&static_init);
     return orbis_error(e);
 }
 static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {

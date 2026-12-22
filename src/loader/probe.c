@@ -69,10 +69,10 @@ static void fail(const char *message) {
     exit(1);
 }
 
-/* The game's code was compiled for the PS4's CPU (AMD Jaguar) and runs as it is: AVX, BMI1
- * (andn/bextr/blsr/tzcnt), MOVBE, LZCNT and POPCNT, thousands of each in eboot.bin. A CPU without
- * them stops at the first one with SIGILL (exit code 132, issue #26), and lzcnt/tzcnt even run as
- * bsr/bsf there, with other results. Said before the game starts; BB_SKIP_CPU_CHECK=1 skips it. */
+/* The game's code (AMD Jaguar) uses AVX, BMI1 (andn/bextr/blsr/tzcnt), MOVBE, LZCNT and POPCNT,
+ * and host builds also use x86-64-v3 features (AVX2/FMA in libatrac9 & runtime_ajm.c, and
+ * -march=x86-64-v3 on Windows). A CPU without them stops with SIGILL (and lzcnt/tzcnt even run as
+ * bsr/bsf with other results). Checked before the game starts; RC_SKIP_CPU_CHECK=1 skips it. */
 static void check_cpu(void) {
     const char *skip = getenv("RC_SKIP_CPU_CHECK");
     if (!skip) skip = getenv("BB_SKIP_CPU_CHECK");
@@ -88,11 +88,13 @@ static void check_cpu(void) {
         avx = (lo & 6) == 6; /* the OS saves SSE and AVX state */
     }
     const struct { int present; const char *name; } features[] = {
-        {avx, "AVX"}, {(leaf7_b & bit_BMI) != 0, "BMI1"}, {(leaf1_c & bit_MOVBE) != 0, "MOVBE"},
-        {(ext1_c & bit_LZCNT) != 0, "LZCNT"}, {(leaf1_c & bit_POPCNT) != 0, "POPCNT"},
-        {(leaf1_c & bit_SSE4_2) != 0, "SSE4.2"},
+        {avx, "AVX"}, {avx && (leaf7_b & bit_AVX2) != 0, "AVX2"},
+        {(leaf7_b & bit_BMI) != 0, "BMI1"}, {(leaf7_b & bit_BMI2) != 0, "BMI2"},
+        {avx && (leaf1_c & bit_FMA) != 0, "FMA"}, {avx && (leaf1_c & bit_F16C) != 0, "F16C"},
+        {(leaf1_c & bit_MOVBE) != 0, "MOVBE"}, {(ext1_c & bit_LZCNT) != 0, "LZCNT"},
+        {(leaf1_c & bit_POPCNT) != 0, "POPCNT"}, {(leaf1_c & bit_SSE4_2) != 0, "SSE4.2"},
     };
-    char missing[64] = "";
+    char missing[128] = "";
     for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
         if (features[i].present) continue;
         if (missing[0]) strcat(missing, ", ");
@@ -100,9 +102,9 @@ static void check_cpu(void) {
     }
     if (!missing[0]) return;
     fprintf(stderr,
-            "ERROR: this CPU lacks %s. Bloodborne's code was compiled for the PS4's CPU and uses "
-            "these instructions directly: it needs an Intel Haswell (4th generation Core, 2013) or "
-            "newer, or an AMD Ryzen. BB_SKIP_CPU_CHECK=1 starts anyway.\n", missing);
+            "ERROR: this CPU lacks %s. Ratchet & Clank's code and host optimizations require "
+            "x86-64-v3 (Intel Haswell / 4th gen Core, 2013 or newer, or AMD Ryzen / Excavator+). "
+            "RC_SKIP_CPU_CHECK=1 starts anyway.\n", missing);
     exit(1);
 }
 static uint64_t read64(FILE *f) {
@@ -182,12 +184,6 @@ static void protect(void *p, size_t size, unsigned flags) {
     if (mprotect(p, size, mode)) fail("mprotect failed");
 #endif
 }
-/* rcps4: run init-array entries from rcps4-link.json (sibling of the boot file).
- * Sony's newer libcs do real work there (e.g. the SceLibcHeap singleton setup);
- * Bloodborne-era modules have empty arrays, so this is a no-op for them.
- * Entries arrive relocated (absolute runtime addresses); a straggler that
- * missed relocation reads as a tiny module offset (< 256 MiB, never a mapped
- * address). Modules and meta entries share link order. */
 /* rcps4: init arrays from rcps4-link.json (sibling of the boot file).
  * Sony's newer libcs do real work there (e.g. the SceLibcHeap singleton setup);
  * Bloodborne-era modules have empty arrays, so this is a no-op for them.
@@ -650,34 +646,6 @@ static uint64_t patch_tcb_loads(const Segment *segments, uint64_t count) {
 #else
 static void fault(int sig, siginfo_t *info, void *context) {
     /* GPU page tracking (write-protected guest pages) is resolved first. */
-    /* GPU page tracking (write-protected guest pages) is resolved first. */
-    /* rcps4: trace CPU writes into the write-trapped job-progress arena
-     * (0x1105d4a000, observed r--s while main waits a -1.0 slot there). A
-     * write fault inside this range IS a producer attempt: log its RIP.
-     * Silence here during a hang = producers never write (dispatch side).
-     * Env-gated (RC_TRACE_TRAPWR=1), capped. Local-only, revertible. */
-    { static int trapwr_on = -1; static unsigned trapwr_n = 0;
-      if (trapwr_on < 0) {
-          const char *e = getenv("RC_TRACE_TRAPWR");
-          trapwr_on = e && e[0] == '1';
-      }
-      uintptr_t fa_ = (uintptr_t)info->si_addr;
-      if (trapwr_on > 0 && sig == SIGSEGV && fa_ >= 0x1105d4000ull &&
-          fa_ < 0x1105e0000ull && trapwr_n++ < 5000) {
-          ucontext_t *fuc = context;
-          uintptr_t frip = (uintptr_t)fuc->uc_mcontext.gregs[REG_RIP];
-          char msg[160]; int n_;
-          if (frip - (uintptr_t)image < 0x10000000)
-              n_ = snprintf(msg, sizeof(msg),
-                            "RC trapwr fault addr=%p from guest 0x%lx\n",
-                            (void*)fa_, (unsigned long)(frip - (uintptr_t)image));
-          else
-              n_ = snprintf(msg, sizeof(msg),
-                            "RC trapwr fault addr=%p from host %p\n",
-                            (void*)fa_, (void*)frip);
-          { ssize_t w_ = write(2, msg, (size_t)n_); (void)w_; }
-      }
-    }
     if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) return;
     /* A speculative guest memory read (runtime_memory.c) failed: resume its recovery point. */
     if ((sig == SIGSEGV || sig == SIGBUS) && runtime_fault_recover &&
@@ -1123,10 +1091,6 @@ int main(int argc, char **argv) {
         BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
-        /* rcps4: re-fill Vulkan EXT dispatch (boot-time init stores NULLs on
-         * some drivers; the first recorded draw would crash, see SPEC). */
-        extern void rcps4_refill_dispatch();
-        rcps4_refill_dispatch();
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());
     }
     unsigned char *traps = allocate(round_page((import_count + 1) * 32));

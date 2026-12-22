@@ -428,7 +428,6 @@ static void convert_virtual_stat(size_t size,GuestStat *g) {
 }
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open(const char *guest,int flags,int mode) {
-    runtime_quit_on_open(guest);
     pthread_mutex_lock(&lock);
     const VirtualFile *vf=find_virtual_file(guest);
     if (vf) {

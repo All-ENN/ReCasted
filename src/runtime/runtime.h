@@ -24,7 +24,6 @@ void runtime_set_fault_recover(sigjmp_buf *buf);
 sigjmp_buf *runtime_get_fault_recover(void);
 /* Quit to Desktop (runtime_services.c, scripts/quit_menu.py): a file the game opens, and the end
  * of a save. */
-void runtime_quit_on_open(const char *guest);
 void runtime_quit_on_save_done(void);
 void runtime_exit_to_desktop(void);
 int runtime_savedata_mounted(void);
