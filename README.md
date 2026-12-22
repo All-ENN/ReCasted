@@ -46,7 +46,7 @@ By bridging Sony Orbis OS system calls and the Liverpool GNM graphics pipeline d
 ## How to Run
 
 ### Requirements
-- 64-bit Windows 10 (1903+) or Windows 11 / 64-bit Linux.
+- 64-bit Windows 10 (1903+) or Windows 11 / 64-bit Linux / [![macOS (proof of concept)](https://img.shields.io/badge/macOS-proof%20of%20concept-informational?style=flat-square&logo=apple&logoColor=white)](https://gitlab.com/pederadoT/ReCasted) *(unofficial community fork)*.
 - An **x86-64-v3** CPU (`AVX2`, `BMI1/2`, `FMA`, `F16C`, `MOVBE`, `LZCNT`, `POPCNT`, `SSE4.2` — Intel Haswell / 4th gen Core or newer, AMD Ryzen / Excavator+).
 - A Vulkan 1.3 capable GPU with up-to-date drivers.
 - A legally obtained dump of *Ratchet & Clank (PS4)* (**CUSA01073**, **CUSA01047**, **CUSA01928**, or **CUSA02020**, v1.09).
@@ -125,6 +125,10 @@ bash src/tools/rc_prepare/build.sh windows
 # 4. Compile the Windows GUI launcher
 bash src/launcher/build_win.sh
 ```
+
+## Community Ports
+
+- **macOS (Proof of Concept, Unofficial Fork):** [pederadoT/ReCasted](https://gitlab.com/pederadoT/ReCasted) — a community-maintained macOS fork of ReCasted. *(Maintained independently; please report macOS-specific issues directly on that fork's repository.)*
 
 ## Special Thanks & Acknowledgements
 
