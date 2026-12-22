@@ -710,8 +710,8 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
         // When half-res OF is enabled, downsample directly here to skip an extra 1080p copy pass.
         ExternalImageResource& clean_src = use_pre_mb ? pre_mb_color_tex_.res : ext_color;
         if (clean_src.image && clean_src.srv_view) {
-            const u32 src_w = color_img->info.size.width;
-            const u32 src_h = color_img->info.size.height;
+            const u32 src_w = clamped_render_w;
+            const u32 src_h = clamped_render_h;
             const bool of_half = IsOfHalfEnabled();
             const u32 dst_w = of_half ? std::max((clamped_upscale_w + 1u) / 2u, 64u) : src_w;
             const u32 dst_h = of_half ? std::max((clamped_upscale_h + 1u) / 2u, 64u) : src_h;

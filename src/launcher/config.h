@@ -54,6 +54,8 @@ struct GraphicsConfig {
     std::string present_mode = "Mailbox";      // RC_PRESENT_MODE ("Mailbox", "Fifo", or "Immediate")
     bool fsr3 = false;                         // RC_FSR3=1/0 (FidelityFX FSR 3.1.4 + RCAS)
     int fsr3_sharpness = 50;                   // RC_FSR3_SHARPNESS (0..100, default 50)
+    bool fsr3_fg = false;                      // RC_FSR3_FG=1/0 (FSR 3.1.4 Frame Generation, requires fsr3)
+    bool fsr3_fg_of_half = false;              // RC_FSR3_FG_OF_HALF=1/0 (half-res Optical Flow for iGPU/Deck)
     bool vk_backend = false;                   // RC_VK_BACKEND=1 (async VkBackend command worker thread)
     bool cp_async = false;                     // RC_CP_ASYNC=1 (async CP-Cache worker thread)
     bool precompile_shaders = true;            // RC_PRECOMPILE=1/0 (startup shader & pipeline precompile)

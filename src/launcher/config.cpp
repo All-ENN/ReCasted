@@ -155,6 +155,8 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.cap_texture_streaming = false;
         graphics.use_binary_patches = true;
         graphics.fsr3 = false;
+        graphics.fsr3_fg = false;
+        graphics.fsr3_fg_of_half = false;
         graphics.unlock_alloc_limits = true;
         graphics.direct_memory_gb = 8;
     } else if (name == "1440p_60") {
@@ -176,6 +178,8 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.cap_texture_streaming = false;
         graphics.use_binary_patches = true;
         graphics.fsr3 = false;
+        graphics.fsr3_fg = false;
+        graphics.fsr3_fg_of_half = false;
         graphics.unlock_alloc_limits = true;
         graphics.direct_memory_gb = 8;
     } else if (name == "1080p_60" || name == "p1080_60" || name == "1080p_30" || name == "vanilla") {
@@ -197,6 +201,8 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.cap_texture_streaming = false;
         graphics.use_binary_patches = true;
         graphics.fsr3 = false;
+        graphics.fsr3_fg = false;
+        graphics.fsr3_fg_of_half = false;
         graphics.unlock_alloc_limits = false;
         graphics.direct_memory_gb = 5;
     } else if (name == "deck_800p" || name == "deck_720" || name == "deck_30") {
@@ -220,6 +226,8 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.cap_texture_streaming = false;
         graphics.use_binary_patches = true;
         graphics.fsr3 = false;
+        graphics.fsr3_fg = false;
+        graphics.fsr3_fg_of_half = false;
         graphics.unlock_alloc_limits = true;
         graphics.direct_memory_gb = 8;
     }
@@ -241,7 +249,8 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
-        !graphics.fsr3) {
+        !graphics.fsr3 &&
+        !graphics.fsr3_fg) {
         return "4k_pro_60";
     }
 
@@ -254,7 +263,8 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
-        !graphics.fsr3) {
+        !graphics.fsr3 &&
+        !graphics.fsr3_fg) {
         return "1440p_60";
     }
 
@@ -267,7 +277,8 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
-        !graphics.fsr3) {
+        !graphics.fsr3 &&
+        !graphics.fsr3_fg) {
         return "1080p_60";
     }
 
@@ -280,7 +291,8 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         !graphics.force_60fps &&
         !graphics.motion_blur &&
         graphics.disable_bloom &&
-        !graphics.fsr3) {
+        !graphics.fsr3 &&
+        !graphics.fsr3_fg) {
         return "deck_800p";
     }
 
@@ -338,6 +350,13 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("fsr3")) cfg.graphics.fsr3 = g["fsr3"].get<bool>();
             if (g.contains("fsr3_sharpness")) {
                 cfg.graphics.fsr3_sharpness = std::clamp(g["fsr3_sharpness"].get<int>(), 0, 100);
+            }
+            if (g.contains("fsr3_fg")) cfg.graphics.fsr3_fg = g["fsr3_fg"].get<bool>();
+            if (g.contains("fsr3_fg_of_half")) {
+                cfg.graphics.fsr3_fg_of_half = g["fsr3_fg_of_half"].get<bool>();
+            }
+            if (!cfg.graphics.fsr3) {
+                cfg.graphics.fsr3_fg = false;
             }
             if (g.contains("vk_backend")) cfg.graphics.vk_backend = g["vk_backend"].get<bool>();
             if (g.contains("cp_async")) cfg.graphics.cp_async = g["cp_async"].get<bool>();
@@ -488,6 +507,8 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"present_mode", graphics.present_mode},
             {"fsr3", graphics.fsr3},
             {"fsr3_sharpness", graphics.fsr3_sharpness},
+            {"fsr3_fg", graphics.fsr3_fg},
+            {"fsr3_fg_of_half", graphics.fsr3_fg_of_half},
             {"vk_backend", graphics.vk_backend},
             {"cp_async", graphics.cp_async},
             {"precompile_shaders", graphics.precompile_shaders},

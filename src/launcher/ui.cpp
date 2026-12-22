@@ -120,7 +120,9 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
         "[" + t + "] Profile: " + preset_desc +
         " | Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +
         " -> Output " + std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
-        (config_.graphics.fsr3 ? " (FSR 3.1.4)" : "") +
+        (config_.graphics.fsr3
+             ? (config_.graphics.fsr3_fg ? " (FSR 3.1.4 + FG)" : " (FSR 3.1.4)")
+             : "") +
         " | Memory: " + std::to_string(config_.graphics.direct_memory_gb) + " GiB (Auto)."
     );
     if (res.patch_fallback) {
@@ -567,7 +569,9 @@ void LauncherUI::RenderHeader(float width, float height) {
     const int active_fps = GetActiveFpsTarget();
     std::string status_txt = std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
                              "  |  " + std::to_string(active_fps) + " FPS" +
-                             (config_.graphics.fsr3 ? "  |  FSR 3.1" : "");
+                             (config_.graphics.fsr3
+                                  ? (config_.graphics.fsr3_fg ? "  |  FSR 3.1 + FG" : "  |  FSR 3.1")
+                                  : "");
     if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
     ImVec2 st_sz = ImGui::CalcTextSize(status_txt.c_str());
     float pill_pad_x = 12.0f * scale_;
@@ -762,7 +766,7 @@ bool LauncherUI::LaunchGame() {
         const ActiveResolutionInfo res = GetActiveResolutionInfo();
         const bool is_native_render = (res.effective_render_w == res.effective_output_w && res.effective_render_h == res.effective_output_h);
         const char* aa_tag = config_.graphics.fsr3
-            ? " [FSR 3.1.4]"
+            ? (config_.graphics.fsr3_fg ? " [FSR 3.1.4 + FG]" : " [FSR 3.1.4]")
             : (is_native_render ? " [Native TAA]" : " [Engine IGTI]");
         process_manager_.AppendLog(
             "[" + t + "] [Display] Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +

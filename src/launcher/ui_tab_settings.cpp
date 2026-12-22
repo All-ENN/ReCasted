@@ -241,6 +241,9 @@ void LauncherUI::RenderSettingsTab() {
             "FidelityFX FSR 3.1.4",
             "Sharpens native image or upscales lower render resolutions cleanly.",
             "##Fsr3Enable", &config_.graphics.fsr3, nullptr, &changed);
+        if (!config_.graphics.fsr3 && config_.graphics.fsr3_fg) {
+            config_.graphics.fsr3_fg = false;
+        }
 
         // --- ROW 3: FSR Sharpness & Fullscreen ---
         ImGui::TableNextRow(0, 0.0f);
@@ -330,9 +333,12 @@ void LauncherUI::RenderSettingsTab() {
         }
 
         const bool is_native = (res.effective_render_w == res.effective_output_w && res.effective_render_h == res.effective_output_h);
+        const bool fg_active = (config_.graphics.fsr3 && config_.graphics.fsr3_fg);
         const char* pipeline_mode = is_native
-            ? (config_.graphics.fsr3 ? "FSR 3.1.4 Native AA" : "Native TAA")
-            : (config_.graphics.fsr3 ? "FSR 3.1.4 Upscaling" : "Engine IGTI Upscaling");
+            ? (config_.graphics.fsr3 ? (fg_active ? "FSR 3.1.4 Native AA + FG" : "FSR 3.1.4 Native AA")
+                                     : "Native TAA")
+            : (config_.graphics.fsr3 ? (fg_active ? "FSR 3.1.4 Upscaling + FG" : "FSR 3.1.4 Upscaling")
+                                     : "Engine IGTI Upscaling");
 
         const std::string callout_title =
             "Active Pipeline: Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +
@@ -433,9 +439,57 @@ void LauncherUI::RenderSettingsTab() {
             }
         }
 
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        {
+            const bool fg_locked = !config_.graphics.fsr3;
+            bool fg_val = fg_locked ? false : config_.graphics.fsr3_fg;
+            if (fg_locked) ImGui::BeginDisabled();
+            rc::ui::RenderSettingRowCheckbox(
+                "FSR 3 Frame Generation (2x)",
+                "Generates an interpolated frame between real frames for smoother motion.",
+                "##Fsr3FgEnable", &fg_val, nullptr, &changed);
+            if (fg_locked) {
+                ImGui::EndDisabled();
+            } else {
+                config_.graphics.fsr3_fg = fg_val;
+            }
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        {
+            const bool of_half_locked = (!config_.graphics.fsr3 || !config_.graphics.fsr3_fg);
+            if (of_half_locked) ImGui::BeginDisabled();
+            rc::ui::RenderSettingRowCheckbox(
+                "Half-Res Optical Flow",
+                "Lowers Optical Flow resolution to 50% for better speed on iGPUs & Steam Deck.",
+                "##Fsr3FgOfHalf", &config_.graphics.fsr3_fg_of_half, nullptr, &changed);
+            if (of_half_locked) ImGui::EndDisabled();
+        }
+
         ImGui::EndTable();
     }
     ImGui::PopStyleVar();
+
+    if (!config_.graphics.fsr3) {
+        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+        rc::ui::DrawCalloutBanner(
+            "Fsr3FgRequiresFsr3Callout",
+            "FSR 3 Frame Generation Unavailable",
+            "Enable FidelityFX FSR 3.1.4 in Display & Upscaling to unlock Frame Generation.",
+            UITheme::BgCardSub(),
+            UITheme::ColorOrange(),
+            UITheme::ColorOrange());
+    } else if (config_.graphics.fsr3_fg && config_.graphics.present_mode == "Fifo") {
+        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+        rc::ui::DrawCalloutBanner(
+            "Fsr3FgFifoTipCallout",
+            "V-Sync Mode: Strict V-Sync (Fifo)",
+            "Fifo caps output to your display refresh rate. Low Latency (Mailbox) or Immediate works best with Frame Generation.",
+            UITheme::BgCardSub(),
+            UITheme::ColorOrange(),
+            UITheme::ColorOrange());
+    }
 
     {
         std::string fps_warn;

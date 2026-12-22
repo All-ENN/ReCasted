@@ -106,6 +106,9 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     }
     envs["RC_FSR3"] = config.graphics.fsr3 ? "1" : "0";
     envs["RC_FSR3_SHARPNESS"] = std::to_string(std::clamp(config.graphics.fsr3_sharpness, 0, 100));
+    const bool fg_active = config.graphics.fsr3 && config.graphics.fsr3_fg;
+    envs["RC_FSR3_FG"] = fg_active ? "1" : "0";
+    envs["RC_FSR3_FG_OF_HALF"] = (fg_active && config.graphics.fsr3_fg_of_half) ? "1" : "0";
     envs["RC_VK_BACKEND"] = config.graphics.vk_backend ? "1" : "0";
     envs["RC_CP_ASYNC"] = config.graphics.cp_async ? "1" : "0";
     envs["RC_PRECOMPILE"] = config.graphics.precompile_shaders ? "1" : "0";
@@ -176,6 +179,12 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
         const int sharp = std::clamp(config.graphics.fsr3_sharpness, 0, 100);
         if (sharp != 50) {
             overrides.push_back({"RC_FSR3_SHARPNESS", std::to_string(sharp)});
+        }
+        if (config.graphics.fsr3_fg) {
+            overrides.push_back({"RC_FSR3_FG", "1"});
+            if (config.graphics.fsr3_fg_of_half) {
+                overrides.push_back({"RC_FSR3_FG_OF_HALF", "1"});
+            }
         }
     }
     if (config.graphics.vk_backend) {
@@ -561,7 +570,7 @@ bool ProcessManager::Launch(
         "RC_READBACKS", "RC_READBACK_LINEAR", "RC_READBACK_LINEAR_ASYNC",
         "RC_NEO_MODE", "RC_FULLSCREEN", "RC_HDR", "RC_WINDOW_WIDTH", "RC_WINDOW_HEIGHT",
         "RC_INTERNAL_WIDTH", "RC_INTERNAL_HEIGHT", "RC_VBLANK_HZ", "RC_FPS_LIMIT",
-        "RC_PRESENT_MODE", "RC_FSR3", "RC_FSR3_SHARPNESS",
+        "RC_PRESENT_MODE", "RC_FSR3", "RC_FSR3_SHARPNESS", "RC_FSR3_FG", "RC_FSR3_FG_OF_HALF",
         "RC_VK_BACKEND", "RC_CP_ASYNC",
         "RC_PRECOMPILE", "RC_ASYNC_SHADERS", "RC_PRECOMPILE_FORCE",
         "RC_OCCLUDE_ALL", "RC_RED_ZONE", "RC_MOUSE_LOOK", "RC_MOUSE_RAW", "RC_MOUSE_SENSITIVITY",
