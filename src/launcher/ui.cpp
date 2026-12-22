@@ -536,6 +536,8 @@ void LauncherUI::Render() {
     RenderContentArea(content_width, body_height);
 
     RenderIntelWarningModal();
+    HandleGameExitIfNeeded();
+    RenderExitErrorModal();
 
     ImGui::PopStyleVar();
     ImGui::End();
@@ -796,8 +798,55 @@ bool LauncherUI::LaunchGame() {
     }
     game_launched_in_session_ = true;
     stopped_by_user_ = false;
+    exit_error_kind_ = ExitErrorKind::None;
+    exit_error_modal_pending_ = false;
+    exit_error_modal_opened_ = false;
+    exit_error_detail_.clear();
     process_manager_.AppendLog("[" + t + "] Process spawned successfully. Game running in background.");
     return true;
+}
+
+void LauncherUI::HandleGameExitIfNeeded() {
+    if (!game_launched_in_session_) {
+        return;
+    }
+    if (process_manager_.IsRunning()) {
+        return;
+    }
+    game_launched_in_session_ = false;
+    if (stopped_by_user_) {
+        stopped_by_user_ = false;
+        return;
+    }
+    const int code = process_manager_.GetLastExitCode();
+    if (code == 24) {
+        exit_error_kind_ = ExitErrorKind::UnsupportedCpu;
+        exit_error_detail_.clear();
+        process_manager_.LockLogs([&](const std::vector<std::string>& logs) {
+            for (auto it = logs.rbegin(); it != logs.rend(); ++it) {
+                if (it->find("ERROR: this CPU lacks ") != std::string::npos) {
+                    exit_error_detail_ = *it;
+                    break;
+                }
+            }
+        });
+        exit_error_modal_pending_ = true;
+        exit_error_modal_opened_ = false;
+    } else if (code == 20) {
+        exit_error_kind_ = ExitErrorKind::UnsupportedBuild;
+        exit_error_detail_.clear();
+        process_manager_.LockLogs([&](const std::vector<std::string>& logs) {
+            for (auto it = logs.rbegin(); it != logs.rend(); ++it) {
+                if (it->find("STOP: first unsupported PS4 import:") != std::string::npos ||
+                    it->find("Import:") != std::string::npos) {
+                    exit_error_detail_ = *it;
+                    break;
+                }
+            }
+        });
+        exit_error_modal_pending_ = true;
+        exit_error_modal_opened_ = false;
+    }
 }
 
 bool LauncherUI::ShouldCloseAfterGameExit() {
@@ -807,9 +856,8 @@ bool LauncherUI::ShouldCloseAfterGameExit() {
     if (process_manager_.IsRunning()) {
         return false;
     }
-    game_launched_in_session_ = false;
-    if (stopped_by_user_) {
-        stopped_by_user_ = false;
+    HandleGameExitIfNeeded();
+    if (exit_error_modal_pending_) {
         return false;
     }
     return config_.launcher.close_on_game_exit || force_close_on_exit_;

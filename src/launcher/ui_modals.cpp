@@ -9,6 +9,7 @@ namespace rc {
 namespace {
 
 constexpr const char* kIntelModalId = "##IntelWarningModal";
+constexpr const char* kExitErrorModalId = "##ExitErrorModal";
 constexpr const char* kGitLabUrl = "https://gitlab.com/AndyALRLabs/ReCasted";
 constexpr const char* kGitHubUrl = "https://github.com/All-ENN/ReCasted";
 constexpr const char* kBothLinksClipboard =
@@ -199,6 +200,167 @@ void LauncherUI::RenderIntelWarningModal() {
                 intel_modal_pending_ = false;
                 intel_modal_opened_ = false;
                 SaveConfig();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopStyleColor(5);
+        }
+
+        ImGui::EndPopup();
+    }
+
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+}
+
+void LauncherUI::RenderExitErrorModal() {
+    static float s_log_copied_timer = 0.0f;
+    if (s_log_copied_timer > 0.0f) {
+        s_log_copied_timer = std::max(0.0f, s_log_copied_timer - ImGui::GetIO().DeltaTime);
+    }
+
+    if (exit_error_modal_pending_ && !exit_error_modal_opened_) {
+        ImGui::OpenPopup(kExitErrorModalId);
+        exit_error_modal_opened_ = true;
+    }
+
+    if (!exit_error_modal_pending_ && !exit_error_modal_opened_) {
+        return;
+    }
+
+    const bool is_cpu = (exit_error_kind_ == ExitErrorKind::UnsupportedCpu);
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float max_w = std::max(320.0f, vp->WorkSize.x - 40.0f);
+    const float modal_w = std::min(620.0f * scale_, max_w);
+    const float pad_x = 22.0f * scale_;
+    const float pad_y = 18.0f * scale_;
+
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(modal_w, 0.0f), ImGuiCond_Always);
+
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, UITheme::BgWindow());
+    ImGui::PushStyleColor(ImGuiCol_Border, UITheme::ColorRed());
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 2.0f * scale_);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
+
+    const ImGuiWindowFlags modal_flags =
+        ImGuiWindowFlags_AlwaysAutoResize |
+        ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoTitleBar |
+        ImGuiWindowFlags_NoSavedSettings;
+
+    if (ImGui::BeginPopupModal(kExitErrorModalId, nullptr, modal_flags)) {
+        const float body_w = ImGui::GetContentRegionAvail().x;
+        const float bullet_wrap_w = std::max(180.0f, body_w - 22.0f * scale_);
+
+        rc::ui::SetWidgetScale(scale_);
+        if (is_cpu) {
+            rc::ui::DrawCalloutBanner(
+                "##ExitErrorHeader",
+                "UNSUPPORTED CPU DETECTED",
+                "Exit code 24 — x86-64-v3 instruction set required.",
+                UITheme::BgRedAlert(),
+                UITheme::ColorRed(),
+                UITheme::ColorRed());
+        } else {
+            rc::ui::DrawCalloutBanner(
+                "##ExitErrorHeader",
+                "UNSUPPORTED GAME BUILD DETECTED",
+                "Exit code 20 — Unresolved PS4 import.",
+                UITheme::BgRedAlert(),
+                UITheme::ColorRed(),
+                UITheme::ColorRed());
+        }
+
+        ImGui::Dummy(ImVec2(0.0f, 8.0f * scale_));
+
+        ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextSecondary());
+        if (is_cpu) {
+            ImGui::TextWrapped(
+                "Ratchet & Clank's native PS4 code and ReCasted host builds require an x86-64-v3 CPU "
+                "(Intel Haswell / 4th gen Core or newer, or AMD Ryzen / Excavator+):");
+        } else {
+            ImGui::TextWrapped(
+                "ReCasted encountered an unsupported PS4 import while launching the game. "
+                "Only clean, unmodified v1.09 dumps are supported (CUSA01073, CUSA01047, CUSA01928, CUSA02020):");
+        }
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, 4.0f * scale_));
+        if (is_cpu) {
+            RenderBulletPoint(
+                "Required instructions:",
+                "AVX, AVX2, BMI1, BMI2, FMA, F16C, MOVBE, LZCNT, POPCNT, and SSE4.2.",
+                bullet_wrap_w, scale_);
+            ImGui::Dummy(ImVec2(0.0f, 2.0f * scale_));
+            RenderBulletPoint(
+                "Note:",
+                "If you run on an older CPU, RC_SKIP_CPU_CHECK=1 only bypasses this startup check — unsupported instructions will still crash the process.",
+                bullet_wrap_w, scale_);
+        } else {
+            RenderBulletPoint(
+                "Base version 1.00:",
+                "Make sure PS4 update v1.09 is properly merged into your game dump before preparing.",
+                bullet_wrap_w, scale_);
+            ImGui::Dummy(ImVec2(0.0f, 2.0f * scale_));
+            RenderBulletPoint(
+                "Modified or corrupted files:",
+                "Ensure eboot.bin, PRX modules, and imports are clean and unmodified, then re-run preparation in Game Setup.",
+                bullet_wrap_w, scale_);
+        }
+
+        if (!exit_error_detail_.empty()) {
+            ImGui::Dummy(ImVec2(0.0f, 8.0f * scale_));
+            rc::ui::DrawCalloutBanner(
+                "##ExitErrorDetail",
+                "Details from log",
+                exit_error_detail_.c_str(),
+                UITheme::BgConsole(),
+                UITheme::BorderDim(),
+                UITheme::TextPrimary());
+        }
+
+        ImGui::Dummy(ImVec2(0.0f, 8.0f * scale_));
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0.0f, 8.0f * scale_));
+
+        {
+            const float btn_gap = 12.0f * scale_;
+            const float btn_h = 38.0f * scale_;
+            const float btn_w = std::min(180.0f * scale_, (body_w - btn_gap) * 0.5f);
+            const float offset_x = std::max(0.0f, body_w - (btn_w * 2.0f + btn_gap));
+            if (offset_x > 0.0f) {
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offset_x);
+            }
+
+            if (s_log_copied_timer > 0.0f) {
+                ImGui::PushStyleColor(ImGuiCol_Button, UITheme::ColorGreen());
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, UITheme::ColorGreen());
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
+                ImGui::Button("Copied!", ImVec2(btn_w, btn_h));
+                ImGui::PopStyleColor(3);
+            } else if (ImGui::Button("Copy Full Log", ImVec2(btn_w, btn_h))) {
+                std::string full_log;
+                process_manager_.LockLogs([&](const std::vector<std::string>& logs) {
+                    for (const auto& l : logs) {
+                        full_log += l;
+                        full_log += '\n';
+                    }
+                });
+                SDL_SetClipboardText(full_log.c_str());
+                s_log_copied_timer = 2.0f;
+            }
+
+            ImGui::SameLine(0.0f, btn_gap);
+
+            ImGui::PushStyleColor(ImGuiCol_Button, UITheme::ColorCyan());
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, UITheme::ColorCyanHover());
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, UITheme::ColorCyan());
+            ImGui::PushStyleColor(ImGuiCol_Border, UITheme::ColorCyan());
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
+            if (ImGui::Button("Close", ImVec2(btn_w, btn_h))) {
+                exit_error_modal_pending_ = false;
+                exit_error_modal_opened_ = false;
+                exit_error_kind_ = ExitErrorKind::None;
                 ImGui::CloseCurrentPopup();
             }
             ImGui::PopStyleColor(5);

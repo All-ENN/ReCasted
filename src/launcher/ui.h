@@ -145,7 +145,8 @@ public:
     bool IsProcessRunning() { return process_manager_.IsRunning(); }
     bool IsPreparing() const { return is_preparing_.load(); }
     bool NeedsContinuousRender() const {
-        return copy_feedback_timer_ > 0.0f || !rebinding_action_.empty() || intel_modal_pending_;
+        return copy_feedback_timer_ > 0.0f || !rebinding_action_.empty() ||
+               intel_modal_pending_ || exit_error_modal_pending_;
     }
     bool ShouldExitRequested() const { return exit_requested_; }
     bool PollIdleUpdates();
@@ -186,6 +187,15 @@ private:
     float copy_feedback_timer_{0.0f};
     bool intel_modal_pending_{false};
     bool intel_modal_opened_{false};
+    enum class ExitErrorKind {
+        None,
+        UnsupportedCpu,
+        UnsupportedBuild
+    };
+    ExitErrorKind exit_error_kind_{ExitErrorKind::None};
+    bool exit_error_modal_pending_{false};
+    bool exit_error_modal_opened_{false};
+    std::string exit_error_detail_;
     bool exit_requested_{false};
 
     // Thread-safe path update queue from async dialogs / worker threads
@@ -200,6 +210,8 @@ private:
     void RenderSidebar(float width, float height);
     void RenderContentArea(float width, float height);
     void RenderIntelWarningModal();
+    void HandleGameExitIfNeeded();
+    void RenderExitErrorModal();
 
     // Tab Renderers
     void RenderPlayTab();

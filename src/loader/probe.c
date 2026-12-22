@@ -105,7 +105,7 @@ static void check_cpu(void) {
             "ERROR: this CPU lacks %s. Ratchet & Clank's code and host optimizations require "
             "x86-64-v3 (Intel Haswell / 4th gen Core, 2013 or newer, or AMD Ryzen / Excavator+). "
             "RC_SKIP_CPU_CHECK=1 starts anyway.\n", missing);
-    exit(1);
+    exit(24); /* dedicated code for launcher's unsupported-CPU modal */
 }
 static uint64_t read64(FILE *f) {
     unsigned char b[8];
