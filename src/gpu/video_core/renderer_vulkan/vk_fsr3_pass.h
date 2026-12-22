@@ -211,7 +211,6 @@ private:
     std::array<ManagedImage, 2> of_clean_tex_{};
     std::array<bool, 2> of_clean_valid_{};
     ManagedImage of_clean_scaled_tex_{};
-    ManagedImage post_mb_scratch_{};
     u32 shared_ring_idx_{0};
     FgFrameInputs last_fg_inputs_{};
     bool has_pending_fg_reset_{false};
@@ -246,8 +245,6 @@ private:
     bool fg_enabled_{false};
     bool of_prev_used_clean_{false};
     bool first_of_clean_logged_{false};
-    bool first_mb_bypass_logged_{false};
-    bool first_post_mb_logged_{false};
     bool first_hudless_logged_{false};
     std::array<VAddr, 8> vo_addrs_{};
     u32 vo_addr_count_{0};

@@ -93,33 +93,6 @@ bool IsOfHalfEnabled() {
     return enabled;
 }
 
-bool IsPostMbEnabled() {
-    static const bool enabled = []() {
-        const char* v = std::getenv("RC_FSR3_FG_POST_MB");
-        return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
-    }();
-    return enabled;
-}
-
-bool IsKeepEngineMbEnabled() {
-    static const bool enabled = []() {
-        const char* v = std::getenv("RC_FSR3_FG_KEEP_MB");
-        return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
-    }();
-    return enabled;
-}
-
-float GetPostMbStrength() {
-    static const float strength = []() {
-        const char* v = std::getenv("RC_FSR3_FG_MB_STRENGTH");
-        if (!v || v[0] == '\0') {
-            return 1.0f;
-        }
-        return std::clamp(static_cast<float>(std::strtol(v, nullptr, 10)) / 100.0f, 0.0f, 2.0f);
-    }();
-    return strength;
-}
-
 const BoundImageSlot* FindByFormat(std::span<const BoundImageSlot> slots,
                                    const VideoCore::TextureCache& /*tc*/,
                                    const std::function<const VideoCore::Image*(VideoCore::ImageId)>& resolve,
@@ -205,7 +178,6 @@ void Fsr3Pass::DestroyFgContexts() {
         backend_->DestroyManagedImage(of_vector_scaled_tex_);
         backend_->DestroyManagedImage(of_scd_tex_);
         backend_->DestroyManagedImage(of_clean_scaled_tex_);
-        backend_->DestroyManagedImage(post_mb_scratch_);
         for (u32 i = 0; i < 2; ++i) {
             backend_->DestroyManagedImage(of_clean_tex_[i]);
             of_clean_valid_[i] = false;
@@ -655,22 +627,9 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
         first_frame_after_create_ || (std::isfinite(hist_scalar) && hist_scalar >= 0.9999f);
     first_frame_after_create_ = false;
 
-    // When FG is active and the game enables in-place Motion Blur, feed the sharp pre-MB snapshot
-    // into FSR3Upscaler so FI never morphs double-blurred frames (0 extra GPU cost, clean HUD).
-    // Override with RC_FSR3_FG_KEEP_MB=1 to pass native engine MB through.
-    const bool bypass_engine_mb = fg_enabled_ && use_pre_mb && !IsKeepEngineMbEnabled();
-    if (bypass_engine_mb && !first_mb_bypass_logged_) {
-        first_mb_bypass_logged_ = true;
-        std::fprintf(stderr,
-                     "[FSR3-FG] Engine Motion Blur bypassed while Frame Generation is active "
-                     "(clean pre-MB input; override: RC_FSR3_FG_KEEP_MB=1)\n");
-        std::fflush(stderr);
-    }
-    ExternalImageResource& upscaler_color = bypass_engine_mb ? pre_mb_color_tex_.res : ext_color;
-
     FfxFsr3UpscalerDispatchDescription d{};
     d.commandList = reinterpret_cast<FfxCommandList>(1);
-    d.color = MakeExternalFfxResource(&upscaler_color, FFX_SURFACE_FORMAT_R11G11B10_FLOAT,
+    d.color = MakeExternalFfxResource(&ext_color, FFX_SURFACE_FORMAT_R11G11B10_FLOAT,
                                       color_img->info.size.width, color_img->info.size.height,
                                       FFX_RESOURCE_USAGE_READ_ONLY, L"LunaForwardTarget");
     d.depth = MakeExternalFfxResource(&ext_depth, FFX_SURFACE_FORMAT_R32_FLOAT,
@@ -1435,37 +1394,6 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
 
     if (out_frame_delta_ms) {
         *out_frame_delta_ms = last_fg_inputs_.frame_delta_ms;
-    }
-
-    // 3. Optional experimental Post-FG Motion Blur (off by default — opt-in via
-    // RC_FSR3_FG_POST_MB=1).
-    const float fg_post_mb_strength = GetPostMbStrength();
-    const bool run_post_mb = IsPostMbEnabled() && fg_post_mb_strength > 0.001f && !cfg.debug_view;
-    if (run_post_mb) {
-        const float max_radius_px = 32.0f * (static_cast<float>(height) / 1080.0f);
-        ExternalImageResource* hl_for_mask = has_hudless ? hudless_color : nullptr;
-        const bool ok_i = backend_->DispatchPostMotionBlur(
-            out_interp, present_color, hl_for_mask, dilated_mv_tex_[ring].res,
-            dilated_depth_tex_[ring].res, post_mb_scratch_, interp_format, width, height,
-            fg_post_mb_strength, max_radius_px, last_fg_inputs_.camera_near,
-            last_fg_inputs_.camera_far, is_hdr, /*is_real_frame=*/false);
-        bool ok_r = false;
-        if (present_format == interp_format) {
-            ok_r = backend_->DispatchPostMotionBlur(
-                present_color, present_color, hl_for_mask, dilated_mv_tex_[ring].res,
-                dilated_depth_tex_[ring].res, post_mb_scratch_, interp_format, width, height,
-                fg_post_mb_strength, max_radius_px, last_fg_inputs_.camera_near,
-                last_fg_inputs_.camera_far, is_hdr, /*is_real_frame=*/true);
-        }
-        if ((ok_i || ok_r) && !first_post_mb_logged_) {
-            first_post_mb_logged_ = true;
-            std::fprintf(stderr,
-                         "[FSR3-FG] Post-FG Motion Blur active: strength=%.2f "
-                         "maxRadius=%.1fpx interp=%d real=%d hudlessMask=%d\n",
-                         fg_post_mb_strength, max_radius_px, ok_i ? 1 : 0, ok_r ? 1 : 0,
-                         has_hudless ? 1 : 0);
-            std::fflush(stderr);
-        }
     }
 
     if (has_hudless) {

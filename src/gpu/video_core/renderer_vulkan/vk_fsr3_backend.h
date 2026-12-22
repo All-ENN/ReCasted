@@ -85,16 +85,6 @@ public:
                                 ExternalImageResource& output_uav, u32 width, u32 height,
                                 float sharpness);
 
-    /// Dispatches depth-aware, HUD-safe post-FG motion blur in-place via @p scratch.
-    bool DispatchPostMotionBlur(ExternalImageResource& color_inplace,
-                                ExternalImageResource& present_srv,
-                                ExternalImageResource* hudless_srv,
-                                ExternalImageResource& dilated_mv_srv,
-                                ExternalImageResource& dilated_depth_srv, ManagedImage& scratch,
-                                FfxSurfaceFormat format, u32 width, u32 height, float strength,
-                                float max_radius_px, float camera_near, float camera_far,
-                                bool is_hdr, bool is_real_frame);
-
     /// Scales an R16G16_SINT Optical Flow vector image by integer @p scale into @p dst (for
     /// half-res OpticalFlow where displaySize/blockSize stays consistent with FI callbacks).
     bool DispatchScaleOfVector(ExternalImageResource& src_srv, ExternalImageResource& dst_uav,

@@ -120,14 +120,6 @@ public:
     bool IsFsr3FgDebugViewEnabled() { static const auto value = Flag("RC_FSR3_FG_DEBUG", nullptr, false); return value; }
     bool IsFsr3FgTearLinesEnabled() { static const auto value = Flag("RC_FSR3_FG_TEAR_LINES", nullptr, false); return value; }
     bool IsFsr3FgOfHalfEnabled() { static const auto value = Flag("RC_FSR3_FG_OF_HALF", nullptr, false); return value; }
-    // RC_FSR3_FG_KEEP_MB: "1" keeps native engine MB with FG (default "0" bypasses it cleanly).
-    // RC_FSR3_FG_POST_MB: "1" enables experimental post-FG MB shader (default "0" / off).
-    float GetFsr3FgMbStrength() {
-        static const auto value =
-            static_cast<float>(std::clamp(Number("RC_FSR3_FG_MB_STRENGTH", nullptr, 100), 0L, 200L)) /
-            100.0f;
-        return value;
-    }
     bool IsHdrAllowed() { static const auto value = Flag("RC_HDR", "BB_HDR", false); return value; }
     bool IsNullGPU() { static const auto value = Flag("RC_NULL_GPU", "BB_NULL_GPU", false); return value; }
     bool IsPatchShaders() { return false; }
