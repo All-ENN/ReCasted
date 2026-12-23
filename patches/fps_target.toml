@@ -1,8 +1,8 @@
 [meta]
 title = "High Framerate (90-240 FPS)"
 author = "ALR Labs"
-description = "Unlocks internal framerate scale, lowers simulation min_dt floor, fixes high-FPS (150+) particle tick truncation/sub-tick delta accumulation, and scales Swingshot gravity by frame delta time."
-version = "1.2.0"
+description = "Unlocks internal framerate scale, lowers simulation min_dt floor, fixes high-FPS (150+) particle tick truncation/sub-tick delta accumulation, scales Swingshot gravity and Havok physics timestep by frame delta time, and fixes Bouncer mini-bomb premature detonation above ~66 FPS."
+version = "1.3.0"
 builds = ["CUSA01073", "CUSA01047"]
 requires = ["disable_vblank"]
 
@@ -206,3 +206,67 @@ pattern = "C5 F2 5C 8B 38 03 00 00 C5 E2 5C 9B 34 03 00 00 C5 EA 5C 93 3C 03 00 
 offset = 0
 expect = "C5 F2 5C 8B 38 03 00 00 C5 E2 5C 9B 34 03 00 00 C5 EA 5C 93 3C 03 00 00 C5 E2 5C A3 74 02 00 00 C5 EA 5C 9B 7C 02 00 00 C5 F2 5C 8B 78 02 00 00 C5 5A 59 E7 C5 72 59 DF C5 E2 59 DF C5 7A 11 A5 70 FB FF FF C5 7A 11 9D 74 FB FF FF C5 FA 11 9D 78 FB FF FF"
 write  = "C5 FA 11 8B E8 05 00 00 C5 F8 10 8B 44 02 00 00 C5 F0 5C 8B 34 03 00 00 C5 F0 5C 8B 74 02 00 00 C5 C0 C6 FF 00 C5 F0 59 CF C5 78 28 E1 C5 7A 16 D9 C5 F0 15 D9 C5 FB 11 8D 70 FB FF FF C5 FA 11 9D 78 FB FF FF 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90"
+
+# ==============================================================================
+# High-FPS Havok Physics Prop Timestep Fix
+# TimeScaleSystem::Update (FUN_01598e20) computes global physics dt (DAT_04a875b4)
+# as phys_time_scale * DAT_04a875b8, where DAT_04a875b8 is hardcoded to 1/30s
+# (0x3d088889). Every Havok step (FUN_02757920 -> hknpWorld::stepProcess) and
+# PhysicsComponent velocity sync (FUN_02090860, FUN_02754b50, FUN_01559730) uses
+# DAT_04a875b4, causing dynamic props to run at (FPS / 30)x speed (apparent
+# gravity scales as (FPS / 30)^2: 4x at 60 FPS, 16x at 120 FPS, 64x at 240 FPS).
+# Replaces the multiply with: dt = min((float)DAT_057054e0, 1/30s) using the
+# already-loaded r14 = &DAT_057054d8 and rax = &DAT_04a875b8 (no new RIP relocs).
+# ==============================================================================
+
+[[patch]]
+name = "physics_dt_use_frame_dt"
+# address = 0x01598ea2 (Ghidra VA; FUN_01598e20)
+# Replaces: vmulss xmm0, xmm0, [rax]; lea rax, [DAT_04a875b4]; vmovss [rax], xmm0
+# With:     vcvtsd2ss xmm0, xmm0, [r14+0x8]; vminss xmm0, xmm0, [rax]; vmovss [rax-0x4], xmm0
+pattern = "48 8D 05 ?? ?? ?? ?? C5 FA 11 43 24 C5 FA 59 00 48 8D 05 ?? ?? ?? ?? C5 FA 11 00 5B 41 5E 5D C3"
+offset = 12
+expect = "C5 FA 59 00"
+write  = "C4 C1 7B 5A 46 08 C5 FA 5D 00 C5 FA 11 40 FC"
+
+# ==============================================================================
+# High-FPS (66+) Bouncer Mini-Bomb Premature Detonation Fix
+# ShotMotionBouncerMiniBomb (FUN_01551bf0) tracks a 5-entry (4-frame) position
+# ring buffer at [+0x288..+0x2c3] and detonates (0.1s fuse via vtable+0x90) when
+# sum(|p[i]-p[i+1]|) < 0.2f. At 30 FPS that corresponds to 1.5 m/s, at 60 FPS
+# 3.0 m/s, and above ~66 FPS (>3.3 m/s) mini-bombs immediately explode instead
+# of bouncing. Stores frame dt in unused 4-byte tail padding [+0x2c4] (struct
+# size 0x2c8) during FUN_01552c10, zeros it on init in FUN_01551630, and scales
+# the stuck threshold to 6.0f * min(dt, 1/30s) (exact 30 FPS 1.5 m/s speed).
+# Uses no new RIP-relative displacements (safe across CUSA01073 & CUSA01047).
+# ==============================================================================
+
+[[patch]]
+name = "bouncer_minibomb_init_zero_dt"
+# address = 0x01551645 (Ghidra VA; FUN_01551630)
+# Shifts zero-init VMOVUPS [rbx+0x2a4], ymm0 -> [rbx+0x2a8] to also zero tail [+0x2c4..+0x2c7]
+# ([+0x2a4..+0x2a7] is already covered by the adjacent [rbx+0x294] zero-init)
+pattern = "C5 FC 11 83 A4 02 00 00 C5 FC 11 83 94 02 00 00 C5 FC 11 83 74 02 00 00"
+offset = 0
+expect = "C5 FC 11 83 A4 02 00 00"
+write  = "C5 FC 11 83 A8 02 00 00"
+
+[[patch]]
+name = "bouncer_minibomb_store_dt"
+# address = 0x01552c7d (Ghidra VA; FUN_01552c10)
+# Reclaims trailing prefetcht0 [rax+0x2c0] slot to save frame dt ([rbp-0x14]) into [rdi+0x2c4]
+# right before calling FUN_020c6380
+pattern = "E8 F2 EF FF FF 48 83 C3 08 41 FF CE 75 C9 5B 41 5E 5D C3 90 90 90 90 55 48 89 E5 41 56 53 48 83 EC 10 41 89 F6 48 89 FB C5 FA 11 45 EC"
+offset = 132
+expect = "0F 18 88 C0 02 00 00 8A 47 19 24 03 0F B6 C0 83 F8 01 75 0A C5 FA 10 45 EC"
+write  = "8A 47 19 24 03 3C 01 75 15 C5 FA 10 45 EC C5 FA 11 87 C4 02 00 00 90 90 90"
+
+[[patch]]
+name = "bouncer_minibomb_stuck_dt_scale"
+# address = 0x01551c7e (Ghidra VA; FUN_01551bf0)
+# Compacts the 4-segment length sum to a vdpps(0x71)/vsqrtss loop (ignores +0x2c4 lane),
+# compares against 6.0f * min(dt, 1/30s) (0.2f at 30 FPS -> 1.5 m/s), and jumps to jnc at 0x01551e27
+pattern = "C5 FA 10 93 94 02 00 00 C5 FA 10 83 88 02 00 00 C5 FA 10 8B 8C 02 00 00 C5 FA 10 9B 98 02 00 00 C5 FA 10 A3 90 02 00 00 C5 FA 10 AB 9C 02 00 00 C5 7A 10 93 B4 02 00 00 C5 FA 5C C2 C5 F2 5C CB C5 DA 5C E5 C5 FA 59 C0 C5 F2 59 C9 C5 F2 58 C0 C5 DA 59 CC C5 FA 58 E1 C5 F8 57 C0 C5 FA 52 F4 C5 CA 59 C6 C5 FA 59 CC"
+offset = 0
+expect = "C5 FA 10 93 94 02 00 00 C5 FA 10 83 88 02 00 00 C5 FA 10 8B 8C 02 00 00 C5 FA 10 9B 98 02 00 00 C5 FA 10 A3 90 02 00 00 C5 FA 10 AB 9C 02 00 00 C5 7A 10 93 B4 02 00 00 C5 FA 5C C2 C5 F2 5C CB C5 DA 5C E5 C5 FA 59 C0 C5 F2 59 C9 C5 F2 58 C0 C5 DA 59 CC C5 FA 58 E1 C5 F8 57 C0 C5 FA 52 F4 C5 CA 59 C6 C5 FA 59 CC"
+write  = "48 8D 83 88 02 00 00 B9 04 00 00 00 C5 F8 57 C0 C5 F8 10 08 C5 F0 5C 48 0C C4 E3 71 40 C9 71 C5 F2 51 C9 C5 FA 58 C1 48 83 C0 0C FF C9 75 E1 C5 FA 10 93 C4 02 00 00 B8 89 88 08 3D C5 F9 6E C8 C5 EA 5D D1 B8 00 00 C0 40 C5 F9 6E C8 C5 F2 59 CA C5 F8 2E C1 E9 4F 01 00 00"
