@@ -462,6 +462,9 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (l.contains("default_patches_seeded") && l["default_patches_seeded"].is_boolean()) {
                 cfg.launcher.default_patches_seeded = l["default_patches_seeded"].get<bool>();
             }
+            if (l.contains("disable_trophy_popup") && l["disable_trophy_popup"].is_boolean()) {
+                cfg.launcher.disable_trophy_popup = l["disable_trophy_popup"].get<bool>();
+            }
         }
         // Migrate v1 configs cleanly so default patches (bink_tearing_fix, dlc_bouncer) can be seeded once
         if (cfg.version < 2) {
@@ -555,7 +558,8 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
         j["launcher"] = {
             {"close_on_game_exit", launcher.close_on_game_exit},
             {"intel_warning_accepted", launcher.intel_warning_accepted},
-            {"default_patches_seeded", launcher.default_patches_seeded}
+            {"default_patches_seeded", launcher.default_patches_seeded},
+            {"disable_trophy_popup", launcher.disable_trophy_popup}
         };
 
         std::ofstream file(path);

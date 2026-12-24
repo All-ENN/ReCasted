@@ -333,7 +333,10 @@ public:
     }
     const std::string& GetTrophyNotificationSide() { static const std::string s = "right"; return s; }
     double GetTrophyNotificationDuration() { return 6.0; }
-    bool IsTrophyPopupDisabled() { return false; }
+    bool IsTrophyPopupDisabled() {
+        static const auto value = Flag("RC_NO_TROPHY_POPUP", nullptr, false);
+        return value;
+    }
     int GetVolumeSlider() { return 100; }
     int GetAudioBackend() { return 0; } // 0 = SDL
 

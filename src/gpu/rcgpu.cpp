@@ -630,8 +630,27 @@ unsigned rcgpu_symbol_count(void) {
 }
 
 static std::filesystem::path FindTrophyIconPath(int trophy_id) {
+    static std::mutex s_icon_dir_mtx;
+    static std::filesystem::path s_cached_icon_dir;
+    static bool s_no_dir_exists = false;
+
     char icon_name[32];
     std::snprintf(icon_name, sizeof(icon_name), "TROP%03d.PNG", trophy_id);
+
+    std::scoped_lock lock(s_icon_dir_mtx);
+    std::error_code ec;
+
+    if (!s_cached_icon_dir.empty()) {
+        auto p = s_cached_icon_dir / icon_name;
+        if (std::filesystem::is_regular_file(p, ec)) {
+            return p;
+        }
+        return {};
+    }
+
+    if (s_no_dir_exists) {
+        return {};
+    }
 
     // Candidate directories where icons are prepared
     std::vector<std::filesystem::path> candidate_dirs = {
@@ -659,12 +678,22 @@ static std::filesystem::path FindTrophyIconPath(int trophy_id) {
     candidate_dirs.push_back("game/CUSA01047/trophies/icons");
     candidate_dirs.push_back("game/trophies/icons");
 
+    bool any_dir_exists = false;
     for (const auto& dir : candidate_dirs) {
-        std::error_code ec;
+        ec.clear();
+        if (!std::filesystem::is_directory(dir, ec)) {
+            continue;
+        }
+        any_dir_exists = true;
         auto p = dir / icon_name;
-        if (std::filesystem::exists(p, ec) && !std::filesystem::is_directory(p, ec)) {
+        if (std::filesystem::is_regular_file(p, ec)) {
+            s_cached_icon_dir = dir;
             return p;
         }
+    }
+
+    if (!any_dir_exists) {
+        s_no_dir_exists = true;
     }
 
     return {};
@@ -672,6 +701,9 @@ static std::filesystem::path FindTrophyIconPath(int trophy_id) {
 
 void rcgpu_trophy_unlock(int trophy_id) {
     if (trophy_id < 0 || trophy_id >= rc::trophy::TOTAL_TROPHIES) {
+        return;
+    }
+    if (EmulatorSettings.IsTrophyPopupDisabled()) {
         return;
     }
     int lang_id = 1;

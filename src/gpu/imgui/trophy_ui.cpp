@@ -32,12 +32,8 @@ TrophyUI::TrophyUI(const std::filesystem::path& trophyIconPath, const std::strin
     side = EmulatorSettings.GetTrophyNotificationSide();
     trophy_timer = EmulatorSettings.GetTrophyNotificationDuration();
 
-    std::error_code ec;
-    if (!trophyIconPath.empty() && std::filesystem::exists(trophyIconPath, ec) && !std::filesystem::is_directory(trophyIconPath, ec)) {
+    if (!trophyIconPath.empty()) {
         trophy_icon = RefCountedTexture::DecodePngFile(trophyIconPath);
-    } else if (!trophyIconPath.empty()) {
-        LOG_WARNING(Render_Vulkan, "Could not load trophy icon at {}",
-                    trophyIconPath.string());
     }
 
     std::span<const unsigned char> tier_span;

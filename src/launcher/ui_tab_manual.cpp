@@ -332,6 +332,12 @@ void LauncherUI::RenderManualEditTab() {
         std::string vol_rule = "RC_AUDIO_VOLUME=" + std::to_string(config_.audio.volume);
         Row("Master Audio Volume", vol_val.c_str(), "Environment Variable", false, vol_rule.c_str());
 
+        // 29. Trophy Notifications
+        Row("Trophy Notifications",
+            config_.launcher.disable_trophy_popup ? "Disabled (Silent Logging)" : "Enabled (Default Popup + Sound)",
+            "Environment Variable", false,
+            config_.launcher.disable_trophy_popup ? "RC_NO_TROPHY_POPUP=1" : "(Default enabled: 0)");
+
         ImGui::EndTable();
     }
     ImGui::PopStyleVar(2);

@@ -798,6 +798,10 @@ void LauncherUI::RenderSettingsTab() {
             "##CloseOnGameExit", &config_.launcher.close_on_game_exit, nullptr, &changed);
 
         ImGui::TableSetColumnIndex(1);
+        rc::ui::RenderSettingRowCheckbox(
+            "Disable Trophy Notifications",
+            "Hides in-game trophy popups, sound, and icon loading. Progress is still logged.",
+            "##DisableTrophyPopup", &config_.launcher.disable_trophy_popup, nullptr, &changed);
 
         ImGui::EndTable();
     }

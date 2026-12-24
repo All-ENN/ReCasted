@@ -99,6 +99,7 @@ struct LauncherBehaviorConfig {
     bool close_on_game_exit = false;
     bool intel_warning_accepted = false;
     bool default_patches_seeded = false;
+    bool disable_trophy_popup = false;         // RC_NO_TROPHY_POPUP=1
 };
 
 struct LauncherConfig {
