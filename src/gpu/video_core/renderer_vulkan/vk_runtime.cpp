@@ -219,10 +219,21 @@ void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
 bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
                       std::optional<VideoCore::SubresourceRange> subres_range) {
-    if (!subres_range) {
+    if (!subres_range && image->backing->subresource_states.empty()) {
         const auto vk_image = image->GetImage();
-        for (const auto& b : image_barriers) {
-            if (b.image == vk_image && b.newLayout == dst_layout) {
+        for (auto& b : image_barriers) {
+            if (b.image == vk_image && b.newLayout == dst_layout &&
+                b.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS &&
+                b.subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS) {
+                if ((b.dstStageMask & dst_stage) != dst_stage ||
+                    (b.dstAccessMask & dst_access) != dst_access) {
+                    b.dstStageMask |= dst_stage;
+                    b.dstAccessMask |= dst_access;
+                    image->backing->state.pl_stage |= dst_stage;
+                    image->backing->state.access_mask |= dst_access;
+                    image->BumpStateEpoch();
+                    VideoCore::Skipcache::Framework::Instance().BumpLayoutGen();
+                }
                 return false;
             }
         }

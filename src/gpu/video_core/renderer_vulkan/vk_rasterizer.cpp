@@ -3991,6 +3991,8 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
             },
         .extent = image1.info.resources,
     };
+    // Re-arm page write tracking before clearing Dirty so subsequent CPU writes fault cleanly.
+    texture_cache.TrackImage(image1_id);
     runtime.ClearImage(&image1, range, clear);
     buffer_cache.InvalidateC52fDedupRange(image1.info.ResidentAddress(), image1.info.ResidentSize());
     if (perf_log_) [[unlikely]] {
@@ -5128,7 +5130,8 @@ void Rasterizer::BrPopulate(const RenderState& fresh, const VideoCore::Skipcache
                 return;
             }
         }
-        fill(g, image_id, desc, regs.color_buffers[cb].CmaskAddress());
+        const auto& col_buf = regs.color_buffers[cb];
+        fill(g, image_id, desc, col_buf.info.fast_clear ? col_buf.CmaskAddress() : 0);
     }
     br_cache_.has_db = bool(db_desc.image_id);
     if (br_cache_.has_db) {
@@ -5235,8 +5238,11 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) 
         const auto mip = image_view.info.range.base.level;
 
         const auto& col_buf = regs.color_buffers[cb];
-        const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
-        texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
+        const VAddr cmask_addr = col_buf.info.fast_clear ? col_buf.CmaskAddress() : 0;
+        const bool is_clear = cmask_addr && texture_cache.IsMetaCleared(cmask_addr, slice);
+        if (cmask_addr) {
+            texture_cache.TouchMeta(cmask_addr, slice, false);
+        }
 
         if (image->binding.is_bound) {
             ASSERT_MSG(!image->binding.force_general,
