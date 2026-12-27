@@ -556,6 +556,7 @@ bool Instance::CreateDevice() {
             .subgroupSizeControl = vk13_features.subgroupSizeControl,
             .synchronization2 = vk13_features.synchronization2,
             .dynamicRendering = vk13_features.dynamicRendering,
+            .shaderIntegerDotProduct = vk13_features.shaderIntegerDotProduct,
             .maintenance4 = vk13_features.maintenance4,
         },
         // Extensions
@@ -704,6 +705,22 @@ bool Instance::CreateDevice() {
     auto& dev_ci = device_chain.get<vk::DeviceCreateInfo>();
     dev_ci.enabledExtensionCount = static_cast<u32>(enabled_extensions.size());
     dev_ci.ppEnabledExtensionNames = enabled_extensions.data();
+
+    vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR compute_deriv_features{};
+    const bool wants_compute_deriv = std::any_of(
+        enabled_extensions.begin(), enabled_extensions.end(),
+        [](const char* e) { return std::strcmp(e, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) == 0; });
+    if (wants_compute_deriv) {
+        vk::PhysicalDeviceFeatures2 qf2{};
+        qf2.pNext = &compute_deriv_features;
+        physical_device.getFeatures2(&qf2);
+        compute_deriv_features.pNext = const_cast<void*>(dev_ci.pNext);
+        dev_ci.pNext = &compute_deriv_features;
+        LOG_INFO(Render_Vulkan,
+                 "Enabling compute shader derivatives (quads={}, linear={})",
+                 compute_deriv_features.computeDerivativeGroupQuads != 0,
+                 compute_deriv_features.computeDerivativeGroupLinear != 0);
+    }
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {

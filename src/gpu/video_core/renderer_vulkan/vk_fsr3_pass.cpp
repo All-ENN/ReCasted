@@ -453,6 +453,11 @@ bool Fsr3Pass::HandleTaaApplyPlugin(const ComputePassInput& input, const PassCon
     frame.flags = (reset ? RC_UPSCALER_FRAME_RESET : 0u) |
                   ((cfg.debug_view && plugin.SupportsDebugView()) ? RC_UPSCALER_FRAME_DEBUG_VIEW
                                                                   : 0u);
+    frame.frame_id = scheduler_.CurrentTick();
+    if (auto* work_sem = scheduler_.GetWorkSemaphore()) {
+        work_sem->Refresh();
+        frame.completed_frame_id = work_sem->KnownGpuTick();
+    }
 
     const bool ok = plugin.Dispatch(frame);
     if (ok && plugin.NeedsRgba16fIo()) {

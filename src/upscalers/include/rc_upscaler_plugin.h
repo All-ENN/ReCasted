@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define RC_UPSCALER_PLUGIN_ABI_VERSION 2u
+#define RC_UPSCALER_PLUGIN_ABI_VERSION 3u
 #define RC_UPSCALER_PLUGIN_ENTRY_NAME  "RC_UpscalerGetApi"
 
 /* Log severity passed to RcUpscalerLogFn. */
@@ -115,6 +115,10 @@ typedef struct RcUpscalerFrame {
     uint32_t upscale_width;
     uint32_t upscale_height;
     uint32_t flags; /* RcUpscalerFrameFlags bitmask */
+    /* ABI v3: monotonically increasing GPU tick for this dispatch and the highest tick
+     * guaranteed completed on the GPU (0 if unknown / none yet). */
+    uint64_t frame_id;
+    uint64_t completed_frame_id;
 } RcUpscalerFrame;
 
 /* ABI v2 optional Frame Generation structures. */
