@@ -289,30 +289,31 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     const auto layers = GetInstanceLayers(enable_validation, enable_crash_diagnostic);
     auto extensions = GetLayerExtensions(GetInstanceExtensions(window_type, true), layers);
 
-    // Query optional external upscaler plugin instance extensions before vkCreateInstance.
-    auto& upscaler_plugin = UpscalerPlugin::Instance();
-    const auto plugin_inst_exts = upscaler_plugin.QueryInstanceExtensions();
-    if (!plugin_inst_exts.empty()) {
-        const auto [props_res, avail_props] = vk::enumerateInstanceExtensionProperties();
-        if (props_res == vk::Result::eSuccess) {
-            for (const char* req : plugin_inst_exts) {
-                const bool already = std::any_of(extensions.begin(), extensions.end(),
-                                                 [req](const char* e) {
-                                                     return std::strcmp(e, req) == 0;
-                                                 });
-                if (already) {
-                    continue;
-                }
-                const bool supported =
-                    std::any_of(avail_props.begin(), avail_props.end(), [req](const auto& p) {
-                        return std::strcmp(p.extensionName, req) == 0;
-                    });
-                if (!supported) {
-                    upscaler_plugin.Disable(std::string("required instance extension unavailable: ") +
+    // Query optional external upscaler & FG plugin instance extensions before vkCreateInstance.
+    for (auto* plugin_ptr : {&UpscalerPlugin::Instance(), &UpscalerPlugin::FgInstance()}) {
+        const auto plugin_inst_exts = plugin_ptr->QueryInstanceExtensions();
+        if (!plugin_inst_exts.empty()) {
+            const auto [props_res, avail_props] = vk::enumerateInstanceExtensionProperties();
+            if (props_res == vk::Result::eSuccess) {
+                for (const char* req : plugin_inst_exts) {
+                    const bool already = std::any_of(extensions.begin(), extensions.end(),
+                                                     [req](const char* e) {
+                                                         return std::strcmp(e, req) == 0;
+                                                     });
+                    if (already) {
+                        continue;
+                    }
+                    const bool supported =
+                        std::any_of(avail_props.begin(), avail_props.end(), [req](const auto& p) {
+                            return std::strcmp(p.extensionName, req) == 0;
+                        });
+                    if (!supported) {
+                        plugin_ptr->Disable(std::string("required instance extension unavailable: ") +
                                             req);
-                    break;
+                        break;
+                    }
+                    extensions.push_back(req);
                 }
-                extensions.push_back(req);
             }
         }
     }

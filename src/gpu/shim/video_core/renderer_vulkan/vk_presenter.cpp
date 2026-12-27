@@ -161,7 +161,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 
     if (EmulatorSettings.IsFsr3FgEnabled()) {
         const bool plugin_active = UpscalerPlugin::Instance().IsActive();
-        const bool plugin_fg = plugin_active && UpscalerPlugin::Instance().SupportsFrameGen();
+        UpscalerPlugin* active_fg = UpscalerPlugin::ActiveFg();
+        const bool plugin_fg = active_fg != nullptr;
         const bool has_pass = static_cast<bool>(rasterizer && rasterizer->GetFsr3Pass());
         const bool fsr3_fg_ok =
             has_pass && (EmulatorSettings.IsFsr3Enabled() || plugin_active);
@@ -180,12 +181,12 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
             rasterizer->GetFsr3Pass()->SetFrameGenEnabled(true);
             LOG_INFO(Render_Vulkan,
                      "FrameGen enabled (backend={}, pace={}, debug_view={}, tear_lines={})",
-                     plugin_fg ? UpscalerPlugin::Instance().Name() : "FSR3-FG", fg_pace_enabled_,
+                     plugin_fg ? active_fg->Name() : "FSR3-FG", fg_pace_enabled_,
                      fg_config_.debug_view, fg_config_.tear_lines);
             std::fprintf(stderr,
                          "[FSR3-FG] Enabled (backend=%s): pace=%d debug=%d tearLines=%d "
                          "(HUD-less hook: universal VO surface)\n",
-                         plugin_fg ? UpscalerPlugin::Instance().Name() : "FSR3-FG",
+                         plugin_fg ? active_fg->Name() : "FSR3-FG",
                          fg_pace_enabled_ ? 1 : 0, fg_config_.debug_view ? 1 : 0,
                          fg_config_.tear_lines ? 1 : 0);
             std::fflush(stderr);

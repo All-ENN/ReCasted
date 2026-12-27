@@ -204,6 +204,7 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
 }
 
 Instance::~Instance() {
+    UpscalerPlugin::FgInstance().Shutdown();
     UpscalerPlugin::Instance().Shutdown();
     ImGui::Core::Shutdown(GetDevice());
     vmaDestroyAllocator(allocator);
@@ -548,6 +549,8 @@ bool Instance::CreateDevice() {
             .hostQueryReset = vk12_features.hostQueryReset,
             .timelineSemaphore = vk12_features.timelineSemaphore,
             .bufferDeviceAddress = vk12_features.bufferDeviceAddress,
+            .vulkanMemoryModel = vk12_features.vulkanMemoryModel,
+            .vulkanMemoryModelDeviceScope = vk12_features.vulkanMemoryModelDeviceScope,
             .shaderOutputLayer = vk12_features.shaderOutputLayer,
         },
         vk::PhysicalDeviceVulkan13Features{
@@ -691,15 +694,17 @@ bool Instance::CreateDevice() {
         device_chain.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
     }
 
-    auto& upscaler_plugin = UpscalerPlugin::Instance();
-    const auto plugin_dev_exts =
-        upscaler_plugin.QueryDeviceExtensions(*instance, physical_device, available_extensions);
-    for (const char* ext : plugin_dev_exts) {
-        const bool already = std::any_of(enabled_extensions.begin(), enabled_extensions.end(),
-                                         [ext](const char* e) { return std::strcmp(e, ext) == 0; });
-        if (!already) {
-            LOG_INFO(Render_Vulkan, "Enabling extension (upscaler plugin): {}", ext);
-            enabled_extensions.push_back(ext);
+    for (auto* plugin_ptr : {&UpscalerPlugin::Instance(), &UpscalerPlugin::FgInstance()}) {
+        const auto plugin_dev_exts =
+            plugin_ptr->QueryDeviceExtensions(*instance, physical_device, available_extensions);
+        for (const char* ext : plugin_dev_exts) {
+            const bool already =
+                std::any_of(enabled_extensions.begin(), enabled_extensions.end(),
+                            [ext](const char* e) { return std::strcmp(e, ext) == 0; });
+            if (!already) {
+                LOG_INFO(Render_Vulkan, "Enabling extension (upscaler/FG plugin): {}", ext);
+                enabled_extensions.push_back(ext);
+            }
         }
     }
     auto& dev_ci = device_chain.get<vk::DeviceCreateInfo>();
@@ -731,11 +736,13 @@ bool Instance::CreateDevice() {
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
 
-    if (upscaler_plugin.IsLoaded()) {
-        upscaler_plugin.Initialize(*instance, physical_device, *device,
+    for (auto* plugin_ptr : {&UpscalerPlugin::Instance(), &UpscalerPlugin::FgInstance()}) {
+        if (plugin_ptr->IsLoaded()) {
+            plugin_ptr->Initialize(*instance, physical_device, *device,
                                    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
                                    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
                                    queue_family_index);
+        }
     }
 
     graphics_queue = device->getQueue(queue_family_index, 0);

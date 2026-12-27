@@ -93,6 +93,13 @@ public:
         }();
         return value;
     }
+    std::string GetFgPluginPath() {
+        static const std::string value = []() -> std::string {
+            const char* v = std::getenv("RC_FG_PLUGIN");
+            return (v && v[0] != '\0') ? std::string(v) : std::string{};
+        }();
+        return value;
+    }
     float GetFsr3Sharpness() {
         static const auto value =
             static_cast<float>(std::clamp(Number("RC_FSR3_SHARPNESS", nullptr, 50), 0L, 100L)) /

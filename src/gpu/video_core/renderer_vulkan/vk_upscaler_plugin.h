@@ -14,10 +14,14 @@
 
 namespace Vulkan {
 
-/// Process-wide loader for an optional external C-ABI Vulkan upscaler plugin (RC_UPSCALER_PLUGIN).
+/// Process-wide loader for optional external C-ABI Vulkan upscaler/FG plugins
+/// (RC_UPSCALER_PLUGIN and RC_FG_PLUGIN).
 class UpscalerPlugin {
 public:
     static UpscalerPlugin& Instance();
+    static UpscalerPlugin& FgInstance();
+    /// Returns the active plugin providing Frame Generation (RC_FG_PLUGIN takes priority over SR).
+    static UpscalerPlugin* ActiveFg();
 
     UpscalerPlugin(const UpscalerPlugin&) = delete;
     UpscalerPlugin& operator=(const UpscalerPlugin&) = delete;
@@ -113,7 +117,7 @@ public:
     }
 
 private:
-    UpscalerPlugin() = default;
+    explicit UpscalerPlugin(bool is_fg_slot = false) : is_fg_slot_(is_fg_slot) {}
     ~UpscalerPlugin();
 
     void UnloadLibrary();
@@ -122,6 +126,7 @@ private:
     RcUpscalerApi api_{};
     RcUpscalerCaps caps_{};
     std::string path_;
+    bool is_fg_slot_{false};
     bool attempted_{false};
     bool loaded_{false};
     bool initialized_{false};

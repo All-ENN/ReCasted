@@ -19,25 +19,33 @@
 namespace Vulkan {
 namespace {
 
-void PluginLogCallback(int32_t level, const char* message) {
+void PluginLogCallbackImpl(const char* tag, int32_t level, const char* message) {
     const char* text = message ? message : "";
     switch (level) {
     case RC_UPSCALER_LOG_ERROR:
-        LOG_ERROR(Render_Vulkan, "[UpscalerPlugin] {}", text);
-        std::fprintf(stderr, "[UpscalerPlugin] ERROR: %s\n", text);
+        LOG_ERROR(Render_Vulkan, "[{}] {}", tag, text);
+        std::fprintf(stderr, "[%s] ERROR: %s\n", tag, text);
         std::fflush(stderr);
         break;
     case RC_UPSCALER_LOG_WARNING:
-        LOG_WARNING(Render_Vulkan, "[UpscalerPlugin] {}", text);
-        std::fprintf(stderr, "[UpscalerPlugin] WARN: %s\n", text);
+        LOG_WARNING(Render_Vulkan, "[{}] {}", tag, text);
+        std::fprintf(stderr, "[%s] WARN: %s\n", tag, text);
         std::fflush(stderr);
         break;
     default:
-        LOG_INFO(Render_Vulkan, "[UpscalerPlugin] {}", text);
-        std::fprintf(stderr, "[UpscalerPlugin] %s\n", text);
+        LOG_INFO(Render_Vulkan, "[{}] {}", tag, text);
+        std::fprintf(stderr, "[%s] %s\n", tag, text);
         std::fflush(stderr);
         break;
     }
+}
+
+void PluginLogCallback(int32_t level, const char* message) {
+    PluginLogCallbackImpl("UpscalerPlugin", level, message);
+}
+
+void FgPluginLogCallback(int32_t level, const char* message) {
+    PluginLogCallbackImpl("FgPlugin", level, message);
 }
 
 #ifdef _WIN32
@@ -58,8 +66,25 @@ std::wstring Utf8ToWide(const std::string& utf8) {
 } // namespace
 
 UpscalerPlugin& UpscalerPlugin::Instance() {
-    static UpscalerPlugin instance;
+    static UpscalerPlugin instance(false);
     return instance;
+}
+
+UpscalerPlugin& UpscalerPlugin::FgInstance() {
+    static UpscalerPlugin instance(true);
+    return instance;
+}
+
+UpscalerPlugin* UpscalerPlugin::ActiveFg() {
+    auto& fg = FgInstance();
+    if (fg.IsActive() && fg.SupportsFrameGen()) {
+        return &fg;
+    }
+    auto& sr = Instance();
+    if (sr.IsActive() && sr.SupportsFrameGen()) {
+        return &sr;
+    }
+    return nullptr;
 }
 
 UpscalerPlugin::~UpscalerPlugin() {
@@ -68,8 +93,9 @@ UpscalerPlugin::~UpscalerPlugin() {
 
 void UpscalerPlugin::Disable(const std::string& reason) {
     if (!failed_) {
-        LOG_WARNING(Render_Vulkan, "[UpscalerPlugin] Disabled: {}", reason);
-        std::fprintf(stderr, "[UpscalerPlugin] Disabled: %s\n", reason.c_str());
+        const char* tag = is_fg_slot_ ? "FgPlugin" : "UpscalerPlugin";
+        LOG_WARNING(Render_Vulkan, "[{}] Disabled: {}", tag, reason);
+        std::fprintf(stderr, "[%s] Disabled: %s\n", tag, reason.c_str());
         std::fflush(stderr);
     }
     failed_ = true;
@@ -94,7 +120,8 @@ bool UpscalerPlugin::EnsureLoaded() {
         return IsLoaded();
     }
     attempted_ = true;
-    path_ = EmulatorSettings.GetUpscalerPluginPath();
+    path_ = is_fg_slot_ ? EmulatorSettings.GetFgPluginPath()
+                        : EmulatorSettings.GetUpscalerPluginPath();
     if (path_.empty()) {
         return false;
     }
@@ -156,7 +183,7 @@ bool UpscalerPlugin::EnsureLoaded() {
 
     api_ = api;
     if (api_.set_logger) {
-        api_.set_logger(&PluginLogCallback);
+        api_.set_logger(is_fg_slot_ ? &FgPluginLogCallback : &PluginLogCallback);
     }
 
     caps_ = {};
@@ -168,10 +195,10 @@ bool UpscalerPlugin::EnsureLoaded() {
     }
 
     loaded_ = true;
-    LOG_INFO(Render_Vulkan,
-             "[UpscalerPlugin] Loaded '{}' (vendor='{}', path='{}', caps={:#x})",
-             Name(), caps_.vendor ? caps_.vendor : "Unknown", path_, caps_.flags);
-    std::fprintf(stderr, "[UpscalerPlugin] Loaded '%s' (%s) from %s (caps=0x%x)\n", Name(),
+    const char* tag = is_fg_slot_ ? "FgPlugin" : "UpscalerPlugin";
+    LOG_INFO(Render_Vulkan, "[{}] Loaded '{}' (vendor='{}', path='{}', caps={:#x})", tag, Name(),
+             caps_.vendor ? caps_.vendor : "Unknown", path_, caps_.flags);
+    std::fprintf(stderr, "[%s] Loaded '%s' (%s) from %s (caps=0x%x)\n", tag, Name(),
                  caps_.vendor ? caps_.vendor : "Unknown", path_.c_str(), caps_.flags);
     std::fflush(stderr);
     return true;
@@ -250,8 +277,9 @@ bool UpscalerPlugin::Initialize(vk::Instance instance, vk::PhysicalDevice physic
         return false;
     }
     initialized_ = true;
-    LOG_INFO(Render_Vulkan, "[UpscalerPlugin] Initialized '{}' successfully", Name());
-    std::fprintf(stderr, "[UpscalerPlugin] Initialized '%s'\n", Name());
+    const char* tag = is_fg_slot_ ? "FgPlugin" : "UpscalerPlugin";
+    LOG_INFO(Render_Vulkan, "[{}] Initialized '{}' successfully", tag, Name());
+    std::fprintf(stderr, "[%s] Initialized '%s'\n", tag, Name());
     std::fflush(stderr);
     return true;
 }

@@ -221,9 +221,12 @@ void Fsr3Pass::Shutdown() {
 
 void Fsr3Pass::DestroyPluginContext() {
     auto& plugin = UpscalerPlugin::Instance();
-    if (plugin_fg_ctx_created_ || plugin.HasFgContext()) {
+    if (UpscalerPlugin* fg_plugin = UpscalerPlugin::ActiveFg();
+        plugin_fg_ctx_created_ || (fg_plugin && fg_plugin->HasFgContext())) {
         scheduler_.Finish();
-        plugin.FgDestroyContext();
+        if (fg_plugin) {
+            fg_plugin->FgDestroyContext();
+        }
         plugin_fg_ctx_created_ = false;
     }
     if (plugin_ctx_created_ || plugin.HasContext()) {
@@ -489,7 +492,7 @@ bool Fsr3Pass::HandleTaaApplyPlugin(const ComputePassInput& input, const PassCon
         plugin_last_jy_ = jy;
         plugin_last_fg_valid_ = (plugin_last_depth_id_ && plugin_last_mv_id_);
         of_clean_valid_[ring_idx] = false;
-        if (fg_enabled_ && !plugin.SupportsFrameGen()) {
+        if (fg_enabled_ && !UpscalerPlugin::ActiveFg()) {
             ctx_max_render_w_ = std::max(ctx_max_render_w_, max_render_w);
             ctx_max_render_h_ = std::max(ctx_max_render_h_, max_render_h);
             // Allocate shared FI prepare surfaces on demand so FSR3-FG works with external SR.
@@ -856,7 +859,7 @@ bool Fsr3Pass::TryExecuteCompute(const ComputePassInput& input, const PassConfig
         const bool need_reactive =
             plugin_active
                 ? (UpscalerPlugin::Instance().WantsReactiveMask() ||
-                   (fg_enabled_ && !UpscalerPlugin::Instance().SupportsFrameGen()))
+                   (fg_enabled_ && !UpscalerPlugin::ActiveFg()))
                 : (cfg.reactive_mode != ReactiveMode::Off);
         if (bypass_mode != 1 && need_reactive) {
             ObserveMbDownsampleHalf(input);
@@ -1209,6 +1212,17 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
     }
     if (reset) {
         has_pending_fg_reset_ = true;
+    }
+    if (UpscalerPlugin::ActiveFg()) {
+        plugin_last_depth_id_ = cached_depth_id_;
+        plugin_last_depth_uid_ = depth_img->image_uid;
+        plugin_last_depth_view_ = depth_srv_view;
+        plugin_last_mv_id_ = mv_slot->image_id;
+        plugin_last_mv_uid_ = mv_img->image_uid;
+        plugin_last_mv_view_ = mv_slot->view;
+        plugin_last_jx_ = jx;
+        plugin_last_jy_ = jy;
+        plugin_last_fg_valid_ = (plugin_last_depth_id_ && plugin_last_mv_id_);
     }
     last_fg_inputs_ = FgFrameInputs{
         .valid = true,
@@ -1682,9 +1696,8 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
                                ExternalImageResource& out_interp, FfxSurfaceFormat interp_format,
                                u32 width, u32 height, bool is_hdr, const FgConfig& cfg,
                                float* out_frame_delta_ms) {
-    auto& plugin = UpscalerPlugin::Instance();
-    if (plugin.IsActive() && plugin.SupportsFrameGen()) {
-        if (!cfg.enabled || !plugin_ctx_created_ || !plugin_last_fg_valid_ ||
+    if (UpscalerPlugin* fg_plugin = UpscalerPlugin::ActiveFg()) {
+        if (!cfg.enabled || (!plugin_ctx_created_ && !ctx_created_) || !plugin_last_fg_valid_ ||
             !present_color.image || !present_color.srv_view || !out_interp.image ||
             !out_interp.uav_view || width < 64 || height < 64) {
             return false;
@@ -1702,7 +1715,7 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
             plugin_fg_format_ != present_color.vk_format) {
             if (plugin_fg_ctx_created_) {
                 scheduler_.Finish();
-                plugin.FgDestroyContext();
+                fg_plugin->FgDestroyContext();
                 plugin_fg_ctx_created_ = false;
             }
             const RcUpscalerFgCreateDesc fg_desc{
@@ -1715,7 +1728,7 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
                 .flags = (is_hdr ? RC_UPSCALER_CREATE_HDR : 0u) | RC_UPSCALER_CREATE_DEPTH_INVERTED,
             };
             scheduler_.EndRendering();
-            if (!plugin.FgCreateContext(scheduler_.CommandBuffer(), fg_desc)) {
+            if (!fg_plugin->FgCreateContext(scheduler_.CommandBuffer(), fg_desc)) {
                 return false;
             }
             plugin_fg_ctx_created_ = true;
@@ -1787,7 +1800,7 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
         fg.multi_frame_index = 1u;
         fg.flags = reset ? RC_UPSCALER_FRAME_RESET : 0u;
 
-        const bool ok = plugin.FgDispatch(fg);
+        const bool ok = fg_plugin->FgDispatch(fg);
         SyncImageState(*depth_img, ext_depth);
         SyncImageState(*mv_img, ext_mv);
         if (out_frame_delta_ms) {
