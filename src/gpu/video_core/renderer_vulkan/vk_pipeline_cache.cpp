@@ -1066,6 +1066,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              AmdGpu::Liverpool* liverpool_, u32 sparse_page_shift)
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes}, layouts{instance} {
+    ConfigureAtomicReduce(
+        instance.SupportsSubgroupAtomicReduce(vk::ShaderStageFlagBits::eCompute),
+        instance.SupportsSubgroupAtomicReduce(vk::ShaderStageFlagBits::eFragment));
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),

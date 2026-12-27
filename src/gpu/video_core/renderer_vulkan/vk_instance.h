@@ -428,6 +428,15 @@ public:
         return vk11_props.subgroupSize;
     }
 
+    /// Returns true when subgroup basic/vote/arithmetic ops are supported for the given stage.
+    bool SupportsSubgroupAtomicReduce(vk::ShaderStageFlagBits stage) const {
+        const auto required_ops = vk::SubgroupFeatureFlagBits::eBasic |
+                                  vk::SubgroupFeatureFlagBits::eVote |
+                                  vk::SubgroupFeatureFlagBits::eArithmetic;
+        return (vk11_props.subgroupSupportedStages & stage) &&
+               ((vk11_props.subgroupSupportedOperations & required_ops) == required_ops);
+    }
+
     /// Returns the maximum size of compute shared memory.
     u32 MaxComputeSharedMemorySize() const {
         return properties.limits.maxComputeSharedMemorySize;
