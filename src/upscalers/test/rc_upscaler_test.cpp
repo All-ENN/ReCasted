@@ -259,5 +259,8 @@ extern "C" RC_UPSCALER_EXPORT int32_t RC_UpscalerGetApi(uint32_t host_abi,
     out_api->dispatch = &Dispatch;
     out_api->destroy_context = &DestroyContext;
     out_api->shutdown = &Shutdown;
+    out_api->fg_create_context = nullptr;
+    out_api->fg_dispatch = nullptr;
+    out_api->fg_destroy_context = nullptr;
     return 1;
 }

@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define RC_UPSCALER_PLUGIN_ABI_VERSION 1u
+#define RC_UPSCALER_PLUGIN_ABI_VERSION 2u
 #define RC_UPSCALER_PLUGIN_ENTRY_NAME  "RC_UpscalerGetApi"
 
 /* Log severity passed to RcUpscalerLogFn. */
@@ -33,6 +33,8 @@ enum RcUpscalerCapFlags {
     /* Host converts color/output between R11G11B10_FLOAT and R16G16B16A16_SFLOAT around dispatch. */
     RC_UPSCALER_CAP_NEEDS_RGBA16F_IO = 1u << 3,
     RC_UPSCALER_CAP_SUPPORTS_DEBUG_VIEW = 1u << 4,
+    /* Plugin implements optional fg_create_context / fg_dispatch / fg_destroy_context callbacks. */
+    RC_UPSCALER_CAP_SUPPORTS_FRAME_GEN = 1u << 5,
 };
 
 /* Context creation flags in RcUpscalerCreateDesc.flags. */
@@ -115,6 +117,41 @@ typedef struct RcUpscalerFrame {
     uint32_t flags; /* RcUpscalerFrameFlags bitmask */
 } RcUpscalerFrame;
 
+/* ABI v2 optional Frame Generation structures. */
+typedef struct RcUpscalerFgCreateDesc {
+    uint32_t struct_size;
+    uint32_t display_width;
+    uint32_t display_height;
+    uint32_t render_width;
+    uint32_t render_height;
+    VkFormat backbuffer_format;
+    uint32_t flags; /* RcUpscalerCreateFlags subset: HDR, DEPTH_INVERTED */
+} RcUpscalerFgCreateDesc;
+
+typedef struct RcUpscalerFgFrame {
+    uint32_t struct_size;
+    VkCommandBuffer cmd;
+    /* backbuffer, hudless, motion_vectors are in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+     * depth is in VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL (aspect = DEPTH_BIT);
+     * output is in VK_IMAGE_LAYOUT_GENERAL (storage/transfer capable). */
+    RcUpscalerImage backbuffer;
+    RcUpscalerImage hudless;        /* Optional (image == VK_NULL_HANDLE when absent) */
+    RcUpscalerImage depth;
+    RcUpscalerImage motion_vectors;
+    RcUpscalerImage output;
+    float jitter_x;
+    float jitter_y;
+    float mv_scale_x;
+    float mv_scale_y;
+    float camera_near;
+    float camera_far;
+    float fov_y_rad;
+    float frame_delta_ms;
+    uint32_t multi_frame_count; /* 1 for 2x interpolation */
+    uint32_t multi_frame_index; /* 1 .. multi_frame_count */
+    uint32_t flags;             /* RcUpscalerFrameFlags: RESET */
+} RcUpscalerFgFrame;
+
 typedef struct RcUpscalerApi {
     uint32_t struct_size;
     uint32_t abi_version; /* Must equal RC_UPSCALER_PLUGIN_ABI_VERSION */
@@ -149,6 +186,11 @@ typedef struct RcUpscalerApi {
 
     /* Required: shuts down plugin resources before vkDestroyDevice. */
     void (*shutdown)(void);
+
+    /* Optional ABI v2 Frame Generation callbacks (may be NULL). */
+    int32_t (*fg_create_context)(VkCommandBuffer cmd, const RcUpscalerFgCreateDesc* desc);
+    int32_t (*fg_dispatch)(const RcUpscalerFgFrame* frame);
+    void (*fg_destroy_context)(void);
 } RcUpscalerApi;
 
 typedef int32_t (*PFN_RC_UpscalerGetApi)(uint32_t host_abi, RcUpscalerApi* out_api);

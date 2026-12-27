@@ -221,6 +221,11 @@ void Fsr3Pass::Shutdown() {
 
 void Fsr3Pass::DestroyPluginContext() {
     auto& plugin = UpscalerPlugin::Instance();
+    if (plugin_fg_ctx_created_ || plugin.HasFgContext()) {
+        scheduler_.Finish();
+        plugin.FgDestroyContext();
+        plugin_fg_ctx_created_ = false;
+    }
     if (plugin_ctx_created_ || plugin.HasContext()) {
         scheduler_.Finish();
         plugin.DestroyContext();
@@ -234,6 +239,12 @@ void Fsr3Pass::DestroyPluginContext() {
     plugin_render_h_ = 0;
     plugin_upscale_w_ = 0;
     plugin_upscale_h_ = 0;
+    plugin_fg_display_w_ = 0;
+    plugin_fg_display_h_ = 0;
+    plugin_fg_render_w_ = 0;
+    plugin_fg_render_h_ = 0;
+    plugin_fg_format_ = vk::Format::eUndefined;
+    plugin_last_fg_valid_ = false;
 }
 
 bool Fsr3Pass::EnsurePluginContext(u32 render_w, u32 render_h, u32 upscale_w, u32 upscale_h,
@@ -323,7 +334,7 @@ bool Fsr3Pass::EnsurePluginContext(u32 render_w, u32 render_h, u32 upscale_w, u3
     return true;
 }
 
-bool Fsr3Pass::HandleTaaApplyPlugin(const ComputePassInput& /*input*/, const PassConfig& cfg,
+bool Fsr3Pass::HandleTaaApplyPlugin(const ComputePassInput& input, const PassConfig& cfg,
                                     VideoCore::Image& color_img, VideoCore::Image& mv_img,
                                     VideoCore::Image& depth_img, VideoCore::Image& output_img,
                                     vk::ImageView color_view, vk::ImageView mv_view,
@@ -453,6 +464,40 @@ bool Fsr3Pass::HandleTaaApplyPlugin(const ComputePassInput& /*input*/, const Pas
     SyncImageState(mv_img, ext_mv);
     SyncImageState(depth_img, ext_depth);
     SyncImageState(output_img, ext_output);
+
+    if (ok) {
+        plugin_last_depth_id_ = cached_depth_id_;
+        plugin_last_depth_uid_ = depth_img.image_uid;
+        plugin_last_depth_view_ = depth_view;
+        plugin_last_mv_id_ = VideoCore::ImageId{};
+        for (const auto& s : input.images) {
+            if (s.view == mv_view && !s.is_written) {
+                plugin_last_mv_id_ = s.image_id;
+                break;
+            }
+        }
+        plugin_last_mv_uid_ = mv_img.image_uid;
+        plugin_last_mv_view_ = mv_view;
+        plugin_last_jx_ = jx;
+        plugin_last_jy_ = jy;
+        plugin_last_fg_valid_ = (plugin_last_depth_id_ && plugin_last_mv_id_);
+        if (reset) {
+            has_pending_fg_reset_ = true;
+        }
+        last_fg_inputs_ = FgFrameInputs{
+            .valid = plugin_last_fg_valid_,
+            .reset = reset,
+            .ring_index = 0,
+            .render_w = render_w,
+            .render_h = render_h,
+            .upscale_w = upscale_w,
+            .upscale_h = upscale_h,
+            .frame_delta_ms = frame_delta_ms,
+            .camera_near = camera_near_,
+            .camera_far = camera_far_,
+            .camera_fov_y_rad = camera_fov_y_rad_,
+        };
+    }
 
     if (ok && !plugin_first_apply_logged_) {
         plugin_first_apply_logged_ = true;
@@ -1571,6 +1616,120 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
                                ExternalImageResource& out_interp, FfxSurfaceFormat interp_format,
                                u32 width, u32 height, bool is_hdr, const FgConfig& cfg,
                                float* out_frame_delta_ms) {
+    auto& plugin = UpscalerPlugin::Instance();
+    if (plugin.IsActive() && plugin.SupportsFrameGen()) {
+        if (!cfg.enabled || !plugin_ctx_created_ || !plugin_last_fg_valid_ ||
+            !present_color.image || !present_color.srv_view || !out_interp.image ||
+            !out_interp.uav_view || width < 64 || height < 64) {
+            return false;
+        }
+        VideoCore::Image* depth_img =
+            texture_cache_.TryGetImage(plugin_last_depth_id_, plugin_last_depth_uid_);
+        VideoCore::Image* mv_img =
+            texture_cache_.TryGetImage(plugin_last_mv_id_, plugin_last_mv_uid_);
+        if (!depth_img || !depth_img->backing || !mv_img || !mv_img->backing) {
+            return false;
+        }
+        if (!plugin_fg_ctx_created_ || plugin_fg_display_w_ != width ||
+            plugin_fg_display_h_ != height || plugin_fg_render_w_ != last_fg_inputs_.render_w ||
+            plugin_fg_render_h_ != last_fg_inputs_.render_h ||
+            plugin_fg_format_ != present_color.vk_format) {
+            if (plugin_fg_ctx_created_) {
+                scheduler_.Finish();
+                plugin.FgDestroyContext();
+                plugin_fg_ctx_created_ = false;
+            }
+            const RcUpscalerFgCreateDesc fg_desc{
+                .struct_size = sizeof(RcUpscalerFgCreateDesc),
+                .display_width = width,
+                .display_height = height,
+                .render_width = last_fg_inputs_.render_w,
+                .render_height = last_fg_inputs_.render_h,
+                .backbuffer_format = static_cast<VkFormat>(present_color.vk_format),
+                .flags = (is_hdr ? RC_UPSCALER_CREATE_HDR : 0u) | RC_UPSCALER_CREATE_DEPTH_INVERTED,
+            };
+            scheduler_.EndRendering();
+            if (!plugin.FgCreateContext(scheduler_.CommandBuffer(), fg_desc)) {
+                return false;
+            }
+            plugin_fg_ctx_created_ = true;
+            plugin_fg_display_w_ = width;
+            plugin_fg_display_h_ = height;
+            plugin_fg_render_w_ = last_fg_inputs_.render_w;
+            plugin_fg_render_h_ = last_fg_inputs_.render_h;
+            plugin_fg_format_ = present_color.vk_format;
+            first_fg_frame_ = true;
+        }
+
+        const bool reset = first_fg_frame_ || has_pending_fg_reset_;
+        first_fg_frame_ = false;
+        has_pending_fg_reset_ = false;
+
+        runtime_.Transit(depth_img, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+                         vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eShaderRead);
+        runtime_.FlushBarriers();
+        scheduler_.EndRendering();
+        const vk::CommandBuffer cmd = scheduler_.CommandBuffer();
+
+        ExternalImageResource ext_depth{};
+        ExternalImageResource ext_mv{};
+        InitExternalFromImage(*depth_img, plugin_last_depth_view_, {}, ext_depth);
+        InitExternalFromImage(*mv_img, plugin_last_mv_view_, {}, ext_mv);
+        ext_depth.vk_format = vk::Format::eR32Sfloat;
+
+        BarrierExternal(cmd, present_color, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        if (hudless_color && hudless_color->image) {
+            BarrierExternal(cmd, *hudless_color, vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead);
+        }
+        BarrierExternal(cmd, ext_depth, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead, vk::ImageAspectFlagBits::eDepth);
+        BarrierExternal(cmd, ext_mv, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        BarrierExternal(cmd, out_interp, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+
+        RcUpscalerFgFrame fg{};
+        fg.struct_size = sizeof(fg);
+        fg.cmd = static_cast<VkCommandBuffer>(cmd);
+        fg.backbuffer = ToPluginImage(present_color, width, height, vk::ImageAspectFlagBits::eColor);
+        if (hudless_color && hudless_color->image) {
+            fg.hudless = ToPluginImage(*hudless_color, width, height, vk::ImageAspectFlagBits::eColor);
+        }
+        fg.depth = ToPluginImage(ext_depth, depth_img->info.size.width, depth_img->info.size.height,
+                                 vk::ImageAspectFlagBits::eDepth);
+        fg.motion_vectors = ToPluginImage(ext_mv, mv_img->info.size.width, mv_img->info.size.height,
+                                          vk::ImageAspectFlagBits::eColor);
+        fg.output = ToPluginImage(out_interp, width, height, vk::ImageAspectFlagBits::eColor);
+        fg.output.view = static_cast<VkImageView>(out_interp.uav_view);
+        fg.jitter_x = plugin_last_jx_;
+        fg.jitter_y = plugin_last_jy_;
+        fg.mv_scale_x = -1.0f;
+        fg.mv_scale_y = -1.0f;
+        fg.camera_near = last_fg_inputs_.camera_near;
+        fg.camera_far = last_fg_inputs_.camera_far;
+        fg.fov_y_rad = last_fg_inputs_.camera_fov_y_rad;
+        fg.frame_delta_ms = last_fg_inputs_.frame_delta_ms;
+        fg.multi_frame_count = 1u;
+        fg.multi_frame_index = 1u;
+        fg.flags = reset ? RC_UPSCALER_FRAME_RESET : 0u;
+
+        const bool ok = plugin.FgDispatch(fg);
+        SyncImageState(*depth_img, ext_depth);
+        SyncImageState(*mv_img, ext_mv);
+        if (out_frame_delta_ms) {
+            *out_frame_delta_ms = last_fg_inputs_.frame_delta_ms;
+        }
+        return ok;
+    }
+
     if (!cfg.enabled || !ctx_created_ || !backend_ || !last_fg_inputs_.valid) {
         return false;
     }

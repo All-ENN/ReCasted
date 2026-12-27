@@ -160,14 +160,17 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 
     if (EmulatorSettings.IsFsr3FgEnabled()) {
-        if (UpscalerPlugin::Instance().IsActive()) {
+        const bool plugin_fg =
+            UpscalerPlugin::Instance().IsActive() && UpscalerPlugin::Instance().SupportsFrameGen();
+        if (UpscalerPlugin::Instance().IsActive() && !plugin_fg) {
             LOG_WARNING(Render_Vulkan,
-                        "RC_FSR3_FG=1 is not supported with external upscaler plugins yet; "
-                        "Frame Generation disabled.");
+                        "RC_FSR3_FG=1 is not supported by active upscaler plugin '{}'; "
+                        "Frame Generation disabled.",
+                        UpscalerPlugin::Instance().Name());
             std::fprintf(stderr,
-                         "[FSR3-FG] Disabled: external upscaler plugin active.\n");
+                         "[FSR3-FG] Disabled: external upscaler plugin does not expose FG.\n");
             std::fflush(stderr);
-        } else if (!EmulatorSettings.IsFsr3Enabled() || !rasterizer->GetFsr3Pass()) {
+        } else if (!plugin_fg && (!EmulatorSettings.IsFsr3Enabled() || !rasterizer->GetFsr3Pass())) {
             LOG_WARNING(Render_Vulkan,
                         "RC_FSR3_FG=1 requires RC_FSR3=1 and a supported GPU; Frame Generation "
                         "disabled.");

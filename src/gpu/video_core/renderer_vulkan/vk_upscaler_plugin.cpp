@@ -286,7 +286,43 @@ void UpscalerPlugin::DestroyContext() {
     context_created_ = false;
 }
 
+bool UpscalerPlugin::FgCreateContext(vk::CommandBuffer cmd, const RcUpscalerFgCreateDesc& desc) {
+    if (!IsActive() || !SupportsFrameGen()) {
+        return false;
+    }
+    if (!api_.fg_create_context(static_cast<VkCommandBuffer>(cmd), &desc)) {
+        fg_failed_ = true;
+        LOG_WARNING(Render_Vulkan, "[UpscalerPlugin] fg_create_context failed; FG disabled");
+        std::fprintf(stderr, "[UpscalerPlugin] WARN: fg_create_context failed; FG disabled\n");
+        std::fflush(stderr);
+        return false;
+    }
+    fg_context_created_ = true;
+    return true;
+}
+
+bool UpscalerPlugin::FgDispatch(const RcUpscalerFgFrame& frame) {
+    if (!IsActive() || !fg_context_created_ || fg_failed_) {
+        return false;
+    }
+    if (!api_.fg_dispatch(&frame)) {
+        LOG_ERROR(Render_Vulkan, "[UpscalerPlugin] fg_dispatch failed");
+        return false;
+    }
+    return true;
+}
+
+void UpscalerPlugin::FgDestroyContext() {
+    if (fg_context_created_ && api_.fg_destroy_context) {
+        api_.fg_destroy_context();
+    }
+    fg_context_created_ = false;
+}
+
 void UpscalerPlugin::Shutdown() {
+    if (fg_context_created_) {
+        FgDestroyContext();
+    }
     if (context_created_) {
         DestroyContext();
     }
@@ -294,6 +330,7 @@ void UpscalerPlugin::Shutdown() {
         api_.shutdown();
     }
     initialized_ = false;
+    fg_failed_ = false;
     UnloadLibrary();
 }
 

@@ -47,6 +47,15 @@ public:
     /// Destroys the active upscaler context (caller ensures GPU idle).
     void DestroyContext();
 
+    /// Creates/recreates optional Frame Generation context.
+    bool FgCreateContext(vk::CommandBuffer cmd, const RcUpscalerFgCreateDesc& desc);
+
+    /// Records one optional Frame Generation dispatch.
+    bool FgDispatch(const RcUpscalerFgFrame& frame);
+
+    /// Destroys optional Frame Generation context.
+    void FgDestroyContext();
+
     /// Shuts down plugin state and unloads the dynamic library.
     void Shutdown();
 
@@ -63,6 +72,16 @@ public:
 
     [[nodiscard]] bool HasContext() const noexcept {
         return context_created_ && !failed_;
+    }
+
+    [[nodiscard]] bool HasFgContext() const noexcept {
+        return fg_context_created_ && !fg_failed_ && !failed_;
+    }
+
+    [[nodiscard]] bool SupportsFrameGen() const noexcept {
+        return (caps_.flags & RC_UPSCALER_CAP_SUPPORTS_FRAME_GEN) != 0 &&
+               api_.fg_create_context && api_.fg_dispatch && api_.fg_destroy_context &&
+               !fg_failed_;
     }
 
     [[nodiscard]] const RcUpscalerCaps& Caps() const noexcept {
@@ -107,6 +126,8 @@ private:
     bool loaded_{false};
     bool initialized_{false};
     bool context_created_{false};
+    bool fg_context_created_{false};
+    bool fg_failed_{false};
     bool failed_{false};
 };
 
