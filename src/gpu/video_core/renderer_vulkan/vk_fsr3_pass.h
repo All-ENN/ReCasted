@@ -185,6 +185,18 @@ private:
     void DestroyFgContexts();
     void DestroyHudlessRaw();
     void ObserveMbDownsampleHalf(const ComputePassInput& input);
+    bool EnsurePluginContext(u32 render_w, u32 render_h, u32 upscale_w, u32 upscale_h,
+                             u32 max_render_w, u32 max_render_h, u32 max_upscale_w,
+                             u32 max_upscale_h);
+    void DestroyPluginContext();
+    bool HandleTaaApplyPlugin(const ComputePassInput& input, const PassConfig& cfg,
+                              VideoCore::Image& color_img, VideoCore::Image& mv_img,
+                              VideoCore::Image& depth_img, VideoCore::Image& output_img,
+                              vk::ImageView color_view, vk::ImageView mv_view,
+                              vk::ImageView depth_view, vk::ImageView output_view,
+                              VideoCore::Image* opaque_img, vk::ImageView opaque_view,
+                              u32 render_w, u32 render_h, u32 upscale_w, u32 upscale_h,
+                              float jx, float jy, bool reset, float frame_delta_ms);
     bool HandleTaaApply(const ComputePassInput& input, const PassConfig& cfg);
     bool HandleTaaSharpen(const ComputePassInput& input, const PassConfig& cfg);
 
@@ -205,6 +217,14 @@ private:
 
     ManagedImage reactive_mask_tex_{};
     ManagedImage pre_mb_color_tex_{};
+    ManagedImage plugin_color_rgba16f_tex_{};
+    ManagedImage plugin_output_rgba16f_tex_{};
+    bool plugin_ctx_created_{false};
+    u32 plugin_render_w_{0};
+    u32 plugin_render_h_{0};
+    u32 plugin_upscale_w_{0};
+    u32 plugin_upscale_h_{0};
+    bool plugin_first_apply_logged_{false};
     std::array<ManagedImage, 2> dilated_depth_tex_{};
     std::array<ManagedImage, 2> dilated_mv_tex_{};
     std::array<ManagedImage, 2> reconstructed_depth_tex_{};

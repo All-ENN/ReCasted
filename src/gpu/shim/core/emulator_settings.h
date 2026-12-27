@@ -86,6 +86,13 @@ public:
     bool IsDumpShaders() { static const auto value = Flag("RC_DUMP_SHADERS", "BB_DUMP_SHADERS", false); return value; }
     bool IsFsrEnabled() { static const auto value = Flag("RC_FSR1", "BB_FSR1", false); return value; }
     bool IsFsr3Enabled() { static const auto value = Flag("RC_FSR3", nullptr, false); return value; }
+    std::string GetUpscalerPluginPath() {
+        static const std::string value = []() -> std::string {
+            const char* v = std::getenv("RC_UPSCALER_PLUGIN");
+            return (v && v[0] != '\0') ? std::string(v) : std::string{};
+        }();
+        return value;
+    }
     float GetFsr3Sharpness() {
         static const auto value =
             static_cast<float>(std::clamp(Number("RC_FSR3_SHARPNESS", nullptr, 50), 0L, 100L)) /

@@ -15,6 +15,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_upscaler_plugin.h"
 
 #include <vk_mem_alloc.h>
 
@@ -203,6 +204,7 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
 }
 
 Instance::~Instance() {
+    UpscalerPlugin::Instance().Shutdown();
     ImGui::Core::Shutdown(GetDevice());
     vmaDestroyAllocator(allocator);
 }
@@ -253,7 +255,8 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    boost::container::static_vector<const char*, 32> enabled_extensions;
+    std::vector<const char*> enabled_extensions;
+    enabled_extensions.reserve(40);
     const auto add_extension = [&](std::string_view extension) -> bool {
         const auto result =
             std::find_if(available_extensions.begin(), available_extensions.end(),
@@ -687,6 +690,21 @@ bool Instance::CreateDevice() {
         device_chain.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
     }
 
+    auto& upscaler_plugin = UpscalerPlugin::Instance();
+    const auto plugin_dev_exts =
+        upscaler_plugin.QueryDeviceExtensions(*instance, physical_device, available_extensions);
+    for (const char* ext : plugin_dev_exts) {
+        const bool already = std::any_of(enabled_extensions.begin(), enabled_extensions.end(),
+                                         [ext](const char* e) { return std::strcmp(e, ext) == 0; });
+        if (!already) {
+            LOG_INFO(Render_Vulkan, "Enabling extension (upscaler plugin): {}", ext);
+            enabled_extensions.push_back(ext);
+        }
+    }
+    auto& dev_ci = device_chain.get<vk::DeviceCreateInfo>();
+    dev_ci.enabledExtensionCount = static_cast<u32>(enabled_extensions.size());
+    dev_ci.ppEnabledExtensionNames = enabled_extensions.data();
+
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {
         LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
@@ -695,6 +713,13 @@ bool Instance::CreateDevice() {
     device = std::move(dev);
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+
+    if (upscaler_plugin.IsLoaded()) {
+        upscaler_plugin.Initialize(*instance, physical_device, *device,
+                                   VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
+                                   VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
+                                   queue_family_index);
+    }
 
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);

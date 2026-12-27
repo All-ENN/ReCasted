@@ -22,6 +22,7 @@
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_upscaler_plugin.h"
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -286,7 +287,35 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
                VK_VERSION_MAJOR(available_version), VK_VERSION_MINOR(available_version));
 
     const auto layers = GetInstanceLayers(enable_validation, enable_crash_diagnostic);
-    const auto extensions = GetLayerExtensions(GetInstanceExtensions(window_type, true), layers);
+    auto extensions = GetLayerExtensions(GetInstanceExtensions(window_type, true), layers);
+
+    // Query optional external upscaler plugin instance extensions before vkCreateInstance.
+    auto& upscaler_plugin = UpscalerPlugin::Instance();
+    const auto plugin_inst_exts = upscaler_plugin.QueryInstanceExtensions();
+    if (!plugin_inst_exts.empty()) {
+        const auto [props_res, avail_props] = vk::enumerateInstanceExtensionProperties();
+        if (props_res == vk::Result::eSuccess) {
+            for (const char* req : plugin_inst_exts) {
+                const bool already = std::any_of(extensions.begin(), extensions.end(),
+                                                 [req](const char* e) {
+                                                     return std::strcmp(e, req) == 0;
+                                                 });
+                if (already) {
+                    continue;
+                }
+                const bool supported =
+                    std::any_of(avail_props.begin(), avail_props.end(), [req](const auto& p) {
+                        return std::strcmp(p.extensionName, req) == 0;
+                    });
+                if (!supported) {
+                    upscaler_plugin.Disable(std::string("required instance extension unavailable: ") +
+                                            req);
+                    break;
+                }
+                extensions.push_back(req);
+            }
+        }
+    }
 
     const vk::ApplicationInfo application_info = {
         .pApplicationName = "shadPS4",

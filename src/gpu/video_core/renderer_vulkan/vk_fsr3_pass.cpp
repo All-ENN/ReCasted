@@ -18,6 +18,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_upscaler_plugin.h"
 #include "video_core/skipcache/skipcache.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_view.h"
@@ -85,6 +86,83 @@ void SyncImageState(VideoCore::Image& img, const ExternalImageResource& ext) {
     VideoCore::Skipcache::Framework::Instance().BumpLayoutGen();
 }
 
+void BarrierExternal(vk::CommandBuffer cmd, ExternalImageResource& ext, vk::ImageLayout new_layout,
+                     vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
+                     vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor) {
+    if (!ext.image) {
+        return;
+    }
+    if (ext.layout == new_layout && ext.stage == dst_stage && ext.access == dst_access) {
+        return;
+    }
+    const vk::ImageMemoryBarrier2 barrier{
+        .srcStageMask = ext.stage ? ext.stage : vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = ext.access,
+        .dstStageMask = dst_stage,
+        .dstAccessMask = dst_access,
+        .oldLayout = ext.layout,
+        .newLayout = new_layout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = ext.image,
+        .subresourceRange =
+            vk::ImageSubresourceRange{
+                .aspectMask = aspect,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+    };
+    const vk::DependencyInfo dep{
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &barrier,
+    };
+    cmd.pipelineBarrier2(dep);
+    ext.layout = new_layout;
+    ext.stage = dst_stage;
+    ext.access = dst_access;
+}
+
+void BlitExternalToExternal(vk::CommandBuffer cmd, ExternalImageResource& src,
+                            ExternalImageResource& dst, u32 width, u32 height) {
+    BarrierExternal(cmd, src, vk::ImageLayout::eTransferSrcOptimal,
+                    vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferRead);
+    BarrierExternal(cmd, dst, vk::ImageLayout::eTransferDstOptimal,
+                    vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferWrite);
+    const vk::ImageBlit region{
+        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .srcOffsets = std::array<vk::Offset3D, 2>{
+            vk::Offset3D{0, 0, 0},
+            vk::Offset3D{static_cast<s32>(width), static_cast<s32>(height), 1}},
+        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .dstOffsets = std::array<vk::Offset3D, 2>{
+            vk::Offset3D{0, 0, 0},
+            vk::Offset3D{static_cast<s32>(width), static_cast<s32>(height), 1}},
+    };
+    cmd.blitImage(src.image, vk::ImageLayout::eTransferSrcOptimal, dst.image,
+                  vk::ImageLayout::eTransferDstOptimal, 1, &region, vk::Filter::eNearest);
+}
+
+RcUpscalerImage ToPluginImage(const ExternalImageResource& ext, u32 width, u32 height,
+                              vk::ImageAspectFlags aspect) {
+    return RcUpscalerImage{
+        .image = static_cast<VkImage>(ext.image),
+        .view = static_cast<VkImageView>(ext.srv_view ? ext.srv_view : ext.uav_view),
+        .range =
+            VkImageSubresourceRange{
+                .aspectMask = static_cast<VkImageAspectFlags>(aspect),
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        .format = static_cast<VkFormat>(ext.vk_format),
+        .width = width,
+        .height = height,
+    };
+}
+
 bool IsOfHalfEnabled() {
     static const bool enabled = []() {
         const char* v = std::getenv("RC_FSR3_FG_OF_HALF");
@@ -133,11 +211,258 @@ Fsr3Pass::~Fsr3Pass() {
 }
 
 void Fsr3Pass::Shutdown() {
+    DestroyPluginContext();
     DestroyContext();
     if (backend_) {
         backend_->Shutdown();
         backend_.reset();
     }
+}
+
+void Fsr3Pass::DestroyPluginContext() {
+    auto& plugin = UpscalerPlugin::Instance();
+    if (plugin_ctx_created_ || plugin.HasContext()) {
+        scheduler_.Finish();
+        plugin.DestroyContext();
+        plugin_ctx_created_ = false;
+    }
+    if (backend_) {
+        backend_->DestroyManagedImage(plugin_color_rgba16f_tex_);
+        backend_->DestroyManagedImage(plugin_output_rgba16f_tex_);
+    }
+    plugin_render_w_ = 0;
+    plugin_render_h_ = 0;
+    plugin_upscale_w_ = 0;
+    plugin_upscale_h_ = 0;
+}
+
+bool Fsr3Pass::EnsurePluginContext(u32 render_w, u32 render_h, u32 upscale_w, u32 upscale_h,
+                                   u32 max_render_w, u32 max_render_h, u32 max_upscale_w,
+                                   u32 max_upscale_h) {
+    auto& plugin = UpscalerPlugin::Instance();
+    if (!plugin.IsActive()) {
+        return false;
+    }
+    if (plugin_ctx_created_ && plugin_render_w_ == render_w && plugin_render_h_ == render_h &&
+        plugin_upscale_w_ == upscale_w && plugin_upscale_h_ == upscale_h) {
+        return true;
+    }
+    DestroyPluginContext();
+
+    if (!backend_) {
+        backend_ = std::make_unique<Backend>(instance_, scheduler_, runtime_, false);
+    }
+
+    if (plugin.WantsReactiveMask()) {
+        FfxCreateResourceDescription rdesc{};
+        rdesc.heapType = FFX_HEAP_TYPE_DEFAULT;
+        rdesc.resourceDescription.type = FFX_RESOURCE_TYPE_TEXTURE2D;
+        rdesc.resourceDescription.format = FFX_SURFACE_FORMAT_R8_UNORM;
+        rdesc.resourceDescription.width = max_render_w;
+        rdesc.resourceDescription.height = max_render_h;
+        rdesc.resourceDescription.depth = 1;
+        rdesc.resourceDescription.mipCount = 1;
+        rdesc.resourceDescription.usage = FFX_RESOURCE_USAGE_UAV;
+        rdesc.initData = {};
+        rdesc.initialState = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
+        rdesc.name = L"PluginReactiveMask";
+        if (!backend_->EnsureManagedImage(reactive_mask_tex_, rdesc)) {
+            plugin.Disable("failed to allocate reactive mask image");
+            return false;
+        }
+    }
+
+    if (plugin.NeedsRgba16fIo()) {
+        FfxCreateResourceDescription cdesc{};
+        cdesc.heapType = FFX_HEAP_TYPE_DEFAULT;
+        cdesc.resourceDescription.type = FFX_RESOURCE_TYPE_TEXTURE2D;
+        cdesc.resourceDescription.format = FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+        cdesc.resourceDescription.width = max_render_w;
+        cdesc.resourceDescription.height = max_render_h;
+        cdesc.resourceDescription.depth = 1;
+        cdesc.resourceDescription.mipCount = 1;
+        cdesc.resourceDescription.usage = FFX_RESOURCE_USAGE_UAV;
+        cdesc.initialState = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
+        cdesc.name = L"PluginColorRGBA16F";
+
+        FfxCreateResourceDescription odesc = cdesc;
+        odesc.resourceDescription.width = max_upscale_w;
+        odesc.resourceDescription.height = max_upscale_h;
+        odesc.name = L"PluginOutputRGBA16F";
+        if (!backend_->EnsureManagedImage(plugin_color_rgba16f_tex_, cdesc) ||
+            !backend_->EnsureManagedImage(plugin_output_rgba16f_tex_, odesc)) {
+            plugin.Disable("failed to allocate RGBA16F I/O images");
+            return false;
+        }
+    }
+
+    const RcUpscalerCreateDesc desc{
+        .struct_size = sizeof(RcUpscalerCreateDesc),
+        .render_width = render_w,
+        .render_height = render_h,
+        .upscale_width = upscale_w,
+        .upscale_height = upscale_h,
+        .max_render_width = max_render_w,
+        .max_render_height = max_render_h,
+        .max_upscale_width = max_upscale_w,
+        .max_upscale_height = max_upscale_h,
+        .flags = RC_UPSCALER_CREATE_HDR | RC_UPSCALER_CREATE_DEPTH_INVERTED |
+                 RC_UPSCALER_CREATE_LOW_RES_MV,
+    };
+
+    scheduler_.EndRendering();
+    if (!plugin.CreateContext(scheduler_.CommandBuffer(), desc)) {
+        return false;
+    }
+    plugin_ctx_created_ = true;
+    plugin_render_w_ = render_w;
+    plugin_render_h_ = render_h;
+    plugin_upscale_w_ = upscale_w;
+    plugin_upscale_h_ = upscale_h;
+    first_frame_after_create_ = true;
+    return true;
+}
+
+bool Fsr3Pass::HandleTaaApplyPlugin(const ComputePassInput& /*input*/, const PassConfig& cfg,
+                                    VideoCore::Image& color_img, VideoCore::Image& mv_img,
+                                    VideoCore::Image& depth_img, VideoCore::Image& output_img,
+                                    vk::ImageView color_view, vk::ImageView mv_view,
+                                    vk::ImageView depth_view, vk::ImageView output_view,
+                                    VideoCore::Image* opaque_img, vk::ImageView opaque_view,
+                                    u32 render_w, u32 render_h, u32 upscale_w, u32 upscale_h,
+                                    float jx, float jy, bool reset, float frame_delta_ms) {
+    auto& plugin = UpscalerPlugin::Instance();
+    const u32 max_render_w = std::max(render_w, color_img.info.size.width);
+    const u32 max_render_h = std::max(render_h, color_img.info.size.height);
+    const u32 max_upscale_w = std::max(upscale_w, output_img.info.size.width);
+    const u32 max_upscale_h = std::max(upscale_h, output_img.info.size.height);
+
+    if (!EnsurePluginContext(render_w, render_h, upscale_w, upscale_h, max_render_w, max_render_h,
+                             max_upscale_w, max_upscale_h)) {
+        return false;
+    }
+
+    runtime_.Transit(&depth_img, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+                     vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+    runtime_.FlushBarriers();
+
+    scheduler_.EndRendering();
+    const vk::CommandBuffer cmd = scheduler_.CommandBuffer();
+
+    ExternalImageResource ext_color{};
+    ExternalImageResource ext_mv{};
+    ExternalImageResource ext_depth{};
+    ExternalImageResource ext_output{};
+    InitExternalFromImage(color_img, color_view, {}, ext_color);
+    InitExternalFromImage(mv_img, mv_view, {}, ext_mv);
+    InitExternalFromImage(depth_img, depth_view, {}, ext_depth);
+    InitExternalFromImage(output_img, output_view, output_view, ext_output);
+    ext_depth.vk_format = vk::Format::eR32Sfloat;
+
+    bool has_reactive = false;
+    ExternalImageResource ext_opaque{};
+    ExternalImageResource ext_mask{};
+    const bool use_pre_mb =
+        has_pre_mb_color_ && pre_mb_color_tex_.res.image && pre_mb_color_tex_.res.srv_view &&
+        pre_mb_color_w_ == color_img.info.size.width &&
+        pre_mb_color_h_ == color_img.info.size.height;
+    has_pre_mb_color_ = false;
+    if (plugin.WantsReactiveMask() && opaque_img && opaque_view) {
+        InitExternalFromImage(*opaque_img, opaque_view, {}, ext_opaque);
+        ExternalImageResource& reactive_color = use_pre_mb ? pre_mb_color_tex_.res : ext_color;
+        has_reactive = backend_->DispatchLunaReactiveMask(reactive_color, ext_opaque, ext_mask,
+                                                          reactive_mask_tex_.res, render_w,
+                                                          render_h, false);
+        SyncImageState(*opaque_img, ext_opaque);
+    }
+
+    ExternalImageResource* plugin_color = &ext_color;
+    ExternalImageResource* plugin_output = &ext_output;
+    if (plugin.NeedsRgba16fIo()) {
+        BlitExternalToExternal(cmd, ext_color, plugin_color_rgba16f_tex_.res, render_w, render_h);
+        plugin_color = &plugin_color_rgba16f_tex_.res;
+        plugin_output = &plugin_output_rgba16f_tex_.res;
+    }
+
+    // Guarantee contract layouts before plugin dispatch.
+    BarrierExternal(cmd, *plugin_color, vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+    BarrierExternal(cmd, ext_mv, vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+    BarrierExternal(cmd, ext_depth, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+                    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead,
+                    vk::ImageAspectFlagBits::eDepth);
+    if (has_reactive) {
+        BarrierExternal(cmd, reactive_mask_tex_.res, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+    }
+    BarrierExternal(cmd, *plugin_output, vk::ImageLayout::eGeneral,
+                    vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+
+    RcUpscalerFrame frame{};
+    frame.struct_size = sizeof(frame);
+    frame.cmd = static_cast<VkCommandBuffer>(cmd);
+    frame.color = ToPluginImage(*plugin_color, plugin.NeedsRgba16fIo() ? max_render_w
+                                                                       : color_img.info.size.width,
+                                plugin.NeedsRgba16fIo() ? max_render_h
+                                                        : color_img.info.size.height,
+                                vk::ImageAspectFlagBits::eColor);
+    frame.depth = ToPluginImage(ext_depth, depth_img.info.size.width, depth_img.info.size.height,
+                                vk::ImageAspectFlagBits::eDepth);
+    frame.motion_vectors = ToPluginImage(ext_mv, mv_img.info.size.width, mv_img.info.size.height,
+                                         vk::ImageAspectFlagBits::eColor);
+    if (has_reactive) {
+        frame.reactive = ToPluginImage(reactive_mask_tex_.res, reactive_mask_tex_.width,
+                                       reactive_mask_tex_.height, vk::ImageAspectFlagBits::eColor);
+    }
+    frame.output = ToPluginImage(*plugin_output,
+                                 plugin.NeedsRgba16fIo() ? max_upscale_w
+                                                         : output_img.info.size.width,
+                                 plugin.NeedsRgba16fIo() ? max_upscale_h
+                                                         : output_img.info.size.height,
+                                 vk::ImageAspectFlagBits::eColor);
+    frame.output.view = static_cast<VkImageView>(plugin_output->uav_view ? plugin_output->uav_view
+                                                                         : plugin_output->srv_view);
+    frame.jitter_x = jx;
+    frame.jitter_y = jy;
+    frame.mv_scale_x = -1.0f;
+    frame.mv_scale_y = -1.0f;
+    frame.pre_exposure = 1.0f;
+    frame.frame_delta_ms = frame_delta_ms;
+    frame.camera_near = camera_near_;
+    frame.camera_far = camera_far_;
+    frame.fov_y_rad = camera_fov_y_rad_;
+    frame.sharpness = cfg.sharpness;
+    frame.render_width = render_w;
+    frame.render_height = render_h;
+    frame.upscale_width = upscale_w;
+    frame.upscale_height = upscale_h;
+    frame.flags = (reset ? RC_UPSCALER_FRAME_RESET : 0u) |
+                  ((cfg.debug_view && plugin.SupportsDebugView()) ? RC_UPSCALER_FRAME_DEBUG_VIEW
+                                                                  : 0u);
+
+    const bool ok = plugin.Dispatch(frame);
+    if (ok && plugin.NeedsRgba16fIo()) {
+        BlitExternalToExternal(cmd, plugin_output_rgba16f_tex_.res, ext_output, upscale_w,
+                               upscale_h);
+    }
+
+    SyncImageState(color_img, ext_color);
+    SyncImageState(mv_img, ext_mv);
+    SyncImageState(depth_img, ext_depth);
+    SyncImageState(output_img, ext_output);
+
+    if (ok && !plugin_first_apply_logged_) {
+        plugin_first_apply_logged_ = true;
+        LOG_INFO(Render_Vulkan,
+                 "[UpscalerPlugin] First TAA Apply dispatched via '{}': render={}x{} upscale={}x{} "
+                 "rgba16f_io={} reactive={} jitter=({:.3f},{:.3f})",
+                 plugin.Name(), render_w, render_h, upscale_w, upscale_h,
+                 plugin.NeedsRgba16fIo(), has_reactive, jx, jy);
+    }
+    return ok;
 }
 
 void Fsr3Pass::DestroyHudlessRaw() {
@@ -374,7 +699,8 @@ void Fsr3Pass::ObserveMbDownsampleHalf(const ComputePassInput& input) {
 }
 
 bool Fsr3Pass::TryExecuteCompute(const ComputePassInput& input, const PassConfig& cfg) {
-    if (!cfg.enabled) {
+    const bool plugin_active = UpscalerPlugin::Instance().IsActive();
+    if (!cfg.enabled && !plugin_active) {
         if (ctx_created_) {
             DestroyContext();
         }
@@ -406,16 +732,22 @@ bool Fsr3Pass::TryExecuteCompute(const ComputePassInput& input, const PassConfig
         return false;
     }
 
-    if (std::string reason; !CheckDeviceSupport(instance_, &reason)) {
-        if (!unsupported_logged_) {
-            unsupported_logged_ = true;
-            LOG_WARNING(Render_Vulkan, "FSR3 disabled (falling back to native TAA): {}", reason);
+    if (!plugin_active) {
+        if (std::string reason; !CheckDeviceSupport(instance_, &reason)) {
+            if (!unsupported_logged_) {
+                unsupported_logged_ = true;
+                LOG_WARNING(Render_Vulkan, "FSR3 disabled (falling back to native TAA): {}",
+                            reason);
+            }
+            return false;
         }
-        return false;
     }
 
     if (is_mb_downsample) {
-        if (bypass_mode != 1 && cfg.reactive_mode != ReactiveMode::Off) {
+        const bool need_reactive =
+            plugin_active ? UpscalerPlugin::Instance().WantsReactiveMask()
+                          : (cfg.reactive_mode != ReactiveMode::Off);
+        if (bypass_mode != 1 && need_reactive) {
             ObserveMbDownsampleHalf(input);
         }
         return false;
@@ -526,6 +858,46 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
     const u32 clamped_render_h = std::min(render_h, color_img->info.size.height);
     const u32 clamped_upscale_w = std::min(upscale_w, output_img->info.size.width);
     const u32 clamped_upscale_h = std::min(upscale_h, output_img->info.size.height);
+
+    // Compute per-frame timing/jitter/reset once for either external plugin or built-in FSR3.
+    const auto now_p = std::chrono::steady_clock::now();
+    float frame_delta_ms_p = 33.333f;
+    if (has_last_dispatch_time_) {
+        const float dt =
+            std::chrono::duration<float, std::milli>(now_p - last_dispatch_time_).count();
+        frame_delta_ms_p = std::clamp(dt, 1.0f, 100.0f);
+    }
+    float jx_p = BitsToFloat(input.cb0_dwords[38]);
+    float jy_p = BitsToFloat(input.cb0_dwords[39]);
+    if (!std::isfinite(jx_p) || std::fabs(jx_p) > 2.0f) {
+        jx_p = 0.0f;
+    }
+    if (!std::isfinite(jy_p) || std::fabs(jy_p) > 2.0f) {
+        jy_p = 0.0f;
+    }
+    const float hist_scalar_p = BitsToFloat(input.cb0_dwords[40]);
+    const bool reset_p =
+        first_frame_after_create_ || (std::isfinite(hist_scalar_p) && hist_scalar_p >= 0.9999f);
+
+    if (UpscalerPlugin::Instance().IsActive()) {
+        VideoCore::Image* opaque_img_p = opaque_slot ? resolve_img(opaque_slot->image_id) : nullptr;
+        const vk::ImageView opaque_view_p = opaque_slot ? opaque_slot->view : vk::ImageView{};
+        last_dispatch_time_ = now_p;
+        has_last_dispatch_time_ = true;
+        first_frame_after_create_ = false;
+        if (HandleTaaApplyPlugin(input, cfg, *color_img, *mv_img, *depth_img, *output_img,
+                                 color_slot->view, mv_slot->view, depth_srv_view, output_slot->view,
+                                 opaque_img_p, opaque_view_p, clamped_render_w, clamped_render_h,
+                                 clamped_upscale_w, clamped_upscale_h, jx_p, jy_p, reset_p,
+                                 frame_delta_ms_p)) {
+            ++taa_apply_seq_;
+            return true;
+        }
+        if (!cfg.enabled) {
+            return false;
+        }
+    }
+
     const u32 max_render_w = std::max(clamped_render_w, color_img->info.size.width);
     const u32 max_render_h = std::max(clamped_render_h, color_img->info.size.height);
     const u32 max_upscale_w = std::max(clamped_upscale_w, output_img->info.size.width);
@@ -801,8 +1173,9 @@ bool Fsr3Pass::HandleTaaSharpen(const ComputePassInput& input, const PassConfig&
         return false;
     }
 
-    // Preserve crisp DebugView overlay or zero-sharpness bypass via clean image copy.
-    if (cfg.debug_view || cfg.sharpness <= 0.0f) {
+    // Preserve crisp DebugView overlay, zero-sharpness bypass, or plugin-handled sharpening via copy.
+    if (cfg.debug_view || cfg.sharpness <= 0.0f ||
+        (UpscalerPlugin::Instance().IsActive() && UpscalerPlugin::Instance().SupportsSharpening())) {
         runtime_.CopyImage(&src_img, &dst_img);
         runtime_.FlushBarriers();
         return true;

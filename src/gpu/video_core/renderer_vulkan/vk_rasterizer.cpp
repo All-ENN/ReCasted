@@ -31,6 +31,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_cmd_stream.h"
 #include "video_core/renderer_vulkan/vk_fsr3_pass.h"
+#include "video_core/renderer_vulkan/vk_upscaler_plugin.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -286,12 +287,17 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             },
             this);
     }
-    if (EmulatorSettings.IsFsr3Enabled()) {
-        if (std::string reason; !Fsr3::CheckDeviceSupport(instance, &reason)) {
+    const bool plugin_active = UpscalerPlugin::Instance().IsActive();
+    if (plugin_active || EmulatorSettings.IsFsr3Enabled()) {
+        std::string reason;
+        const bool fsr3_supported = EmulatorSettings.IsFsr3Enabled()
+                                        ? Fsr3::CheckDeviceSupport(instance, &reason)
+                                        : false;
+        if (!plugin_active && !fsr3_supported) {
             LOG_WARNING(Render_Vulkan, "FSR 3.1.4 disabled (falling back to native TAA): {}",
                         reason);
         } else {
-            fsr3_config_.enabled = true;
+            fsr3_config_.enabled = fsr3_supported;
             fsr3_config_.sharpness = EmulatorSettings.GetFsr3Sharpness();
             const int fp16_mode = EmulatorSettings.GetFsr3Fp16Mode();
             fsr3_config_.allow_fp16 = (fp16_mode < 0) ? !instance.IsIntelGpu() : (fp16_mode > 0);
@@ -300,11 +306,20 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             fsr3_config_.debug_view = EmulatorSettings.IsFsr3DebugViewEnabled();
             fsr3_pass_ =
                 std::make_unique<Fsr3::Fsr3Pass>(instance, scheduler, runtime, texture_cache);
-            LOG_INFO(Render_Vulkan,
-                     "FSR 3.1.4 enabled (sharpness={:.2f}, fp16={}, reactive={}, debug_view={}, "
-                     "intel={})",
-                     fsr3_config_.sharpness, fsr3_config_.allow_fp16, reactive_mode,
-                     fsr3_config_.debug_view, instance.IsIntelGpu());
+            if (plugin_active) {
+                LOG_INFO(Render_Vulkan,
+                         "External upscaler plugin '{}' active (sharpness={:.2f}, "
+                         "reactive={}, debug_view={})",
+                         UpscalerPlugin::Instance().Name(), fsr3_config_.sharpness,
+                         UpscalerPlugin::Instance().WantsReactiveMask() ? reactive_mode : -1,
+                         fsr3_config_.debug_view);
+            } else {
+                LOG_INFO(Render_Vulkan,
+                         "FSR 3.1.4 enabled (sharpness={:.2f}, fp16={}, reactive={}, debug_view={}, "
+                         "intel={})",
+                         fsr3_config_.sharpness, fsr3_config_.allow_fp16, reactive_mode,
+                         fsr3_config_.debug_view, instance.IsIntelGpu());
+            }
         }
     }
 }

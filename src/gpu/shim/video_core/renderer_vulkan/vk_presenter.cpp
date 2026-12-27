@@ -16,6 +16,7 @@
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_upscaler_plugin.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
 #include "imgui_core.h"
@@ -150,14 +151,23 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 
     fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
     const bool has_explicit_rcas = std::getenv("RC_RCAS") || std::getenv("BB_RCAS");
-    fsr_settings.use_rcas = (EmulatorSettings.IsFsr3Enabled() && !has_explicit_rcas)
+    const bool temporal_upscaler_active =
+        EmulatorSettings.IsFsr3Enabled() || UpscalerPlugin::Instance().IsActive();
+    fsr_settings.use_rcas = (temporal_upscaler_active && !has_explicit_rcas)
                                 ? false
                                 : EmulatorSettings.IsRcasEnabled();
     fsr_settings.rcas_attenuation =
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 
     if (EmulatorSettings.IsFsr3FgEnabled()) {
-        if (!EmulatorSettings.IsFsr3Enabled() || !rasterizer->GetFsr3Pass()) {
+        if (UpscalerPlugin::Instance().IsActive()) {
+            LOG_WARNING(Render_Vulkan,
+                        "RC_FSR3_FG=1 is not supported with external upscaler plugins yet; "
+                        "Frame Generation disabled.");
+            std::fprintf(stderr,
+                         "[FSR3-FG] Disabled: external upscaler plugin active.\n");
+            std::fflush(stderr);
+        } else if (!EmulatorSettings.IsFsr3Enabled() || !rasterizer->GetFsr3Pass()) {
             LOG_WARNING(Render_Vulkan,
                         "RC_FSR3_FG=1 requires RC_FSR3=1 and a supported GPU; Frame Generation "
                         "disabled.");

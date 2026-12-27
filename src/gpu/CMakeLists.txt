@@ -287,6 +287,7 @@ target_include_directories(rcgpu PRIVATE
     ${SHADER_INCLUDE}
     ${CMAKE_CURRENT_SOURCE_DIR}/externals/gcn/include
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/half/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../upscalers/include
 )
 
 target_compile_definitions(rcgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG IMGUI_USER_CONFIG="imgui/imgui_config.h")
@@ -321,5 +322,6 @@ if (WIN32)
     target_compile_options(rcgpu PRIVATE -fno-exceptions)
     target_link_libraries(rcgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
 else()
-    target_link_libraries(rcgpu PUBLIC PkgConfig::X11)
+    target_link_libraries(rcgpu PUBLIC PkgConfig::X11 ${CMAKE_DL_LIBS})
 endif()
+
