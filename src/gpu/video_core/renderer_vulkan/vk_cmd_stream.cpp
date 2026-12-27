@@ -1075,7 +1075,7 @@ void VkCmdStream::PushDeferFenceAfterOcclusion(u64 seq, u64 write_addr, u64 writ
     u8* out = BeginPacket(VkCmdOp::DeferFenceAfterOcclusion, sizeof(DeferFencePayload));
     WritePOD(out, DeferFencePayload{seq, write_addr, write_data, write_bytes,
                                     static_cast<u8>(signal_irq ? 1u : 0u)});
-    CommitPacket(pending_total_);
+    CommitPacket(pending_total_, true);
 }
 
 void VkCmdStream::PushSubmit(const SubmitInfo& info, u64 signal_tick, u8 reason) {

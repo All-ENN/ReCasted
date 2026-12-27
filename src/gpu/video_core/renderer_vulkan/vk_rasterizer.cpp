@@ -2325,7 +2325,7 @@ bool Rasterizer::TryDeferFenceWriteAfterOcclusion(void* write_addr, u64 write_da
                 .pad = {},
             };
             std::memcpy(dst, &payload, sizeof(payload));
-            cp_stage_stream_->CommitPacket(!in_packet_run_);
+            cp_stage_stream_->CommitPacket(true);
             return true;
         }
         if (has_unflushed) {
