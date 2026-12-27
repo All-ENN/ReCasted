@@ -88,9 +88,30 @@ std::wstring Utf8ToWide(const char* utf8) {
     MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out.data(), needed);
     return out;
 #else
+    // Decode UTF-8 directly so non-ASCII paths work even under the default "C" locale.
     std::wstring out;
-    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(utf8); *p != 0; ++p) {
-        out.push_back(static_cast<wchar_t>(*p));
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(utf8);
+    while (*p != 0) {
+        uint32_t cp = 0;
+        if (*p < 0x80u) {
+            cp = *p++;
+        } else if ((*p & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
+            cp = ((*p & 0x1Fu) << 6) | (p[1] & 0x3Fu);
+            p += 2;
+        } else if ((*p & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u &&
+                   (p[2] & 0xC0u) == 0x80u) {
+            cp = ((*p & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu);
+            p += 3;
+        } else if ((*p & 0xF8u) == 0xF0u && (p[1] & 0xC0u) == 0x80u &&
+                   (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+            cp = ((*p & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) |
+                 (p[3] & 0x3Fu);
+            p += 4;
+        } else {
+            ++p;
+            continue;
+        }
+        out.push_back(static_cast<wchar_t>(cp));
     }
     return out.empty() ? L"." : out;
 #endif
@@ -200,24 +221,14 @@ int32_t QueryInstanceExtensions(RcUpscalerRequirements* out_reqs) {
     if (!EnsureConfigured()) {
         return 0;
     }
-    // On Windows, calling _nvngx.dll's pre-init GetFeature* functions directly (without
-    // nvsdk_ngx_s.lib) returns NotImplemented or crashes inside _nvngx.dll. Vulkan 1.1+ already
-    // includes the instance extensions DLSS needs as core.
-#ifdef _WIN32
-    if (!std::getenv("RC_DLSS_DISCOVERY")) {
-        out_reqs->min_vulkan_api = 0;
-        out_reqs->extension_count = 0;
-        out_reqs->extensions = nullptr;
-        return 1;
-    }
-#endif
     uint32_t count = 0;
     VkExtensionProperties* props = nullptr;
     const rc_ngx::Result res =
         g_state.ngx.get_inst_exts(&g_state.discovery, &count, &props);
     g_state.inst_exts.clear();
     if (res == rc_ngx::kResultFailNotImplemented) {
-        Log(RC_UPSCALER_LOG_WARNING,
+        // Both _nvngx.dll and libnvidia-ngx.so.1 stub this out to FAIL_NotImplemented (0xbad00012).
+        Log(RC_UPSCALER_LOG_INFO,
             "NGX GetFeatureInstanceExtensionRequirements returned NotImplemented (0xbad00012); "
             "continuing with Vulkan 1.1+ core extensions");
         out_reqs->min_vulkan_api = 0;
@@ -247,20 +258,6 @@ int32_t QueryDeviceExtensions(VkInstance instance, VkPhysicalDevice physical,
     if (!EnsureConfigured()) {
         return 0;
     }
-#ifdef _WIN32
-    if (!std::getenv("RC_DLSS_DISCOVERY")) {
-        g_state.dev_exts.clear();
-        g_state.dev_exts.push_back("VK_NVX_binary_import");
-        g_state.dev_exts.push_back("VK_NVX_image_view_handle");
-        out_reqs->min_vulkan_api = 0;
-        out_reqs->extension_count = static_cast<uint32_t>(g_state.dev_exts.size());
-        out_reqs->extensions = g_state.dev_exts.data();
-        Log(RC_UPSCALER_LOG_INFO,
-            "Skipping _nvngx.dll pre-init discovery; requesting VK_NVX_binary_import & "
-            "VK_NVX_image_view_handle");
-        return 1;
-    }
-#endif
     rc_ngx::FeatureRequirement support{};
     const rc_ngx::Result req_res =
         g_state.ngx.get_feature_reqs(instance, physical, &g_state.discovery, &support);
