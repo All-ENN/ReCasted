@@ -28,6 +28,7 @@ constexpr Result kResultFailNotImplemented = 0xBAD00012u;
 constexpr uint32_t kVersionApi = 0x0000015u; /* NVSDK_NGX_Version_API */
 
 constexpr uint32_t kFeatureSuperSampling = 1u;
+constexpr uint32_t kFeatureFrameGeneration = 11u;
 constexpr uint32_t kEngineTypeCustom = 0u;
 constexpr uint32_t kAppIdTypeProjectId = 1u;
 constexpr uint32_t kFeatureSupportSupported = 0u;

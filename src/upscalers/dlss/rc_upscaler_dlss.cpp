@@ -7,8 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -36,6 +39,14 @@ struct DlssState {
     rc_ngx::Parameter* capabilities{};
     rc_ngx::Parameter* params{};
     rc_ngx::Handle* feature{};
+    rc_ngx::Parameter* fg_params{};
+    rc_ngx::Handle* fg_feature{};
+    int32_t fg_available{0};
+    int32_t fg_max_multi{0};
+    uint32_t fg_render_w{0};
+    uint32_t fg_render_h{0};
+    bool fg_is_hdr{false};
+    uint64_t fg_frame_id{0};
     VkDevice device{VK_NULL_HANDLE};
     std::vector<const char*> inst_exts;
     std::vector<const char*> dev_exts;
@@ -172,6 +183,9 @@ int32_t GetCaps(RcUpscalerCaps* out_caps) {
     // Set RC_DLSS_RGBA16F=1 to force RGBA16F conversion if a driver/model requires it.
     if (const char* v = std::getenv("RC_DLSS_RGBA16F"); v && v[0] == '1') {
         flags |= RC_UPSCALER_CAP_NEEDS_RGBA16F_IO;
+    }
+    if (const char* v = std::getenv("RC_DLSS_FG"); v && v[0] == '1') {
+        flags |= RC_UPSCALER_CAP_SUPPORTS_FRAME_GEN;
     }
     out_caps->flags = flags;
     out_caps->name = "DLSS Super Resolution";
@@ -344,6 +358,21 @@ int32_t Init(VkInstance instance, VkPhysicalDevice physical, VkDevice device,
         return 0;
     }
     Log(RC_UPSCALER_LOG_INFO, "DLSS NGX initialized (preset=%u)", g_state.preset);
+
+    g_state.fg_available = 0;
+    g_state.fg_max_multi = 0;
+    if (const char* v = std::getenv("RC_DLSS_FG"); v && v[0] == '1') {
+        int32_t fg_needs_drv = 0;
+        g_state.ngx.param_get_i(g_state.capabilities, "FrameGeneration.Available",
+                                &g_state.fg_available);
+        g_state.ngx.param_get_i(g_state.capabilities, "FrameGeneration.NeedsUpdatedDriver",
+                                &fg_needs_drv);
+        g_state.ngx.param_get_i(g_state.capabilities, "DLSSG.MultiFrameCountMax",
+                                &g_state.fg_max_multi);
+        Log(RC_UPSCALER_LOG_INFO,
+            "DLSS-G caps: available=%d needs_driver=%d multi_frame_max=%d",
+            g_state.fg_available, fg_needs_drv, g_state.fg_max_multi);
+    }
     return 1;
 }
 
@@ -461,7 +490,195 @@ int32_t Dispatch(const RcUpscalerFrame* frame) {
     return 1;
 }
 
+void FgDestroyContext() {
+    if (g_state.fg_feature) {
+        g_state.ngx.release_feature(g_state.fg_feature);
+        g_state.fg_feature = nullptr;
+    }
+    if (g_state.fg_params) {
+        g_state.ngx.destroy_params(g_state.fg_params);
+        g_state.fg_params = nullptr;
+    }
+    g_state.fg_render_w = 0;
+    g_state.fg_render_h = 0;
+}
+
+static void FillPerspective(float (&m)[4][4], float fov, float aspect, float zn, float zf) {
+    std::memset(m, 0, sizeof(m));
+    const float y = 1.0f / std::tan(fov * 0.5f);
+    m[0][0] = y / aspect;
+    m[1][1] = y;
+    m[2][2] = zf / (zf - zn);
+    m[2][3] = 1.0f;
+    m[3][2] = -zn * zf / (zf - zn);
+}
+
+static void FillInversePerspective(float (&out)[4][4], const float (&m)[4][4]) {
+    std::memset(out, 0, sizeof(out));
+    out[0][0] = 1.0f / m[0][0];
+    out[1][1] = 1.0f / m[1][1];
+    out[2][3] = 1.0f / m[3][2];
+    out[3][2] = 1.0f;
+    out[3][3] = -m[2][2] / m[3][2];
+}
+
+static void FillIdentity(float (&m)[4][4]) {
+    std::memset(m, 0, sizeof(m));
+    for (int i = 0; i < 4; ++i) {
+        m[i][i] = 1.0f;
+    }
+}
+
+int32_t FgCreateContext(VkCommandBuffer cmd, const RcUpscalerFgCreateDesc* desc) {
+    if (!g_state.initialized || !desc || desc->struct_size < sizeof(RcUpscalerFgCreateDesc)) {
+        return 0;
+    }
+    if (!g_state.fg_available) {
+        Log(RC_UPSCALER_LOG_WARNING, "DLSS-G unavailable on this GPU/driver/proxy");
+        return 0;
+    }
+    FgDestroyContext();
+
+    const rc_ngx::Result alloc_res = g_state.ngx.alloc_params(&g_state.fg_params);
+    if (!rc_ngx::Succeeded(alloc_res) || !g_state.fg_params) {
+        Log(RC_UPSCALER_LOG_ERROR, "DLSS-G AllocateParameters failed: 0x%08x",
+            static_cast<unsigned>(alloc_res));
+        return 0;
+    }
+
+    auto* p = g_state.fg_params;
+    g_state.ngx.param_set_ui(p, rc_ngx::kParamCreationNodeMask, 1u);
+    g_state.ngx.param_set_ui(p, rc_ngx::kParamVisibilityNodeMask, 1u);
+    g_state.ngx.param_set_ui(p, rc_ngx::kParamWidth, desc->display_width);
+    g_state.ngx.param_set_ui(p, rc_ngx::kParamHeight, desc->display_height);
+    g_state.ngx.param_set_ui(p, "DLSSG.Width", desc->display_width);
+    g_state.ngx.param_set_ui(p, "DLSSG.Height", desc->display_height);
+    g_state.ngx.param_set_ui(p, "DLSSG.InternalWidth", desc->render_width);
+    g_state.ngx.param_set_ui(p, "DLSSG.InternalHeight", desc->render_height);
+    g_state.ngx.param_set_ui(p, "DLSSG.DynamicResolution", 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.BackbufferFormat",
+                             static_cast<uint32_t>(desc->backbuffer_format));
+
+    const rc_ngx::Result res = g_state.ngx.create_feature1(
+        g_state.device, cmd, rc_ngx::kFeatureFrameGeneration, p, &g_state.fg_feature);
+    if (!rc_ngx::Succeeded(res) || !g_state.fg_feature) {
+        Log(RC_UPSCALER_LOG_ERROR, "DLSS-G CreateFeature1 failed: 0x%08x",
+            static_cast<unsigned>(res));
+        FgDestroyContext();
+        return 0;
+    }
+    g_state.fg_render_w = desc->render_width;
+    g_state.fg_render_h = desc->render_height;
+    g_state.fg_is_hdr = (desc->flags & RC_UPSCALER_CREATE_HDR) != 0;
+    Log(RC_UPSCALER_LOG_INFO, "DLSS-G context %ux%u (depth/mv %ux%u, fmt=%u)",
+        desc->display_width, desc->display_height, desc->render_width, desc->render_height,
+        static_cast<unsigned>(desc->backbuffer_format));
+    return 1;
+}
+
+int32_t FgDispatch(const RcUpscalerFgFrame* frame) {
+    if (!g_state.fg_feature || !g_state.fg_params || !frame ||
+        frame->struct_size < sizeof(RcUpscalerFgFrame)) {
+        return 0;
+    }
+
+    auto backbuffer = WrapImage(frame->backbuffer, false);
+    auto depth = WrapImage(frame->depth, false);
+    auto mv = WrapImage(frame->motion_vectors, false);
+    auto output = WrapImage(frame->output, true);
+    rc_ngx::ResourceVk hudless{};
+    const bool has_hudless = frame->hudless.image != VK_NULL_HANDLE;
+    if (has_hudless) {
+        hudless = WrapImage(frame->hudless, false);
+    }
+
+    const float aspect =
+        static_cast<float>(std::max(g_state.fg_render_w, 1u)) /
+        static_cast<float>(std::max(g_state.fg_render_h, 1u));
+    float view_to_clip[4][4];
+    float clip_to_view[4][4];
+    float identity[4][4];
+    FillPerspective(view_to_clip, frame->fov_y_rad, aspect, frame->camera_near, frame->camera_far);
+    FillInversePerspective(clip_to_view, view_to_clip);
+    FillIdentity(identity);
+
+    auto* p = g_state.fg_params;
+    g_state.ngx.param_set_ptr(p, "DLSSG.Backbuffer", &backbuffer);
+    g_state.ngx.param_set_ptr(p, "DLSSG.MVecs", &mv);
+    g_state.ngx.param_set_ptr(p, "DLSSG.Depth", &depth);
+    g_state.ngx.param_set_ptr(p, "DLSSG.HUDLess", has_hudless ? &hudless : nullptr);
+    g_state.ngx.param_set_ptr(p, "DLSSG.UI", nullptr);
+    g_state.ngx.param_set_ptr(p, "DLSSG.UIAlpha", nullptr);
+    g_state.ngx.param_set_ptr(p, "DLSSG.BidirectionalDistortionField", nullptr);
+    g_state.ngx.param_set_ptr(p, "DLSSG.OutputInterpolated", &output);
+    g_state.ngx.param_set_ptr(p, "DLSSG.OutputReal", nullptr);
+    g_state.ngx.param_set_ptr(p, "DLSSG.OutputDisableInterpolation", nullptr);
+
+    g_state.ngx.param_set_ui(p, "DLSSG.MultiFrameCount", frame->multi_frame_count);
+    g_state.ngx.param_set_ui(p, "DLSSG.MultiFrameIndex", frame->multi_frame_index);
+    g_state.ngx.param_set_ptr(p, "DLSSG.CameraViewToClip", view_to_clip);
+    g_state.ngx.param_set_ptr(p, "DLSSG.ClipToCameraView", clip_to_view);
+    g_state.ngx.param_set_ptr(p, "DLSSG.ClipToLensClip", identity);
+    g_state.ngx.param_set_ptr(p, "DLSSG.ClipToPrevClip", identity);
+    g_state.ngx.param_set_ptr(p, "DLSSG.PrevClipToClip", identity);
+    g_state.ngx.param_set_f(p, "DLSSG.JitterOffsetX", frame->jitter_x);
+    g_state.ngx.param_set_f(p, "DLSSG.JitterOffsetY", frame->jitter_y);
+    g_state.ngx.param_set_f(p, "DLSSG.MvecScaleX", frame->mv_scale_x);
+    g_state.ngx.param_set_f(p, "DLSSG.MvecScaleY", frame->mv_scale_y);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraUpX", 0.0f);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraUpY", 1.0f);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraUpZ", 0.0f);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraRightX", 1.0f);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraRightY", 0.0f);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraRightZ", 0.0f);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraFwdX", 0.0f);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraFwdY", 0.0f);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraFwdZ", 1.0f);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraNear", frame->camera_near);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraFar", frame->camera_far);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraFOV", frame->fov_y_rad);
+    g_state.ngx.param_set_f(p, "DLSSG.CameraAspectRatio", aspect);
+    g_state.ngx.param_set_ui(p, "DLSSG.ColorBuffersHDR", g_state.fg_is_hdr ? 1u : 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.DepthInverted", 1u);
+    g_state.ngx.param_set_ui(p, "DLSSG.CameraMotionIncluded", 1u);
+    g_state.ngx.param_set_f(p, "DLSSG.MvecInvalidValue", std::numeric_limits<float>::max());
+    g_state.ngx.param_set_ui(p, "DLSSG.Reset", (frame->flags & RC_UPSCALER_FRAME_RESET) ? 1u : 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.MVecsSubrectBaseX", 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.MVecsSubrectBaseY", 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.MVecsSubrectWidth", g_state.fg_render_w);
+    g_state.ngx.param_set_ui(p, "DLSSG.MVecsSubrectHeight", g_state.fg_render_h);
+    g_state.ngx.param_set_ui(p, "DLSSG.DepthSubrectBaseX", 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.DepthSubrectBaseY", 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.DepthSubrectWidth", g_state.fg_render_w);
+    g_state.ngx.param_set_ui(p, "DLSSG.DepthSubrectHeight", g_state.fg_render_h);
+    g_state.ngx.param_set_ui(p, "DLSSG.InputBackbufferSubrectBaseX", 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.InputBackbufferSubrectBaseY", 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.InputBackbufferSubrectWidth", frame->backbuffer.width);
+    g_state.ngx.param_set_ui(p, "DLSSG.InputBackbufferSubrectHeight", frame->backbuffer.height);
+    g_state.ngx.param_set_ui(p, "DLSSG.OutputInterpolatedSubrectBaseX", 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.OutputInterpolatedSubrectBaseY", 0u);
+    g_state.ngx.param_set_ui(p, "DLSSG.OutputInterpolatedSubrectWidth", frame->output.width);
+    g_state.ngx.param_set_ui(p, "DLSSG.OutputInterpolatedSubrectHeight", frame->output.height);
+    if (has_hudless) {
+        g_state.ngx.param_set_ui(p, "DLSSG.HUDLessSubrectBaseX", 0u);
+        g_state.ngx.param_set_ui(p, "DLSSG.HUDLessSubrectBaseY", 0u);
+        g_state.ngx.param_set_ui(p, "DLSSG.HUDLessSubrectWidth", frame->hudless.width);
+        g_state.ngx.param_set_ui(p, "DLSSG.HUDLessSubrectHeight", frame->hudless.height);
+    }
+
+    const rc_ngx::Result res =
+        g_state.ngx.evaluate_feature(frame->cmd, g_state.fg_feature, p, nullptr);
+    if (!rc_ngx::Succeeded(res)) {
+        Log(RC_UPSCALER_LOG_ERROR, "DLSS-G EvaluateFeature failed: 0x%08x",
+            static_cast<unsigned>(res));
+        return 0;
+    }
+    ++g_state.fg_frame_id;
+    return 1;
+}
+
 void Shutdown() {
+    FgDestroyContext();
     DestroyContext();
     if (g_state.capabilities) {
         g_state.ngx.destroy_params(g_state.capabilities);
@@ -494,5 +711,8 @@ extern "C" RC_UPSCALER_EXPORT int32_t RC_UpscalerGetApi(uint32_t host_abi,
     out_api->dispatch = &Dispatch;
     out_api->destroy_context = &DestroyContext;
     out_api->shutdown = &Shutdown;
+    out_api->fg_create_context = &FgCreateContext;
+    out_api->fg_dispatch = &FgDispatch;
+    out_api->fg_destroy_context = &FgDestroyContext;
     return 1;
 }
