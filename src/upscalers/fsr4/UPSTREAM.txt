@@ -1,0 +1,27 @@
+Upstream source: https://github.com/FireBurn/FSR-Vulkan (UniversalScalers-Vulkan v2.0.0)
+Upstream commit: a3ef0d6912ead0edde33b424eae2215253d0dfa7
+License: MIT (see copyright headers in each file under usvk/)
+
+Included minimal C11 FSR 4.1.2 subset (no vendor binaries, no shaders, no weights):
+- include/usvk_fsr4.h
+- include/usvk_capabilities.h
+- include/usvk_catalog.h
+- include/usvk_framegen.h
+- include/usvk_types.h
+- src/internal/usvk_fsr4_internal.h
+- src/internal/usvk_fsr4_types.h
+- src/usvk_fsr4.c
+- src/usvk_fsr4_assets.c
+- src/usvk_fsr4_provider.c
+- src/usvk_fsr4_schedule.c
+- src/usvk_capabilities.c
+- src/usvk_types.c
+
+Local patches applied for ReCasted integration:
+1. Added USVK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY (usvk_types.h, usvk_types.c) so depth
+   textures in VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL are transitioned accurately.
+2. Added VkImageAspectFlags aspectMask to UsVkFsr4ExternalImageState / VkRes / imgBarrier
+   (usvk_fsr4_internal.h, usvk_fsr4.c, usvk_fsr4_provider.c) so D32_SFLOAT_S8_UINT depth
+   images use VK_IMAGE_ASPECT_DEPTH_BIT instead of hardcoded VK_IMAGE_ASPECT_COLOR_BIT.
+3. Increased NUM_POOL_FRAMES from 3 to 6 in usvk_fsr4.c (paired with ABI v3 GPU tick
+   retirement via completed_frame_id).
