@@ -163,6 +163,10 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     readback_subpage_enabled_ = false;
 #endif
     track_write_sources_ = EmulatorSettings.IsPerfLog();
+    mega_sync_enabled_ = [] {
+        const char* env = std::getenv("RC_MEGA_SYNC_EPOCH");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
     if (track_write_sources_) {
         gpu_write_fine_srcs_.resize(kFineWriteBuckets);
         gpu_write_mid_srcs_.resize(kMidWriteBuckets);
@@ -941,6 +945,13 @@ bool BufferCache::TryHleCpuWrite(VAddr dst_addr, const void* src_ptr, u64 size) 
         return false;
     }
     memory_tracker->MarkRegionAsCpuModified(dst_addr, size);
+    if (mega_sync_enabled_) {
+        if (OnCacheThread()) {
+            InvalidateMegaSyncRange(dst_addr, size);
+        } else {
+            BumpMegaSyncEpoch();
+        }
+    }
     return true;
 }
 
@@ -1073,6 +1084,26 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             }
         }
     }
+    if (mega_sync_enabled_ && !is_written && size >= 1_MB) {
+        const u64 cur_mega_epoch = mega_sync_epoch_.load(std::memory_order_acquire);
+        const u32 cur_texel_global = is_texel_buffer ? texture_cache.ReadTexelGlobalEpoch() : 0;
+        if (!is_texel_buffer || (cur_texel_global & 1u) == 0) {
+            for (const auto& e : mega_sync_memo_) {
+                if (e.epoch == cur_mega_epoch && e.addr == device_addr && e.size == size &&
+                    (!is_texel_buffer || e.texel_global == cur_texel_global)) {
+                    if (out_fast_clean) {
+                        *out_fast_clean = true;
+                    }
+                    if (prof) [[unlikely]] {
+                        ++prof->obt_arena_cnt;
+                        ++prof->obt_arena_hit;
+                        prof->obt_arena_ticks += Common::FencedRDTSC() - t0;
+                    }
+                    return {e.arena, e.offset};
+                }
+            }
+        }
+    }
     u64 memo_b0 = 0;
     size_t memo_nb = 0;
     bool memo_super = false;
@@ -1145,6 +1176,9 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
     const bool synced_from_image = SynchronizeMemory(arena, device_addr, size, is_written,
                                                      is_texel_buffer, prof ? &uploaded_bytes : nullptr);
     if (is_written) {
+        if (mega_sync_enabled_) {
+            InvalidateMegaSyncRange(device_addr, size);
+        }
         if (True(flags & ObtainBufferFlags::ReadbackWatch)) {
             memory_tracker->MarkRegionAsGpuReadWatch(device_addr, size);
             pending_readback_watch_flush_ = true;
@@ -1166,6 +1200,24 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
         (allow_arena_memo &&
          req_texel_epoch == texture_cache.ReadTexelAliasEpoch(memo_b0, memo_nb, memo_super) &&
          texture_cache.IsRangeClearOfImagesAndMeta(device_addr, size));
+    if (mega_sync_enabled_ && !is_written && size >= 1_MB && !synced_from_image) {
+        const u32 cur_texel_global = is_texel_buffer ? texture_cache.ReadTexelGlobalEpoch() : 0;
+        const bool mega_clear =
+            (!is_texel_buffer ||
+             ((cur_texel_global & 1u) == 0 &&
+              texture_cache.IsRangeClearOfImagesAndMeta(device_addr, size)));
+        if (mega_clear) {
+            const size_t mslot = mega_sync_rr_++ & (kMegaSyncMemoSlots - 1);
+            mega_sync_memo_[mslot] = MegaSyncEntry{
+                .addr = device_addr,
+                .size = size,
+                .epoch = mega_sync_epoch_.load(std::memory_order_acquire),
+                .texel_global = cur_texel_global,
+                .arena = arena,
+                .offset = arena_offset,
+            };
+        }
+    }
     if (allow_arena_memo && arena_epoch != 0 && !synced_from_image &&
         texel_clear && ReadCleanBucketEpoch(memo_b0, memo_nb, memo_super) == arena_epoch) {
         const u32 fast_gen =

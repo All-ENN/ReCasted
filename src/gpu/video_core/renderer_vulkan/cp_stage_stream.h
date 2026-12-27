@@ -47,6 +47,7 @@ enum class CpStageOp : u16 {
     DeferFenceAfterOcclusion,
     Flush,
     TickFrame,
+    BumpMegaSyncEpoch,
     ScopeMarker,
     RunSync,
 };

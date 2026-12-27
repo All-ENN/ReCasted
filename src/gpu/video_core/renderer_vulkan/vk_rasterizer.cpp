@@ -2081,6 +2081,7 @@ void Rasterizer::OnSubmit() {
         return;
     }
     skipcache.OnSubmit(DebugState.GetFrameNum(), DebugState.IsGuestThreadsPaused());
+    buffer_cache.BumpMegaSyncEpoch();
     buffer_cache.TickFrame();
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
@@ -2148,7 +2149,10 @@ void Rasterizer::OnFence() {
                            ? SyncWaitSite::FenceC52fSeq
                            : (front_pending_dma_copy_ ? SyncWaitSite::FenceDma
                                                       : SyncWaitSite::FenceDlimg));
-            RunOnCacheThreadSync([this] { texture_cache.ProcessDownloadImages(); }, site);
+            RunOnCacheThreadSync([this] {
+                buffer_cache.BumpMegaSyncEpoch();
+                texture_cache.ProcessDownloadImages();
+            }, site);
             front_pending_dma_copy_ = false;
             front_pending_fence_sync_ = false;
             front_fence_from_c52f_seq_ = false;
@@ -2171,7 +2175,17 @@ void Rasterizer::OnFence() {
     if (texture_cache.HasPendingDownloads()) {
         DropCopyHold(hold_drops_wait_);
     }
+    buffer_cache.BumpMegaSyncEpoch();
     texture_cache.ProcessDownloadImages();
+}
+
+void Rasterizer::BumpMegaSyncEpoch() {
+    if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
+        cp_stage_stream_->BeginPacket(CpStageOp::BumpMegaSyncEpoch, 0);
+        cp_stage_stream_->CommitPacket(false);
+        return;
+    }
+    buffer_cache.BumpMegaSyncEpoch();
 }
 
 bool Rasterizer::OcclusionTranslated() const noexcept {
@@ -8573,6 +8587,7 @@ void Rasterizer::ExecuteCpStagePacket(const CpStageHeader& hdr, const u8* payloa
         break;
     }
     case CpStageOp::OnFence: {
+        buffer_cache.BumpMegaSyncEpoch();
         texture_cache.ProcessDownloadImages();
         break;
     }
@@ -8616,10 +8631,15 @@ void Rasterizer::ExecuteCpStagePacket(const CpStageHeader& hdr, const u8* payloa
     case CpStageOp::TickFrame: {
         Skipcache::Framework::Instance().OnSubmit(DebugState.GetFrameNum(),
                                                   DebugState.IsGuestThreadsPaused());
+        buffer_cache.BumpMegaSyncEpoch();
         buffer_cache.TickFrame();
         texture_cache.ProcessDownloadImages();
         texture_cache.RunGarbageCollector();
         runtime.TickFrame();
+        break;
+    }
+    case CpStageOp::BumpMegaSyncEpoch: {
+        buffer_cache.BumpMegaSyncEpoch();
         break;
     }
     case CpStageOp::ScopeMarker: {

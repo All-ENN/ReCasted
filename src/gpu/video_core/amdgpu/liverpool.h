@@ -267,7 +267,8 @@ private:
     using CmdBuffer = std::pair<std::span<const u32>, std::span<const u32>>;
     CmdBuffer CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb);
     std::span<const u32> CopyAscCmdBuffer(GpuQueue& queue, std::span<const u32> acb);
-    Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb);
+    Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
+                         bool is_indirect = false);
     /// Consumes every graphics packet whose handling cannot suspend the parser.
     /// Returns empty when dcb is exhausted, else the cursor on the unconsumed
     /// packet the coroutine must handle. Out of line by contract: inlined back

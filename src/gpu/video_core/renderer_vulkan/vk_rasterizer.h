@@ -129,6 +129,7 @@ public:
     void Finish();
     void OnSubmit();
     void OnFence();
+    void BumpMegaSyncEpoch();
     [[nodiscard]] bool OcclusionTranslated() const noexcept;
     void OcclusionEvent(VAddr address, u32 pairs);
     [[nodiscard]] bool HasPendingOcclusionEvents() const noexcept;

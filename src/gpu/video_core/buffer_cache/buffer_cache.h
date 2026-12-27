@@ -235,6 +235,10 @@ public:
         };
     }
 
+    void BumpMegaSyncEpoch() noexcept {
+        mega_sync_epoch_.fetch_add(1, std::memory_order_release);
+    }
+
     [[nodiscard]] const FastPathStats& PeekFastPathStats() const noexcept {
         return fast_stats;
     }
@@ -686,6 +690,30 @@ private:
     u32 large_gpu_write_cursor_{0};
     u64 large_gpu_write_overflow_tick_{0};
     bool track_write_sources_{false};
+    bool mega_sync_enabled_{true};
+    std::atomic<u64> mega_sync_epoch_{1};
+    static constexpr size_t kMegaSyncMemoSlots = 8;
+    struct MegaSyncEntry {
+        VAddr addr{0};
+        u64 size{0};
+        u64 epoch{0};
+        u32 texel_global{0};
+        const Buffer* arena{nullptr};
+        u64 offset{0};
+    };
+    std::array<MegaSyncEntry, kMegaSyncMemoSlots> mega_sync_memo_{};
+    u32 mega_sync_rr_{0};
+    void InvalidateMegaSyncRange(VAddr addr, u64 size) noexcept {
+        if (size == 0) {
+            return;
+        }
+        const VAddr end = addr + size;
+        for (auto& e : mega_sync_memo_) {
+            if (e.epoch != 0 && e.addr < end && addr < e.addr + e.size) {
+                e.epoch = 0;
+            }
+        }
+    }
     u8 cur_write_kind_{0};
     u64 cur_write_hash_{0};
     std::vector<GpuWriteSourceInfo> gpu_write_fine_srcs_{};
