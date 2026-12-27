@@ -3827,8 +3827,106 @@ static bool FillBitsToClearColor(vk::Format fmt, u32 bits, vk::ClearColorValue& 
     }
 }
 
-bool Rasterizer::TryClearImageConstHLE(VAddr dst_addr, u64 write_bytes, u32 fill_bits, u8* out_rej) {
-    if (dst_addr == 0 || write_bytes == 0) {
+static bool PatternToClearColor(vk::Format fmt, std::span<const u32> pattern,
+                                vk::ClearColorValue& out) noexcept {
+    if (pattern.empty()) {
+        return false;
+    }
+    const auto all_eq = [&](size_t n) {
+        for (size_t i = 1; i < n; ++i) {
+            if (pattern[i] != pattern[0]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto set_f = [&](float r, float g, float b, float a) {
+        out.setFloat32({r, g, b, a});
+        return true;
+    };
+    const auto set_u = [&](u32 r, u32 g, u32 b, u32 a) {
+        out.setUint32({r, g, b, a});
+        return true;
+    };
+    const auto set_i = [&](s32 r, s32 g, s32 b, s32 a) {
+        out.setInt32({r, g, b, a});
+        return true;
+    };
+    // Period-2 (8-byte) pixel formats: pattern must repeat every 2 dwords.
+    const bool has_p2 = (pattern.size() == 1) ||
+                        (pattern.size() == 2) ||
+                        (pattern.size() == 4 && pattern[2] == pattern[0] &&
+                         pattern[3] == pattern[1]);
+    // Period-4 (16-byte) pixel formats: pattern must have 1 (broadcast), 2 (RG==BA), or 4 dwords.
+    const u32 p0 = pattern[0];
+    const u32 p1 = pattern.size() >= 2 ? pattern[1] : p0;
+    const u32 p2 = pattern.size() >= 4 ? pattern[2] : p0;
+    const u32 p3 = pattern.size() >= 4 ? pattern[3] : p1;
+    switch (fmt) {
+    case vk::Format::eR16G16B16A16Sfloat: {
+        if (!has_p2) {
+            return false;
+        }
+        const u16 r = static_cast<u16>(p0 & 0xFFFFu);
+        const u16 g = static_cast<u16>(p0 >> 16);
+        const u16 b = static_cast<u16>(p1 & 0xFFFFu);
+        const u16 a = static_cast<u16>(p1 >> 16);
+        if ((r & 0x7C00u) == 0x7C00u || (g & 0x7C00u) == 0x7C00u ||
+            (b & 0x7C00u) == 0x7C00u || (a & 0x7C00u) == 0x7C00u) {
+            return false;
+        }
+        return set_f(NumberUtils::Uf16ToF32(r), NumberUtils::Uf16ToF32(g),
+                     NumberUtils::Uf16ToF32(b), NumberUtils::Uf16ToF32(a));
+    }
+    case vk::Format::eR16G16B16A16Unorm:
+        if (!has_p2) {
+            return false;
+        }
+        return set_f(NumberUtils::U16ToUnorm(static_cast<u16>(p0 & 0xFFFFu)),
+                     NumberUtils::U16ToUnorm(static_cast<u16>(p0 >> 16)),
+                     NumberUtils::U16ToUnorm(static_cast<u16>(p1 & 0xFFFFu)),
+                     NumberUtils::U16ToUnorm(static_cast<u16>(p1 >> 16)));
+    case vk::Format::eR16G16B16A16Uint:
+        if (!has_p2) {
+            return false;
+        }
+        return set_u(p0 & 0xFFFFu, p0 >> 16, p1 & 0xFFFFu, p1 >> 16);
+    case vk::Format::eR16G16B16A16Sint:
+        if (!has_p2) {
+            return false;
+        }
+        return set_i(static_cast<s16>(p0 & 0xFFFFu), static_cast<s16>(p0 >> 16),
+                     static_cast<s16>(p1 & 0xFFFFu), static_cast<s16>(p1 >> 16));
+    case vk::Format::eR32G32Sfloat:
+        if (!has_p2 || (p0 & 0x7F800000u) == 0x7F800000u || (p1 & 0x7F800000u) == 0x7F800000u) {
+            return false;
+        }
+        return set_f(std::bit_cast<float>(p0), std::bit_cast<float>(p1), 0.0f, 1.0f);
+    case vk::Format::eR32G32Uint:
+        return has_p2 && set_u(p0, p1, 0u, 1u);
+    case vk::Format::eR32G32Sint:
+        return has_p2 && set_i(static_cast<s32>(p0), static_cast<s32>(p1), 0, 1);
+    case vk::Format::eR32G32B32A32Sfloat:
+        if (pattern.size() == 3 || (p0 & 0x7F800000u) == 0x7F800000u ||
+            (p1 & 0x7F800000u) == 0x7F800000u || (p2 & 0x7F800000u) == 0x7F800000u ||
+            (p3 & 0x7F800000u) == 0x7F800000u) {
+            return false;
+        }
+        return set_f(std::bit_cast<float>(p0), std::bit_cast<float>(p1),
+                     std::bit_cast<float>(p2), std::bit_cast<float>(p3));
+    case vk::Format::eR32G32B32A32Uint:
+        return pattern.size() != 3 && set_u(p0, p1, p2, p3);
+    case vk::Format::eR32G32B32A32Sint:
+        return pattern.size() != 3 && set_i(static_cast<s32>(p0), static_cast<s32>(p1),
+                                            static_cast<s32>(p2), static_cast<s32>(p3));
+    default:
+        return all_eq(pattern.size()) && FillBitsToClearColor(fmt, p0, out);
+    }
+}
+
+bool Rasterizer::TryClearImagePatternHLE(VAddr dst_addr, u64 write_bytes,
+                                         std::span<const u32> pattern, u8* out_rej) {
+    if (dst_addr == 0 || write_bytes == 0 || pattern.empty()) {
         if (out_rej) {
             *out_rej = 3;
         }
@@ -3857,7 +3955,7 @@ bool Rasterizer::TryClearImageConstHLE(VAddr dst_addr, u64 write_bytes, u32 fill
         return false;
     }
     vk::ClearValue clear_value{};
-    if (!FillBitsToClearColor(image.info.pixel_format, fill_bits, clear_value.color)) {
+    if (!PatternToClearColor(image.info.pixel_format, pattern, clear_value.color)) {
         if (out_rej) {
             *out_rej = 8;
         }
@@ -3876,6 +3974,11 @@ bool Rasterizer::TryClearImageConstHLE(VAddr dst_addr, u64 write_bytes, u32 fill
     runtime.ClearImage(&image, range, clear_value);
     buffer_cache.InvalidateC52fDedupRange(image.info.ResidentAddress(), image.info.ResidentSize());
     return true;
+}
+
+bool Rasterizer::TryClearImageConstHLE(VAddr dst_addr, u64 write_bytes, u32 fill_bits, u8* out_rej) {
+    const std::array<u32, 1> pat{fill_bits};
+    return TryClearImagePatternHLE(dst_addr, write_bytes, pat, out_rej);
 }
 
 bool Rasterizer::TryFillBufferConstHLE(VAddr dst_addr, u64 write_bytes, u32 fill_bits) {
@@ -4021,28 +4124,32 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
         std::array<u32, 4> pattern{};
         read_buf_bytes(src_idx, buf1.base_address, reinterpret_cast<u8*>(pattern.data()),
                        pattern_bytes);
+        bool all_equal = true;
         for (u64 pi = 1; pi < pattern_dwords; ++pi) {
             if (pattern[pi] != pattern[0]) {
-                return rec_9e9b_fail(5);
+                all_equal = false;
+                break;
             }
         }
         const u64 max_dwords = std::min<u64>(
             {u64{cs_pgm.dim_x} * 64ULL, u64{params[0]}, u64{buf2.GetSize()} / 4ULL});
         const u64 write_bytes = max_dwords * 4ULL;
+        const std::span<const u32> pat_span{pattern.data(), static_cast<size_t>(pattern_dwords)};
         u8 hle_rej = 0;
-        if (TryClearImageConstHLE(buf2.base_address, write_bytes, pattern[0], &hle_rej)) {
+        if (TryClearImagePatternHLE(buf2.base_address, write_bytes, pat_span, &hle_rej)) {
             if (perf_log_) [[unlikely]] {
                 ++perf_img_clr_.hit_9e9b;
             }
             return true;
         }
-        if (hle_rej == 6 && TryFillBufferConstHLE(buf2.base_address, write_bytes, pattern[0])) {
+        if (all_equal && hle_rej == 6 &&
+            TryFillBufferConstHLE(buf2.base_address, write_bytes, pattern[0])) {
             if (perf_log_) [[unlikely]] {
                 ++perf_img_clr_.hit_9e9b_buf;
             }
             return true;
         }
-        return rec_9e9b_fail(hle_rej ? hle_rej : 6);
+        return rec_9e9b_fail(hle_rej ? hle_rej : 5);
     }
 
     // Ensure shader only has 2 bound buffers

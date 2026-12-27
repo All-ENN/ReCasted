@@ -222,6 +222,8 @@ private:
     bool IsComputeImageClear(const Pipeline* pipeline);
     bool TryClearImageConstHLE(VAddr dst_addr, u64 write_bytes, u32 fill_bits = 0,
                                u8* out_rej = nullptr);
+    bool TryClearImagePatternHLE(VAddr dst_addr, u64 write_bytes, std::span<const u32> pattern,
+                                 u8* out_rej = nullptr);
     bool TryFillBufferConstHLE(VAddr dst_addr, u64 write_bytes, u32 fill_bits = 0);
     /// The three compute shortcuts, out of the graphics bind path's lines.
     SHAD_NO_INLINE bool TakeComputeShortcut(const Pipeline* pipeline);
