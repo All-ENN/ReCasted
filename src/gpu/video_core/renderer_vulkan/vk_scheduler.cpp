@@ -1167,6 +1167,36 @@ void Scheduler::OcclusionEvent(VAddr address, u32 pairs) {
     }
 }
 
+void Scheduler::DeferFenceAfterOcclusion(u64 seq, u64 write_addr, u64 write_data, u32 write_bytes,
+                                         bool signal_irq) {
+    if (UseAsyncStream()) {
+        cmd_stream_->PushDeferFenceAfterOcclusion(seq, write_addr, write_data, write_bytes,
+                                                  signal_irq);
+    } else {
+        BackendDeferFenceAfterOcclusion(seq, write_addr, write_data, write_bytes, signal_irq);
+    }
+}
+
+void Scheduler::BackendDeferFenceAfterOcclusion(u64 seq, u64 write_addr, u64 write_data,
+                                                u32 write_bytes, bool signal_irq) {
+    if (!deferred_eop_hook_) {
+        return;
+    }
+    const u64 target_tick = std::max(last_occl_tick_.load(std::memory_order_acquire),
+                                     last_deferred_eop_tick_.load(std::memory_order_acquire));
+    if (target_tick == 0) {
+        deferred_eop_hook_(deferred_eop_hook_user_, seq, write_addr, write_data, write_bytes,
+                           signal_irq);
+        return;
+    }
+    last_deferred_eop_tick_.store(target_tick, std::memory_order_release);
+    DeferPriorityOperationAt(
+        target_tick, [hook = deferred_eop_hook_, user = deferred_eop_hook_user_, seq, write_addr,
+                      write_data, write_bytes, signal_irq] {
+            hook(user, seq, write_addr, write_data, write_bytes, signal_irq);
+        });
+}
+
 void Scheduler::BackendOcclusionEvent(VAddr address, u32 pairs) {
     if (!occlusion_) {
         return;

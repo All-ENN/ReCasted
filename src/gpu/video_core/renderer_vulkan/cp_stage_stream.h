@@ -44,6 +44,7 @@ enum class CpStageOp : u16 {
     DmaCopyBuffer,
     OnFence,
     OcclusionEvent,
+    DeferFenceAfterOcclusion,
     Flush,
     TickFrame,
     ScopeMarker,
@@ -254,6 +255,17 @@ struct alignas(8) CpDmaCopyPayload {
     u8 pad[2];
 };
 static_assert(std::is_trivially_copyable_v<CpDmaCopyPayload>);
+
+struct alignas(8) CpDeferFencePayload {
+    u64 seq;
+    u64 write_addr;
+    u64 write_data;
+    u32 write_bytes;
+    u8 flush_occl;
+    u8 signal_irq;
+    u8 pad[2];
+};
+static_assert(std::is_trivially_copyable_v<CpDeferFencePayload>);
 
 struct alignas(8) CpFlushPayload {
     u8 reason;

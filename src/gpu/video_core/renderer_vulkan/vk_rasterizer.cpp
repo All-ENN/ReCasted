@@ -18,6 +18,7 @@
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/equeue.h"
 #include "core/memory.h"
+#include "core/platform.h"
 #include "shader_recompiler/resource.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -226,6 +227,27 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
     cp_async_ = EmulatorSettings.IsCpAsyncEnabled();
     cp_async_sync_fence_ = EmulatorSettings.IsCpAsyncSyncFence();
+    scheduler.SetDeferredEopHook(
+        [](void* ctx, u64 seq, u64 write_addr, u64 write_data, u32 write_bytes, bool signal_irq) {
+            auto* self = static_cast<Rasterizer*>(ctx);
+            if (write_bytes != 0) {
+                auto* mem = Core::Memory::Instance();
+                if (!mem->TryWriteBacking(reinterpret_cast<void*>(write_addr), &write_data,
+                                          write_bytes)) {
+                    LOG_ERROR(Render_Vulkan, "DeferFenceAfterOcclusion: TryWriteBacking failed at {}",
+                              reinterpret_cast<void*>(write_addr));
+                }
+            }
+            if (signal_irq) {
+                Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+            }
+            {
+                std::scoped_lock lk{self->deferred_eop_mutex_};
+                self->deferred_eop_done_.store(seq, std::memory_order_release);
+            }
+            self->deferred_eop_cv_.notify_all();
+        },
+        this);
     if (cp_async_) {
         pipeline_cache.SetPreCompileHook(&Rasterizer::PreCompileThunk, this);
         front_stream_buffer_ = std::make_unique<VideoCore::FrontStreamBuffer>(instance, scheduler);
@@ -2194,6 +2216,36 @@ void Rasterizer::FlushPendingOcclusion(bool wait) {
         return;
     }
     if (wait) {
+        if (!unflushed && (cp_stage_stream_ || scheduler.UseAsyncStream())) {
+            // Everything up to occl_flushed_seq_ / deferred_eop_queued_ is already queued in
+            // FIFO order (with flush_occl=1). Wait only for its GPU completion instead of
+            // issuing an extra Flush(Finish) that stalls behind unrelated later work.
+            const u64 eop_target = deferred_eop_queued_.load(std::memory_order_acquire);
+            if (eop_target > deferred_eop_done_.load(std::memory_order_acquire)) {
+                if (cp_stage_stream_ && !Core::MemoryManager::OnCacheThreadFast()) {
+                    if (Core::MemoryManager::OnGpuThreadFast()) {
+                        DropCopyHoldForStageWait();
+                    }
+                    cp_stage_stream_->PublishAndWake();
+                }
+                const u64 w0 = perf_log_ ? Common::FencedRDTSC() : 0;
+                {
+                    std::unique_lock lk{deferred_eop_mutex_};
+                    deferred_eop_cv_.wait(lk, [this, eop_target] {
+                        return deferred_eop_done_.load(std::memory_order_acquire) >= eop_target;
+                    });
+                }
+                if (perf_log_) [[unlikely]] {
+                    const size_t idx = static_cast<size_t>(SyncWaitSite::Other);
+                    sync_wait_cnt_[idx].fetch_add(1, std::memory_order_relaxed);
+                    sync_wait_ticks_[idx].fetch_add(Common::FencedRDTSC() - w0,
+                                                    std::memory_order_relaxed);
+                }
+            }
+            if (front <= scheduler.CompletedOcclusionEvents()) {
+                return;
+            }
+        }
         Finish();
         scheduler.WaitForOcclusionEvents(scheduler.SubmittedOcclusionEvents());
         const u64 eop_target = deferred_eop_queued_.load(std::memory_order_acquire);
@@ -2242,6 +2294,59 @@ bool Rasterizer::TryDeferFenceAfterOcclusion(Common::UniqueFunction<void>&& sign
             deferred_eop_cv_.notify_all();
         });
     return true;
+}
+
+bool Rasterizer::TryDeferFenceWriteAfterOcclusion(void* write_addr, u64 write_data,
+                                                  u32 write_bytes, bool signal_irq) {
+    if ((cp_stage_stream_ || scheduler.UseAsyncStream()) &&
+        !Core::MemoryManager::OnCacheThreadFast()) {
+        const u64 front = occl_frontend_seq_.load(std::memory_order_acquire);
+        const bool has_unflushed = front > occl_flushed_seq_.load(std::memory_order_acquire);
+        const bool has_pending_occl = front > scheduler.CompletedOcclusionEvents();
+        const bool has_deferred_eop = deferred_eop_queued_.load(std::memory_order_acquire) >
+                                      deferred_eop_done_.load(std::memory_order_acquire);
+        if (!has_unflushed && !has_pending_occl && !has_deferred_eop) {
+            return false;
+        }
+        if (has_unflushed) {
+            occl_flushed_seq_.store(front, std::memory_order_release);
+        }
+        const u64 seq = deferred_eop_queued_.fetch_add(1, std::memory_order_release) + 1;
+        if (cp_stage_stream_) {
+            u8* dst = cp_stage_stream_->BeginPacket(CpStageOp::DeferFenceAfterOcclusion,
+                                                    sizeof(CpDeferFencePayload));
+            const CpDeferFencePayload payload{
+                .seq = seq,
+                .write_addr = reinterpret_cast<u64>(write_addr),
+                .write_data = write_data,
+                .write_bytes = write_bytes,
+                .flush_occl = static_cast<u8>(has_unflushed ? 1u : 0u),
+                .signal_irq = static_cast<u8>(signal_irq ? 1u : 0u),
+                .pad = {},
+            };
+            std::memcpy(dst, &payload, sizeof(payload));
+            cp_stage_stream_->CommitPacket(!in_packet_run_);
+            return true;
+        }
+        if (has_unflushed) {
+            Flush(Scheduler::FlushReason::Readback);
+        }
+        scheduler.DeferFenceAfterOcclusion(seq, reinterpret_cast<u64>(write_addr), write_data,
+                                           write_bytes, signal_irq);
+        return true;
+    }
+    return TryDeferFenceAfterOcclusion([write_addr, write_data, write_bytes, signal_irq] {
+        if (write_bytes != 0) {
+            auto* mem = Core::Memory::Instance();
+            if (!mem->TryWriteBacking(write_addr, &write_data, write_bytes)) {
+                LOG_ERROR(Render_Vulkan, "DeferFenceAfterOcclusion: TryWriteBacking failed at {}",
+                          write_addr);
+            }
+        }
+        if (signal_irq) {
+            Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+        }
+    });
 }
 
 void Rasterizer::EmitVramTelemetry(u64 frame) {
@@ -4096,8 +4201,10 @@ void Rasterizer::TryStoreBindBufCacheClean(VAddr addr, u64 raw_size, u64 stream_
                                            u8 is_formatted, const VideoCore::Buffer* buffer,
                                            u64 offset, u64 offset_aligned, u64 info_range,
                                            u32 adjust, u64 pre_c_ep, u32 pre_t_ep,
-                                           u64* out_c_ep, u32* out_t_ep) noexcept {
-    const bool valid_target = raw_size > 0 && raw_size > stream_threshold &&
+                                           u64* out_c_ep, u32* out_t_ep,
+                                           bool allow_small_gpu_mod) noexcept {
+    const bool valid_target = raw_size > 0 &&
+                              (raw_size > stream_threshold || allow_small_gpu_mod) &&
                               raw_size <= std::numeric_limits<u32>::max() &&
                               buffer != runtime.GetUntrackedBuffer() && !buffer->is_stream_buffer &&
                               adjust % 4 == 0;
@@ -4346,7 +4453,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 UNREACHABLE_MSG("Unexpected buffer type {}", u32(desc.buffer_type));
             }
         } else {
-            const auto bind_resolved = [&](VAddr addr, u64 raw_size, bool pre_clamped) {
+            const auto bind_resolved = [&](VAddr addr, u64 raw_size, bool pre_clamped,
+                                           bool allow_small_gpu_mod = false) {
                 if (cp_prof) [[unlikely]] {
                     ++cp_prof_cur_.bbuf_vsharp;
                     if (desc.is_written) {
@@ -4370,7 +4478,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 u64 pre_c_ep = 0;
                 u32 pre_t_ep = 0;
                 const bool cache_eligible = !desc.is_written && active_stage_view_ && pre_clamped &&
-                                            raw_size > 0 && raw_size > stream_threshold &&
+                                            raw_size > 0 &&
+                                            (raw_size > stream_threshold || allow_small_gpu_mod) &&
                                             raw_size <= std::numeric_limits<u32>::max();
                 if (cache_eligible) {
                     std::tie(pre_c_ep, pre_t_ep) = buffer_cache.ReadCleanFastEpochs();
@@ -4396,7 +4505,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                             addr, raw_size, stream_threshold,
                             static_cast<u8>(desc.is_formatted ? 1u : 0u), buffer, offset,
                             offset_aligned, info_range, adjust, pre_c_ep, pre_t_ep, &bind_c_ep,
-                            &bind_t_ep);
+                            &bind_t_ep, allow_small_gpu_mod);
                     } else {
                         std::tie(bind_c_ep, bind_t_ep) = buffer_cache.ReadCleanFastEpochs();
                     }
@@ -4449,12 +4558,20 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                             cp_prof_cur_.bbuf_pre_ticks += Common::FencedRDTSC() - pt0;
                         }
                     } else {
-                        if (pre.kind == CpPreBufferSlot::Kind::PreCopied) {
+                        // A PreCopied slot rejected above is guaranteed GPU-modified, so it is
+                        // safe to cache/probe its arena even when <= stream_threshold.
+                        const bool is_veto = pre.kind == CpPreBufferSlot::Kind::PreCopied;
+                        if (is_veto) {
                             ++cache_precopy_veto_;
+                            NoteVetoHint(pre.address, pre.size);
                         }
+                        const bool small_gpu_mod =
+                            is_veto || (!desc.is_written && pre.size > 0 &&
+                                        pre.size <= stream_threshold &&
+                                        buffer_cache.IsRegionGpuModified(pre.address, pre.size));
                         bool cache_hit = false;
-                        if (!desc.is_written && pre.size > 0 && pre.size > stream_threshold &&
-                            bind_fast_valid) {
+                        if (!desc.is_written && pre.size > 0 &&
+                            (pre.size > stream_threshold || small_gpu_mod) && bind_fast_valid) {
                             const u8 is_fmt = static_cast<u8>(desc.is_formatted ? 1u : 0u);
                             if (const auto* e = ProbeBindBufCache(pre.address, pre.size, is_fmt,
                                                                   bind_c_ep, bind_t_ep)) {
@@ -4480,7 +4597,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                             if (cp_prof) [[unlikely]] {
                                 ++cp_prof_cur_.bbuf_res_cnt;
                             }
-                            bind_resolved(pre.address, pre.size, true);
+                            bind_resolved(pre.address, pre.size, true, small_gpu_mod);
                         }
                         if (cp_prof) [[unlikely]] {
                             cp_prof_cur_.bbuf_res_ticks += Common::FencedRDTSC() - pt0;
@@ -6836,6 +6953,7 @@ void Rasterizer::FrontExtractResources(const Pipeline* pipeline) {
                     if (clamped == 0) {
                         slot.kind = CpPreBufferSlot::Kind::Resolve;
                     } else if (!desc.is_written && clamped <= stream_threshold &&
+                               !HasVetoHint(vsharp.base_address, static_cast<u32>(clamped)) &&
                                !FrontHasPendingC52fWrite(vsharp.base_address, clamped)) {
                         const auto alloc = reserve_front(clamped);
                         front_memo_chunk_seq_ = alloc.chunk_seq;
@@ -8348,11 +8466,24 @@ void Rasterizer::ExecuteCpStagePacket(const CpStageHeader& hdr, const u8* payloa
         scheduler.OcclusionEvent(p.address, p.pairs);
         break;
     }
+    case CpStageOp::DeferFenceAfterOcclusion: {
+        CpDeferFencePayload p{};
+        std::memcpy(&p, payload, sizeof(p));
+        if (p.flush_occl) {
+            Flush(Scheduler::FlushReason::Readback);
+        }
+        scheduler.DeferFenceAfterOcclusion(p.seq, p.write_addr, p.write_data, p.write_bytes,
+                                           p.signal_irq != 0);
+        break;
+    }
     case CpStageOp::Flush: {
         CpFlushPayload p{};
         std::memcpy(&p, payload, sizeof(p));
         const auto reason = static_cast<Scheduler::FlushReason>(p.reason);
         Flush(reason);
+        if (reason == Scheduler::FlushReason::EndFrame) {
+            MaybeClearVetoHints();
+        }
         if (p.end_frame_prof && reason == Scheduler::FlushReason::EndFrame &&
             !scheduler.IsGpuProfActive() && !scheduler.IsGpuProfPending()) {
             scheduler.ProfStartFrame();

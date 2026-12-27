@@ -1175,11 +1175,8 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
                     has_write = true;
                 });
                 if (has_write) {
-                    auto signal = [write_addr, write_data, write_bytes] {
-                        auto* memory = Core::Memory::Instance();
-                        ASSERT(memory->TryWriteBacking(write_addr, &write_data, write_bytes));
-                    };
-                    if (!rasterizer->TryDeferFenceAfterOcclusion(std::move(signal))) {
+                    if (!rasterizer->TryDeferFenceWriteAfterOcclusion(write_addr, write_data,
+                                                                      write_bytes)) {
                         auto* memory = Core::Memory::Instance();
                         ASSERT(memory->TryWriteBacking(write_addr, &write_data, write_bytes));
                     }
@@ -1232,8 +1229,9 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, Tas
                         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
                     }
                 };
-                auto emit_copy = emit_fn;
-                if (!rasterizer || !rasterizer->TryDeferFenceAfterOcclusion(std::move(emit_copy))) {
+                if (!rasterizer ||
+                    !rasterizer->TryDeferFenceWriteAfterOcclusion(
+                        write_addr, write_data, has_write ? write_bytes : 0u, has_irq)) {
                     emit_fn();
                 }
             }

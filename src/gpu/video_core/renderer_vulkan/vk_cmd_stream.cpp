@@ -220,6 +220,14 @@ struct OcclusionEventPayload {
     u32 pairs;
 };
 
+struct DeferFencePayload {
+    u64 seq;
+    u64 write_addr;
+    u64 write_data;
+    u32 write_bytes;
+    u8 signal_irq;
+};
+
 struct SubmitPayload {
     SubmitInfo info;
     u64 signal_tick;
@@ -1062,6 +1070,14 @@ void VkCmdStream::PushOcclusionEvent(VAddr address, u32 pairs) {
     CommitPacket(pending_total_);
 }
 
+void VkCmdStream::PushDeferFenceAfterOcclusion(u64 seq, u64 write_addr, u64 write_data,
+                                               u32 write_bytes, bool signal_irq) {
+    u8* out = BeginPacket(VkCmdOp::DeferFenceAfterOcclusion, sizeof(DeferFencePayload));
+    WritePOD(out, DeferFencePayload{seq, write_addr, write_data, write_bytes,
+                                    static_cast<u8>(signal_irq ? 1u : 0u)});
+    CommitPacket(pending_total_);
+}
+
 void VkCmdStream::PushSubmit(const SubmitInfo& info, u64 signal_tick, u8 reason) {
     u8* out = BeginPacket(VkCmdOp::Submit, sizeof(SubmitPayload));
     WritePOD(out, SubmitPayload{info, signal_tick, reason});
@@ -1442,6 +1458,12 @@ void VkCmdStream::ExecutePacket(const VkCmdHeader* header, const u8* payload) {
     case VkCmdOp::OcclusionEvent: {
         const auto p = ReadPOD<OcclusionEventPayload>(payload);
         scheduler_.BackendOcclusionEvent(p.address, p.pairs);
+        break;
+    }
+    case VkCmdOp::DeferFenceAfterOcclusion: {
+        const auto p = ReadPOD<DeferFencePayload>(payload);
+        scheduler_.BackendDeferFenceAfterOcclusion(p.seq, p.write_addr, p.write_data,
+                                                   p.write_bytes, p.signal_irq != 0);
         break;
     }
     case VkCmdOp::Submit: {

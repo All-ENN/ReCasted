@@ -59,6 +59,7 @@ enum class VkCmdOp : u16 {
     ProfZoneClose,
     ProfTagRp,
     OcclusionEvent,
+    DeferFenceAfterOcclusion,
     Submit,
 };
 
@@ -169,6 +170,8 @@ public:
     void PushProfZoneClose(u32 zone_idx);
     void PushProfTagRp(u64 ps_hash);
     void PushOcclusionEvent(VAddr address, u32 pairs);
+    void PushDeferFenceAfterOcclusion(u64 seq, u64 write_addr, u64 write_data, u32 write_bytes,
+                                      bool signal_irq);
     void PushSubmit(const SubmitInfo& info, u64 signal_tick, u8 reason);
 
     /// Producer (`CP`): wait until `VkBackend` has drained all queued packets and is parked.

@@ -135,6 +135,8 @@ public:
     [[nodiscard]] bool HasUnflushedOcclusionEvents() const noexcept;
     void FlushPendingOcclusion(bool wait);
     bool TryDeferFenceAfterOcclusion(Common::UniqueFunction<void>&& signal_fn);
+    bool TryDeferFenceWriteAfterOcclusion(void* write_addr, u64 write_data, u32 write_bytes,
+                                          bool signal_irq = false);
 
     // Scopes a guest-copy hold to one packet run: the caller yields to guest
     // threads between runs and the submit loop sleeps, so the hold must not
@@ -858,14 +860,15 @@ private:
     void TryStoreBindBufCacheClean(VAddr addr, u64 raw_size, u64 stream_threshold, u8 is_formatted,
                                    const VideoCore::Buffer* buffer, u64 offset, u64 offset_aligned,
                                    u64 info_range, u32 adjust, u64 pre_c_ep, u32 pre_t_ep,
-                                   u64* out_c_ep = nullptr, u32* out_t_ep = nullptr) noexcept;
+                                   u64* out_c_ep = nullptr, u32* out_t_ep = nullptr,
+                                   bool allow_small_gpu_mod = false) noexcept;
     std::pair<const VideoCore::Buffer*, u64> ObtainPreClampedReadOnlyCached(
         VAddr addr, u64 raw_size, u64 stream_threshold, u64 alignment,
         std::optional<Core::MemoryManager::GuestCopyScope>& copy_scope, u64& out_size);
 
     // CP-Front exclusive chunk-local clean PreCopy deduplication for vertex & index ranges.
     static constexpr size_t kFrontPreCopySets = 2048;
-    static constexpr size_t kFrontPreCopyWays = 2;
+    static constexpr size_t kFrontPreCopyWays = 4;
     struct FrontPreCopyEntry {
         VAddr addr{0};
         u64 clean_epoch{0};
@@ -965,6 +968,33 @@ private:
     std::array<std::atomic<u64>, static_cast<size_t>(SyncWaitSite::Count)> sync_wait_ticks_{};
     std::array<std::atomic<u64>, 4> fence_flag_hits_{}; // 0=c52f, 1=rbw, 2=dma, 3=dlimg
     std::atomic<u64> perf_seal_chunk_cnt_{0};
+
+    // Lock-free hint table so CP-Front skips futile PreCopies for recently GPU-modified V#s.
+    static constexpr size_t kVetoHintSlots = 1024;
+    std::array<std::atomic<u64>, kVetoHintSlots> veto_hint_tags_{};
+    u32 veto_hint_clear_div_{0};
+    static constexpr size_t VetoHintIndex(VAddr addr, u32 size) noexcept {
+        return ((addr >> 4) ^ (addr >> 16) ^ size) & (kVetoHintSlots - 1);
+    }
+    static constexpr u64 VetoHintTag(VAddr addr, u32 size) noexcept {
+        const u64 t = ((addr >> 4) ^ (u64{size} << 44));
+        return t == 0 ? 1 : t;
+    }
+    void NoteVetoHint(VAddr addr, u32 size) noexcept {
+        veto_hint_tags_[VetoHintIndex(addr, size)].store(VetoHintTag(addr, size),
+                                                         std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool HasVetoHint(VAddr addr, u32 size) const noexcept {
+        return veto_hint_tags_[VetoHintIndex(addr, size)].load(std::memory_order_relaxed) ==
+               VetoHintTag(addr, size);
+    }
+    void MaybeClearVetoHints() noexcept {
+        if ((++veto_hint_clear_div_ & 63u) == 0u) {
+            for (auto& slot : veto_hint_tags_) {
+                slot.store(0, std::memory_order_relaxed);
+            }
+        }
+    }
 
     struct PreProbeEntry {
         VAddr addr{0};

@@ -617,6 +617,15 @@ public:
     /// Records a ZpassDone occlusion query counter dump at `address` for `pairs` depth blocks.
     void OcclusionEvent(VAddr address, u32 pairs);
 
+    using DeferredEopHook = void (*)(void* user, u64 seq, u64 write_addr, u64 write_data,
+                                     u32 write_bytes, bool signal_irq);
+    void SetDeferredEopHook(DeferredEopHook hook, void* user) {
+        deferred_eop_hook_ = hook;
+        deferred_eop_hook_user_ = user;
+    }
+    void DeferFenceAfterOcclusion(u64 seq, u64 write_addr, u64 write_data, u32 write_bytes,
+                                  bool signal_irq);
+
     [[nodiscard]] u64 SubmittedOcclusionEvents() const noexcept {
         return occlusion_ ? occlusion_->SubmittedEventCount() : 0;
     }
@@ -771,6 +780,8 @@ private:
     void BackendBeginRendering(const RenderState& new_state);
     void BackendEndRendering();
     void BackendOcclusionEvent(VAddr address, u32 pairs);
+    void BackendDeferFenceAfterOcclusion(u64 seq, u64 write_addr, u64 write_data, u32 write_bytes,
+                                         bool signal_irq);
     void BackendSubmit(SubmitInfo& info, u64 signal_tick, FlushReason reason);
     void BackendProfStartFrame();
     void BackendProfEndFrame(u64 end_tick);
@@ -819,6 +830,9 @@ private:
     std::unique_ptr<OcclusionQueries> occlusion_{};
     std::optional<OcclusionQueries::ResolveBatch> pending_occl_batch_{};
     std::atomic<u64> last_occl_tick_{0};
+    std::atomic<u64> last_deferred_eop_tick_{0};
+    DeferredEopHook deferred_eop_hook_{nullptr};
+    void* deferred_eop_hook_user_{nullptr};
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;

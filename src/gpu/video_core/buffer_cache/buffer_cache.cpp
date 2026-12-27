@@ -1027,8 +1027,11 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
         }
         return {&stream_buffer, offset};
     }
-    const bool fast_arena_eligible =
-        !is_written && (skip_stream_buffer || size > stream_threshold) && size > 0;
+    // Stream path above already handled !is_written && !skip_stream_buffer &&
+    // size <= stream_threshold && !IsRegionGpuModified. Any small read-only buffer
+    // reaching here is GPU-modified, so memoizing its arena avoids repeated
+    // PauseGuestCopyScope + SynchronizeMemory calls with zero uploaded bytes.
+    const bool fast_arena_eligible = !is_written && size > 0;
     const size_t memo_set =
         fast_arena_eligible
             ? ((device_addr >> 4) ^ (device_addr >> 16) ^ (device_addr >> 28) ^ size ^
@@ -1089,8 +1092,7 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             }
         }
     }
-    const bool allow_arena_memo =
-        !is_written && (skip_stream_buffer || size > stream_threshold) && memo_nb > 0;
+    const bool allow_arena_memo = !is_written && memo_nb > 0;
     const u32 req_texel_epoch =
         (allow_arena_memo && is_texel_buffer)
             ? texture_cache.ReadTexelAliasEpoch(memo_b0, memo_nb, memo_super)
@@ -1729,9 +1731,12 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
         constexpr u64 mask = ~(align - 1ULL);
         total_size_bytes += (new_size + align - 1) & mask;
     };
-    gpu_modified_ranges.ForEachInRange(page_start, image_addr - page_start, add_download);
-    gpu_modified_ranges.ForEachInRange(image_end, page_end - image_end, add_download);
-    gpu_modified_ranges.Subtract(page_start, page_end - page_start);
+    {
+        CleanMutationGuard guard{clean_epochs_, page_start, page_end - page_start};
+        gpu_modified_ranges.ForEachInRange(page_start, image_addr - page_start, add_download);
+        gpu_modified_ranges.ForEachInRange(image_end, page_end - image_end, add_download);
+        gpu_modified_ranges.Subtract(page_start, page_end - page_start);
+    }
     if (readback_subpage_enabled_) {
         subpage_watch_.OnVetoedRange(page_start, page_end - page_start);
     }
@@ -1748,9 +1753,11 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
     runtime.CopyBuffer(buffer, download.buffer, copies);
     g_perf_stats.RecordCopyBufferSite(3, total_size_bytes);
     scheduler.DeferOperation(
-        [this, base = buffer->CpuAddr(), download, copies = std::move(copies)]() {
+        [this, base = buffer->CpuAddr(), page_start, page_end, download,
+         copies = std::move(copies)]() {
             download.Invalidate();
             auto* memory = Core::Memory::Instance();
+            CleanMutationGuard guard{clean_epochs_, page_start, page_end - page_start};
             for (const auto& copy : copies) {
                 const VAddr copy_device_addr = base + copy.srcOffset;
                 const u64 dst_offset = copy.dstOffset - download.offset;
