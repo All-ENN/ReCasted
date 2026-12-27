@@ -244,8 +244,8 @@ private:
 /// is tracked per 16 MiB chunk by CP-Cache on Scheduler flushes.
 class FrontStreamBuffer : public Buffer {
 public:
-    static constexpr u64 kChunkCount = 8;
-    static constexpr u64 kChunkSize = 32_MB;
+    static constexpr u64 kChunkCount = 4;
+    static constexpr u64 kChunkSize = 64_MB;
     static constexpr u64 kTotalSize = kChunkCount * kChunkSize;
 
     struct Allocation {

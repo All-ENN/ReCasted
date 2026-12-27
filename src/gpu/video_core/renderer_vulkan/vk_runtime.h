@@ -133,6 +133,29 @@ public:
                                     atomic_tag);
     }
 
+    /// True when a read-only access in this cmdbuf is guaranteed barrier-free and already
+    /// covered by read_memo + read_stages (so bound_buffers + AccessBuffer are a no-op).
+    [[nodiscard]] bool IsReadOnlyBufferCovered(const VideoCore::Buffer* handle, u64 offset,
+                                               u64 size,
+                                               vk::PipelineStageFlags2 dst_stage) const noexcept {
+        if (!covered_range_skip || size == 0 || handle == untracked_buffer ||
+            handle == front_untracked_buffer || handle->is_stream_buffer ||
+            handle->rt_bar_gen != rt_bar_gen_ || handle->rt_write_gen == rt_bar_gen_) {
+            return false;
+        }
+        const auto& r = resources[handle->rt_bar_idx];
+        if ((r.read_stages & dst_stage) != dst_stage) {
+            return false;
+        }
+        const u64 end = offset + size;
+        for (const auto& m : r.read_memo) {
+            if (m.end != 0 && m.start <= offset && end <= m.end) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Barriers any unconsumed GPU buffer writes for shaders reading via BDA (uses_dma).
     bool BarrierPendingBufferWrites(vk::PipelineStageFlags2 dst_stage,
                                     vk::AccessFlags2 dst_access);
@@ -174,7 +197,7 @@ private:
             u64 start{};
             u64 end{};
         };
-        std::array<ReadMemo, 4> read_memo{};
+        std::array<ReadMemo, 8> read_memo{};
         u32 read_memo_next{};
         boost::container::small_vector<WriteSpan, 16> writes;
     };

@@ -371,11 +371,12 @@ private:
         VAddr addr{0};
         u32 size{0};
         u32 epoch{0};
+        u64 mod_global{0}; // 0 when caching clean (modified==false); global clean epoch when modified==true
     };
     static constexpr size_t kGpuCleanShift = 18; // 256 KB buckets
     static constexpr size_t kGpuCleanBuckets = 4096;
     static constexpr size_t kGpuCleanMemoSets = 1024;
-    static constexpr size_t kGpuCleanMemoWays = 2;
+    static constexpr size_t kGpuCleanMemoWays = 4;
     struct GpuCleanBucket {
         u32 epoch{1};
     };

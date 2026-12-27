@@ -1295,21 +1295,34 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
     const size_t set =
         ((addr >> 4) ^ (addr >> 15) ^ (addr >> 26) ^ sz32 ^ (sz32 >> 10)) & (kGpuCleanMemoSets - 1);
     const size_t base = set * kGpuCleanMemoWays;
-    if (gpu_clean_memo_[base].epoch == key_epoch && gpu_clean_memo_[base].addr == addr &&
-        gpu_clean_memo_[base].size == sz32) {
-        return false;
-    }
-    if (gpu_clean_memo_[base + 1].epoch == key_epoch && gpu_clean_memo_[base + 1].addr == addr &&
-        gpu_clean_memo_[base + 1].size == sz32) {
-        return false;
+    u64 cur_global = 0;
+    bool global_loaded = false;
+    for (size_t w = 0; w < kGpuCleanMemoWays; ++w) {
+        const auto& e = gpu_clean_memo_[base + w];
+        if (e.epoch == key_epoch && e.addr == addr && e.size == sz32) {
+            if (e.mod_global == 0) {
+                return false;
+            }
+            if (!global_loaded) {
+                cur_global = ReadCleanGlobalEpoch();
+                global_loaded = true;
+            }
+            if (cur_global != 0 && e.mod_global == cur_global) {
+                return true;
+            }
+        }
     }
     const bool modified = memory_tracker->IsRegionGpuModified(addr, size);
-    if (!modified) {
-        const size_t way = (gpu_clean_rr_[set] ^= 1u);
+    if (modified && !global_loaded) {
+        cur_global = ReadCleanGlobalEpoch();
+    }
+    if (!modified || cur_global != 0) {
+        const size_t way = (gpu_clean_rr_[set]++ & (kGpuCleanMemoWays - 1));
         gpu_clean_memo_[base + way] = GpuCleanEntry{
             .addr = addr,
             .size = sz32,
             .epoch = key_epoch,
+            .mod_global = modified ? cur_global : 0,
         };
     }
     return modified;

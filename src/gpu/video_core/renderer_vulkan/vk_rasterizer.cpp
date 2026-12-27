@@ -3148,7 +3148,9 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, u32 auto_ve
             const auto [buffer, offset] = ObtainPreClampedReadOnlyCached(
                 vr.base_address, size, stream_threshold, storage_align, vtx_copy_scope,
                 resolved_size);
-            if (buffer != untracked_buf && !buffer->is_stream_buffer) {
+            if (buffer != untracked_buf && !buffer->is_stream_buffer &&
+                !runtime.IsReadOnlyBufferCovered(buffer, offset, resolved_size,
+                                                 vk::PipelineStageFlagBits2::eAllGraphics)) {
                 CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
                     needs_barrier |= runtime.IsBufferAccessed(
                         buffer, offset, resolved_size, false,
@@ -4512,16 +4514,20 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     bind_fast_valid = bind_c_ep != 0 && (bind_t_ep & 1u) == 0;
                 }
                 CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
-                    if ((buffer != untracked_buf && !buffer->is_stream_buffer) || desc.is_written) {
-                        bound_buffers.emplace_back(buffer, offset, size, src_access, atomic_tag);
-                        needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size,
-                                                                  desc.is_written, dst_stage,
-                                                                  dst_access, atomic_tag);
-                    }
                     if (desc.is_written) {
+                        bound_buffers.emplace_back(buffer, offset, size, src_access, atomic_tag);
+                        needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, true,
+                                                                  dst_stage, dst_access,
+                                                                  atomic_tag);
                         // Raw storage-buffer writes can also make an aliased cached image stale.
                         texture_cache.InvalidateMemoryFromGPU(addr, size, stage.pgm_hash,
                                                               is_compute_stage ? 1 : 2);
+                    } else if (buffer != untracked_buf && !buffer->is_stream_buffer &&
+                               !runtime.IsReadOnlyBufferCovered(buffer, offset, size, dst_stage)) {
+                        bound_buffers.emplace_back(buffer, offset, size, src_access, atomic_tag);
+                        needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, false,
+                                                                  dst_stage, dst_access,
+                                                                  atomic_tag);
                     }
                 });
             };
@@ -4584,11 +4590,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                                 buffer_infos[info_n++] = vk::DescriptorBufferInfo{
                                     e->vk_handle, e->offset_aligned, e->info_range};
                                 CpMeasure(cp_prof, cp_prof_cur_.bbuf_acc_ticks, [&] {
-                                    bound_buffers.emplace_back(e->buffer, e->offset, e->size,
-                                                               src_access);
-                                    needs_barrier |= runtime.IsBufferAccessed(
-                                        e->buffer, e->offset, e->size, false, dst_stage,
-                                        dst_access);
+                                    if (!runtime.IsReadOnlyBufferCovered(e->buffer, e->offset,
+                                                                         e->size, dst_stage)) {
+                                        bound_buffers.emplace_back(e->buffer, e->offset, e->size,
+                                                                   src_access);
+                                        needs_barrier |= runtime.IsBufferAccessed(
+                                            e->buffer, e->offset, e->size, false, dst_stage,
+                                            dst_access);
+                                    }
                                 });
                                 cache_hit = true;
                             }

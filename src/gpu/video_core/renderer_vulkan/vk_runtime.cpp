@@ -973,14 +973,14 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
                     return;
                 }
             }
-            if (resource->read_ranges.FindCovering(range.start, range.end) !=
-                resource->read_ranges.end()) {
+            if (const auto it = resource->read_ranges.FindCovering(range.start, range.end);
+                it != resource->read_ranges.end()) {
                 ++barrier_skips;
-                resource->read_memo[resource->read_memo_next++ & 3u] = {range.start, range.end};
+                resource->read_memo[resource->read_memo_next++ & 7u] = {it->start, it->end};
                 resource->read_stages |= src_stage;
                 return;
             }
-            resource->read_memo[resource->read_memo_next++ & 3u] = {range.start, range.end};
+            resource->read_memo[resource->read_memo_next++ & 7u] = {range.start, range.end};
         }
         const bool was_empty = resource->read_ranges.Empty();
         resource->read_ranges.Add(range);
