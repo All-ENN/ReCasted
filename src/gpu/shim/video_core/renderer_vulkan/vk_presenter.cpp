@@ -160,22 +160,17 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 
     if (EmulatorSettings.IsFsr3FgEnabled()) {
-        const bool plugin_fg =
-            UpscalerPlugin::Instance().IsActive() && UpscalerPlugin::Instance().SupportsFrameGen();
-        if (UpscalerPlugin::Instance().IsActive() && !plugin_fg) {
+        const bool plugin_active = UpscalerPlugin::Instance().IsActive();
+        const bool plugin_fg = plugin_active && UpscalerPlugin::Instance().SupportsFrameGen();
+        const bool has_pass = static_cast<bool>(rasterizer && rasterizer->GetFsr3Pass());
+        const bool fsr3_fg_ok =
+            has_pass && (EmulatorSettings.IsFsr3Enabled() || plugin_active);
+        if (!plugin_fg && !fsr3_fg_ok) {
             LOG_WARNING(Render_Vulkan,
-                        "RC_FSR3_FG=1 is not supported by active upscaler plugin '{}'; "
-                        "Frame Generation disabled.",
-                        UpscalerPlugin::Instance().Name());
+                        "RC_FSR3_FG=1 requires RC_FSR3=1 or an active upscaler plugin and a "
+                        "supported GPU; Frame Generation disabled.");
             std::fprintf(stderr,
-                         "[FSR3-FG] Disabled: external upscaler plugin does not expose FG.\n");
-            std::fflush(stderr);
-        } else if (!plugin_fg && (!EmulatorSettings.IsFsr3Enabled() || !rasterizer->GetFsr3Pass())) {
-            LOG_WARNING(Render_Vulkan,
-                        "RC_FSR3_FG=1 requires RC_FSR3=1 and a supported GPU; Frame Generation "
-                        "disabled.");
-            std::fprintf(stderr,
-                         "[FSR3-FG] Disabled: RC_FSR3_FG=1 requires RC_FSR3=1 and active FSR3.\n");
+                         "[FSR3-FG] Disabled: requires RC_FSR3=1 or active upscaler plugin.\n");
             std::fflush(stderr);
         } else {
             fg_config_.enabled = true;
@@ -184,11 +179,13 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
             fg_pace_enabled_ = EmulatorSettings.IsFsr3FgPaceEnabled();
             rasterizer->GetFsr3Pass()->SetFrameGenEnabled(true);
             LOG_INFO(Render_Vulkan,
-                     "FSR3-FG enabled: pace={}, debug_view={}, tear_lines={}", fg_pace_enabled_,
+                     "FrameGen enabled (backend={}, pace={}, debug_view={}, tear_lines={})",
+                     plugin_fg ? UpscalerPlugin::Instance().Name() : "FSR3-FG", fg_pace_enabled_,
                      fg_config_.debug_view, fg_config_.tear_lines);
             std::fprintf(stderr,
-                         "[FSR3-FG] Enabled: pace=%d debug=%d tearLines=%d (HUD-less hook: "
-                         "universal VO surface)\n",
+                         "[FSR3-FG] Enabled (backend=%s): pace=%d debug=%d tearLines=%d "
+                         "(HUD-less hook: universal VO surface)\n",
+                         plugin_fg ? UpscalerPlugin::Instance().Name() : "FSR3-FG",
                          fg_pace_enabled_ ? 1 : 0, fg_config_.debug_view ? 1 : 0,
                          fg_config_.tear_lines ? 1 : 0);
             std::fflush(stderr);

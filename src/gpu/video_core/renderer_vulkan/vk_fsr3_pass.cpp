@@ -466,6 +466,8 @@ bool Fsr3Pass::HandleTaaApplyPlugin(const ComputePassInput& input, const PassCon
     SyncImageState(output_img, ext_output);
 
     if (ok) {
+        const u32 ring_idx = (shared_ring_idx_ + 1u) & 1u;
+        shared_ring_idx_ = ring_idx;
         plugin_last_depth_id_ = cached_depth_id_;
         plugin_last_depth_uid_ = depth_img.image_uid;
         plugin_last_depth_view_ = depth_view;
@@ -481,13 +483,70 @@ bool Fsr3Pass::HandleTaaApplyPlugin(const ComputePassInput& input, const PassCon
         plugin_last_jx_ = jx;
         plugin_last_jy_ = jy;
         plugin_last_fg_valid_ = (plugin_last_depth_id_ && plugin_last_mv_id_);
+        of_clean_valid_[ring_idx] = false;
+        if (fg_enabled_ && !plugin.SupportsFrameGen()) {
+            ctx_max_render_w_ = std::max(ctx_max_render_w_, max_render_w);
+            ctx_max_render_h_ = std::max(ctx_max_render_h_, max_render_h);
+            // Allocate shared FI prepare surfaces on demand so FSR3-FG works with external SR.
+            if (!dilated_depth_tex_[ring_idx].res.image ||
+                dilated_depth_tex_[ring_idx].width != max_render_w ||
+                dilated_depth_tex_[ring_idx].height != max_render_h) {
+                auto make_desc = [&](FfxSurfaceFormat fmt, const wchar_t* name) {
+                    FfxCreateResourceDescription d{};
+                    d.heapType = FFX_HEAP_TYPE_DEFAULT;
+                    d.resourceDescription.type = FFX_RESOURCE_TYPE_TEXTURE2D;
+                    d.resourceDescription.format = fmt;
+                    d.resourceDescription.width = max_render_w;
+                    d.resourceDescription.height = max_render_h;
+                    d.resourceDescription.depth = 1;
+                    d.resourceDescription.mipCount = 1;
+                    d.resourceDescription.usage = FFX_RESOURCE_USAGE_UAV;
+                    d.initialState = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
+                    d.name = name;
+                    return d;
+                };
+                backend_->EnsureManagedImage(
+                    dilated_depth_tex_[ring_idx],
+                    make_desc(FFX_SURFACE_FORMAT_R32_FLOAT, L"PluginFG_DilatedDepth"));
+                backend_->EnsureManagedImage(
+                    dilated_mv_tex_[ring_idx],
+                    make_desc(FFX_SURFACE_FORMAT_R16G16_FLOAT, L"PluginFG_DilatedMV"));
+                backend_->EnsureManagedImage(
+                    reconstructed_depth_tex_[ring_idx],
+                    make_desc(FFX_SURFACE_FORMAT_R32_UINT, L"PluginFG_ReconstructedDepth"));
+            }
+            static const bool of_pre_mb_enabled = []() {
+                const char* v = std::getenv("RC_FSR3_FG_OF_PRE_MB");
+                if (!v || v[0] == '\0') {
+                    return true;
+                }
+                return v[0] != '0' && v[0] != 'n' && v[0] != 'N' && v[0] != 'f' && v[0] != 'F';
+            }();
+            if (of_pre_mb_enabled) {
+                ExternalImageResource& clean_src = use_pre_mb ? pre_mb_color_tex_.res : ext_color;
+                if (clean_src.image && clean_src.srv_view) {
+                    const bool of_half = IsOfHalfEnabled();
+                    const u32 dst_w =
+                        of_half ? std::max((upscale_w + 1u) / 2u, 64u) : render_w;
+                    const u32 dst_h =
+                        of_half ? std::max((upscale_h + 1u) / 2u, 64u) : render_h;
+                    const bool snap_ok = backend_->BlitExternalImage(
+                        clean_src, of_clean_tex_[ring_idx], FFX_SURFACE_FORMAT_R11G11B10_FLOAT,
+                        render_w, render_h, dst_w, dst_h, L"FSR3_OFCleanForward");
+                    if (!use_pre_mb) {
+                        SyncImageState(color_img, clean_src);
+                    }
+                    of_clean_valid_[ring_idx] = snap_ok;
+                }
+            }
+        }
         if (reset) {
             has_pending_fg_reset_ = true;
         }
         last_fg_inputs_ = FgFrameInputs{
             .valid = plugin_last_fg_valid_,
             .reset = reset,
-            .ring_index = 0,
+            .ring_index = ring_idx,
             .render_w = render_w,
             .render_h = render_h,
             .upscale_w = upscale_w,
@@ -790,8 +849,10 @@ bool Fsr3Pass::TryExecuteCompute(const ComputePassInput& input, const PassConfig
 
     if (is_mb_downsample) {
         const bool need_reactive =
-            plugin_active ? UpscalerPlugin::Instance().WantsReactiveMask()
-                          : (cfg.reactive_mode != ReactiveMode::Off);
+            plugin_active
+                ? (UpscalerPlugin::Instance().WantsReactiveMask() ||
+                   (fg_enabled_ && !UpscalerPlugin::Instance().SupportsFrameGen()))
+                : (cfg.reactive_mode != ReactiveMode::Off);
         if (bypass_mode != 1 && need_reactive) {
             ObserveMbDownsampleHalf(input);
         }
@@ -1730,7 +1791,8 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
         return ok;
     }
 
-    if (!cfg.enabled || !ctx_created_ || !backend_ || !last_fg_inputs_.valid) {
+    if (!cfg.enabled || (!ctx_created_ && !plugin_ctx_created_) || !backend_ ||
+        !last_fg_inputs_.valid) {
         return false;
     }
     if (!present_color.image || !present_color.srv_view || !out_interp.image ||
@@ -1862,7 +1924,72 @@ bool Fsr3Pass::ExecuteFrameGen(ExternalImageResource& present_color,
         }
     }
 
-    // 2. Frame Interpolation (uses dilated depth/MV/reconstructed depth from FSR3 upscaler)
+    // When running FSR3-FG alongside an external upscaler plugin (e.g. DLSS SR), populate the
+    // dilated depth/MV and reconstructed previous depth surfaces via ffxFrameInterpolationPrepare.
+    if (plugin_ctx_created_ && !ctx_created_) {
+        VideoCore::Image* prep_depth =
+            texture_cache_.TryGetImage(plugin_last_depth_id_, plugin_last_depth_uid_);
+        VideoCore::Image* prep_mv =
+            texture_cache_.TryGetImage(plugin_last_mv_id_, plugin_last_mv_uid_);
+        if (!prep_depth || !prep_depth->backing || !prep_mv || !prep_mv->backing) {
+            return false;
+        }
+        runtime_.Transit(prep_depth, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+                         vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eShaderRead);
+        runtime_.FlushBarriers();
+
+        ExternalImageResource ext_pdepth{};
+        ExternalImageResource ext_pmv{};
+        InitExternalFromImage(*prep_depth, plugin_last_depth_view_, {}, ext_pdepth);
+        InitExternalFromImage(*prep_mv, plugin_last_mv_view_, {}, ext_pmv);
+
+        FfxFrameInterpolationPrepareDescription prep_d{};
+        prep_d.flags = 0u;
+        prep_d.commandList = reinterpret_cast<FfxCommandList>(1);
+        prep_d.renderSize = {last_fg_inputs_.render_w, last_fg_inputs_.render_h};
+        prep_d.jitterOffset = {plugin_last_jx_, plugin_last_jy_};
+        prep_d.motionVectorScale = {-1.0f, -1.0f};
+        prep_d.frameTimeDelta = last_fg_inputs_.frame_delta_ms;
+        prep_d.cameraNear = last_fg_inputs_.camera_near;
+        prep_d.cameraFar = last_fg_inputs_.camera_far;
+        prep_d.viewSpaceToMetersFactor = 1.0f;
+        prep_d.cameraFovAngleVertical = last_fg_inputs_.camera_fov_y_rad;
+        prep_d.depth = MakeExternalFfxResource(&ext_pdepth, FFX_SURFACE_FORMAT_R32_FLOAT,
+                                               prep_depth->info.size.width,
+                                               prep_depth->info.size.height,
+                                               FFX_RESOURCE_USAGE_DEPTHTARGET, L"PluginFG_Depth");
+        prep_d.motionVectors = MakeExternalFfxResource(
+            &ext_pmv, FFX_SURFACE_FORMAT_R16G16_FLOAT, prep_mv->info.size.width,
+            prep_mv->info.size.height, FFX_RESOURCE_USAGE_READ_ONLY, L"PluginFG_MV");
+        prep_d.frameID = fg_frame_id_;
+        prep_d.dilatedDepth = MakeExternalFfxResource(
+            &dilated_depth_tex_[ring].res, FFX_SURFACE_FORMAT_R32_FLOAT,
+            dilated_depth_tex_[ring].width, dilated_depth_tex_[ring].height,
+            FFX_RESOURCE_USAGE_UAV, L"PluginFG_DilatedDepth");
+        prep_d.dilatedMotionVectors = MakeExternalFfxResource(
+            &dilated_mv_tex_[ring].res, FFX_SURFACE_FORMAT_R16G16_FLOAT,
+            dilated_mv_tex_[ring].width, dilated_mv_tex_[ring].height, FFX_RESOURCE_USAGE_UAV,
+            L"PluginFG_DilatedMV");
+        prep_d.reconstructedPrevDepth = MakeExternalFfxResource(
+            &reconstructed_depth_tex_[ring].res, FFX_SURFACE_FORMAT_R32_UINT,
+            reconstructed_depth_tex_[ring].width, reconstructed_depth_tex_[ring].height,
+            FFX_RESOURCE_USAGE_UAV, L"PluginFG_ReconstructedDepth");
+        prep_d.cameraUp[1] = 1.0f;
+        prep_d.cameraRight[0] = 1.0f;
+        prep_d.cameraForward[2] = 1.0f;
+
+        const FfxErrorCode prep_err = ffxFrameInterpolationPrepare(&fi_ctx_, &prep_d);
+        SyncImageState(*prep_depth, ext_pdepth);
+        SyncImageState(*prep_mv, ext_pmv);
+        if (prep_err != FFX_OK) {
+            LOG_ERROR(Render_Vulkan, "ffxFrameInterpolationPrepare failed: {}",
+                      static_cast<s32>(prep_err));
+            return false;
+        }
+    }
+
+    // 2. Frame Interpolation (uses dilated depth/MV/reconstructed depth from FSR3 or FI Prepare)
     FfxFrameInterpolationDispatchDescription fi_d{};
     fi_d.commandList = reinterpret_cast<FfxCommandList>(1);
     fi_d.displaySize = {width, height};
