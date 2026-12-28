@@ -522,7 +522,53 @@ static int hasDeviceExtension(VkPhysicalDevice physicalDevice, const char* name)
     return found;
 }
 
-static VkResult queryRequiredFeatures(FfxFsr4VkContext* c)
+static void scanShaderCapabilities(const UsVkFsr4ShaderBlob* shaders,
+                                   uint32_t shaderCount,
+                                   VkBool32* outUsesFp16,
+                                   VkBool32* outUsesInt16,
+                                   VkBool32* outUsesComputeDerivatives)
+{
+    VkBool32 usesFp16 = VK_FALSE;
+    VkBool32 usesInt16 = VK_FALSE;
+    VkBool32 usesDeriv = VK_FALSE;
+    for (uint32_t i = 0; shaders && i < shaderCount; ++i) {
+        const uint32_t* words = shaders[i].spirv;
+        const size_t sizeBytes = shaders[i].sizeBytes;
+        if (!words || sizeBytes < 5 * sizeof(uint32_t) || (sizeBytes % sizeof(uint32_t)) != 0)
+            continue;
+        const size_t wordCount = sizeBytes / sizeof(uint32_t);
+        if (words[0] != 0x07230203u)
+            continue;
+        size_t pos = 5;
+        while (pos < wordCount) {
+            const uint32_t hdr = words[pos];
+            const uint32_t wc = hdr >> 16;
+            const uint32_t op = hdr & 0xffffu;
+            if (wc == 0 || pos + wc > wordCount)
+                break;
+            if (op == 17u && wc >= 2) { /* OpCapability */
+                const uint32_t cap = words[pos + 1];
+                if (cap == 9u) /* Float16 */
+                    usesFp16 = VK_TRUE;
+                else if (cap == 22u) /* Int16 */
+                    usesInt16 = VK_TRUE;
+                else if (cap == 5350u || cap == 5288u) /* ComputeDerivativeGroupLinear/QuadsKHR */
+                    usesDeriv = VK_TRUE;
+            } else {
+                /* Per SPIR-V logical layout, all OpCapability ops appear first. */
+                break;
+            }
+            pos += wc;
+        }
+    }
+    *outUsesFp16 = usesFp16;
+    *outUsesInt16 = usesInt16;
+    *outUsesComputeDerivatives = usesDeriv;
+}
+
+static VkResult queryRequiredFeatures(FfxFsr4VkContext* c,
+                                      const UsVkFsr4ShaderBlob* shaders,
+                                      uint32_t shaderCount)
 {
     VkPhysicalDeviceVulkan13Features features13;
     VkPhysicalDeviceVulkan12Features features12;
@@ -637,16 +683,24 @@ static VkResult queryRequiredFeatures(FfxFsr4VkContext* c)
         return VK_SUCCESS;
     }
 
+    VkBool32 shaderUsesFp16 = VK_FALSE;
+    VkBool32 shaderUsesInt16 = VK_FALSE;
+    VkBool32 shaderUsesDeriv = VK_FALSE;
+    scanShaderCapabilities(shaders, shaderCount, &shaderUsesFp16, &shaderUsesInt16,
+                           &shaderUsesDeriv);
+
     const VkBool32 needInt8 =
         (c->modelVariant == USVK_FSR4_VARIANT_412_RDNA3);
+    const VkBool32 needFp16 = shaderUsesFp16;
+    const VkBool32 needInt16 = shaderUsesInt16;
     const VkBool32 needDerivatives =
-        (c->modelVariant != USVK_FSR4_VARIANT_412_NAVI2);
+        (c->modelVariant != USVK_FSR4_VARIANT_412_NAVI2) && shaderUsesDeriv;
 
-    if (!c->fp16Supported ||
+    if ((needFp16 && !c->fp16Supported) ||
         (needInt8 && !c->int8Supported) ||
         !c->dotProductSupported ||
         (needDerivatives && !c->computeDerivativesSupported) ||
-        !features2.features.shaderInt16 ||
+        (needInt16 && !features2.features.shaderInt16) ||
         !features2.features.shaderStorageImageExtendedFormats ||
         !features2.features.shaderStorageImageWriteWithoutFormat)
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1870,7 +1924,7 @@ VkResult usvkFsr4BackendCreateContext(const UsVkFsr4BackendCreateInfo* ci, FfxIn
     if (!ci->shaders || ci->shaderCount != c->passCount)
         return VK_ERROR_INITIALIZATION_FAILED;
 
-    VkResult featureResult = queryRequiredFeatures(c);
+    VkResult featureResult = queryRequiredFeatures(c, ci->shaders, ci->shaderCount);
     if (featureResult != VK_SUCCESS) return featureResult;
     VkResult formatResult = queryRequiredFormats(c);
     if (formatResult != VK_SUCCESS) return formatResult;
