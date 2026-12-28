@@ -230,9 +230,12 @@ int32_t Init(VkInstance instance, VkPhysicalDevice physical_device, VkDevice dev
     if (!usvkQueryDeviceCapabilities(physical_device, &g_state.caps) ||
         !g_state.caps.supportsXessDp4a) {
         Log(RC_UPSCALER_LOG_WARNING,
-            "XeSS 2.0.2 disabled: GPU lacks required DP4a features (fp16=%d int8=%d dot4=%d)",
-            g_state.caps.supportsFp16 ? 1 : 0, g_state.caps.supportsInt8 ? 1 : 0,
-            g_state.caps.supportsDot4 ? 1 : 0);
+            "XeSS 2.0.2 disabled: GPU lacks required DP4a features "
+            "(int8=%d dot4=%d vmm=%d write_no_fmt=%d fp16=%d)",
+            g_state.caps.supportsInt8 ? 1 : 0, g_state.caps.supportsDot4 ? 1 : 0,
+            g_state.caps.supportsVulkanMemoryModel ? 1 : 0,
+            g_state.caps.supportsStorageImageWriteWithoutFormat ? 1 : 0,
+            g_state.caps.supportsFp16 ? 1 : 0);
         return 0;
     }
 

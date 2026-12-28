@@ -79,7 +79,10 @@ static void recompute_derived_flags(UsVkGpuCapabilities *caps)
         caps->minSubgroupSize <= 32u &&
         caps->maxSubgroupSize >= 32u;
 
-    caps->supportsXessDp4a = caps->supportsFp16 && caps->supportsInt8 && caps->supportsDot4;
+    /* XeSS 2.0.2 DP4a SPIR-V modules use Int8 + DotProduct + VulkanMemoryModel +
+     * StorageImageWriteWithoutFormat and contain zero Float16 instructions. */
+    caps->supportsXessDp4a = caps->supportsInt8 && caps->supportsDot4 &&
+        caps->supportsVulkanMemoryModel && caps->supportsStorageImageWriteWithoutFormat;
     caps->supportsDlssSwinCoopMat = caps->supportsFp16 && caps->supportsCooperativeMatrix;
     caps->supportsDlss4 = caps->supportsFp16 && caps->supportsInt16 && caps->supportsInt64 &&
         caps->supports16BitStorageBuffer && caps->supportsBufferDeviceAddress &&
@@ -738,7 +741,7 @@ bool usvkCheckXessVariantSupport(
         ok = true;
     } else if (variant == USVK_XESS_VARIANT_DP4A_UNET) {
         if (!caps || !caps->supportsXessDp4a)
-            reason = "Needs FP16 + INT8 + DP4a";
+            reason = "Needs INT8 + DP4a + VulkanMemoryModel + StorageImageWriteWithoutFormat";
         else if (assets && !assets->hasXessQuality1)
             reason = "Missing xess/xess-quality-1.xessvk model";
         else

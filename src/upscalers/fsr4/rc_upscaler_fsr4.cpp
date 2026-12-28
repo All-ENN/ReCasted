@@ -16,6 +16,7 @@
 
 #include <rc_upscaler_plugin.h>
 
+#include "fsr4_spirv_patch.h"
 #include "usvk_capabilities.h"
 #include "usvk_fsr4.h"
 #include "usvk_types.h"
@@ -40,6 +41,10 @@ struct Fsr4State {
     bool log_verbose{false};
     std::string asset_dir;
     std::vector<const char*> dev_exts;
+    std::vector<std::vector<uint32_t>> patched_spirv;
+    bool legacy_patch_fp32{false};
+    bool legacy_strip_deriv{false};
+    bool legacy_patch_forced{false};
     uint32_t render_w{0};
     uint32_t render_h{0};
     uint32_t output_w{0};
@@ -120,7 +125,48 @@ bool ResolveAssetDir(std::string& out_dir) {
     return false;
 }
 
-UsVkFsr4Variant SelectVariant(const UsVkGpuCapabilities& caps, UsVkFsr4Variant requested) {
+bool QuerySubgroupQuadSupport(VkPhysicalDevice physical) {
+    VkPhysicalDeviceSubgroupProperties sg_props{};
+    sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &sg_props;
+    vkGetPhysicalDeviceProperties2(physical, &props2);
+    return (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT) != 0;
+}
+
+bool LegacyPatchAllowedByEnv(bool& out_forced) {
+    const char* env = std::getenv("RC_FSR4_PATCH_FP32");
+    if (!env || env[0] == '\0') {
+        out_forced = false;
+        return true;
+    }
+    const bool enabled = (env[0] != '0' && env[0] != 'n' && env[0] != 'N' &&
+                          env[0] != 'f' && env[0] != 'F');
+    out_forced = enabled;
+    return enabled;
+}
+
+bool CanRunLegacyPatchedVariant(const UsVkGpuCapabilities& caps, UsVkFsr4Variant v,
+                                bool has_subgroup_quad) {
+    if (!caps.supportsDot4 || !caps.supportsStorageImageExtendedFormats ||
+        !caps.supportsStorageImageWriteWithoutFormat) {
+        return false;
+    }
+    switch (v) {
+    case USVK_FSR4_VARIANT_412_RDNA3:
+        return caps.supportsInt8 && has_subgroup_quad;
+    case USVK_FSR4_VARIANT_412_LITE:
+        return has_subgroup_quad;
+    case USVK_FSR4_VARIANT_412_NAVI2:
+        return true;
+    default:
+        return false;
+    }
+}
+
+UsVkFsr4Variant SelectVariant(const UsVkGpuCapabilities& caps, UsVkFsr4Variant requested,
+                              bool allow_legacy, bool has_subgroup_quad) {
     if (requested != USVK_FSR4_VARIANT_AUTO) {
         return requested;
     }
@@ -132,6 +178,14 @@ UsVkFsr4Variant SelectVariant(const UsVkGpuCapabilities& caps, UsVkFsr4Variant r
     }
     if (caps.supportsFsr4Navi2) {
         return USVK_FSR4_VARIANT_412_NAVI2;
+    }
+    if (allow_legacy) {
+        if (CanRunLegacyPatchedVariant(caps, USVK_FSR4_VARIANT_412_RDNA3, has_subgroup_quad)) {
+            return USVK_FSR4_VARIANT_412_RDNA3;
+        }
+        if (CanRunLegacyPatchedVariant(caps, USVK_FSR4_VARIANT_412_NAVI2, has_subgroup_quad)) {
+            return USVK_FSR4_VARIANT_412_NAVI2;
+        }
     }
     return USVK_FSR4_VARIANT_AUTO;
 }
@@ -244,23 +298,41 @@ int32_t Init(VkInstance instance, VkPhysicalDevice physical, VkDevice device,
         return 0;
     }
 
+    bool patch_forced = false;
+    const bool allow_legacy = LegacyPatchAllowedByEnv(patch_forced);
+    const bool has_subgroup_quad = QuerySubgroupQuadSupport(physical);
+
     const UsVkFsr4Variant requested = ParseVariant(std::getenv("RC_FSR4_VARIANT"));
-    UsVkFsr4Variant chosen = SelectVariant(g_state.caps, requested);
+    UsVkFsr4Variant chosen = SelectVariant(g_state.caps, requested, allow_legacy, has_subgroup_quad);
+    bool use_legacy_patch = false;
     if (chosen == USVK_FSR4_VARIANT_AUTO || !IsVariantSupported(g_state.caps, chosen)) {
-        // If RDNA3/Lite requires compute derivatives that aren't enabled, fall back to Navi2.
+        // If RDNA3/Lite requires compute derivatives that aren't enabled, try Navi2 first.
         if (requested == USVK_FSR4_VARIANT_AUTO && g_state.caps.supportsFsr4Navi2) {
             chosen = USVK_FSR4_VARIANT_412_NAVI2;
+        } else if (allow_legacy && chosen != USVK_FSR4_VARIANT_AUTO &&
+                   CanRunLegacyPatchedVariant(g_state.caps, chosen, has_subgroup_quad)) {
+            use_legacy_patch = true;
         } else {
             Log(RC_UPSCALER_LOG_WARNING,
                 "FSR 4.1.2 variant '%s' is not supported on this GPU (dot4=%d fp16=%d int8=%d "
-                "deriv=%d fp8cm=%d)",
+                "deriv=%d quad=%d fp8cm=%d)",
                 usvkFsr4GetVariantDisplayName(chosen), g_state.caps.supportsDot4 ? 1 : 0,
                 g_state.caps.supportsFp16 ? 1 : 0, g_state.caps.supportsInt8 ? 1 : 0,
-                g_state.caps.supportsComputeDerivatives ? 1 : 0,
+                g_state.caps.supportsComputeDerivatives ? 1 : 0, has_subgroup_quad ? 1 : 0,
                 g_state.caps.supportsFloat8CooperativeMatrix ? 1 : 0);
             return 0;
         }
     }
+
+    const bool patch_int8_variant = (chosen == USVK_FSR4_VARIANT_412_RDNA3 ||
+                                     chosen == USVK_FSR4_VARIANT_412_LITE ||
+                                     chosen == USVK_FSR4_VARIANT_412_NAVI2);
+    g_state.legacy_patch_forced = patch_forced && patch_int8_variant;
+    g_state.legacy_patch_fp32 = patch_int8_variant &&
+                                (g_state.legacy_patch_forced || !g_state.caps.supportsFp16);
+    g_state.legacy_strip_deriv = patch_int8_variant &&
+                                 (g_state.legacy_patch_forced ||
+                                  (use_legacy_patch && !g_state.caps.supportsComputeDerivatives));
 
     usvkAssetLoaderInitDirectory(&g_state.loader, g_state.asset_dir.c_str());
     g_state.instance = instance;
@@ -272,10 +344,14 @@ int32_t Init(VkInstance instance, VkPhysicalDevice physical, VkDevice device,
     g_state.last_frame_id = 0;
 
     Log(RC_UPSCALER_LOG_INFO,
-        "FSR 4.1.2 initialized: variant=%s (%s), assets=%s, gpu='%s' (dot4=%d deriv=%d)",
+        "FSR 4.1.2 initialized: variant=%s (%s), assets=%s, gpu='%s' "
+        "(dot4=%d fp16=%d int8=%d deriv=%d quad=%d, patch_fp32=%d strip_deriv=%d forced=%d)",
         usvkFsr4GetVariantDisplayName(chosen), usvkFsr4GetVariantDirName(chosen),
         g_state.asset_dir.c_str(), usvkGetGpuSummary(&g_state.caps),
-        g_state.caps.supportsDot4 ? 1 : 0, g_state.caps.supportsComputeDerivatives ? 1 : 0);
+        g_state.caps.supportsDot4 ? 1 : 0, g_state.caps.supportsFp16 ? 1 : 0,
+        g_state.caps.supportsInt8 ? 1 : 0, g_state.caps.supportsComputeDerivatives ? 1 : 0,
+        has_subgroup_quad ? 1 : 0, g_state.legacy_patch_fp32 ? 1 : 0,
+        g_state.legacy_strip_deriv ? 1 : 0, g_state.legacy_patch_forced ? 1 : 0);
     return 1;
 }
 
@@ -288,6 +364,7 @@ void DestroyContext() {
         usvkFsr4FreeShaderSet(&g_state.shaders, &g_state.loader);
         g_state.has_shaders = false;
     }
+    g_state.patched_spirv.clear();
     g_state.render_w = 0;
     g_state.render_h = 0;
     g_state.output_w = 0;
@@ -318,6 +395,46 @@ int32_t CreateContext(VkCommandBuffer /*cmd*/, const RcUpscalerCreateDesc* desc)
         return 0;
     }
     g_state.has_shaders = true;
+
+    if (g_state.legacy_patch_fp32 || g_state.legacy_strip_deriv) {
+        uint32_t patched_fp16_count = 0;
+        uint32_t stripped_deriv_count = 0;
+        uint32_t total_consts = 0;
+        uint32_t total_fconverts = 0;
+        g_state.patched_spirv.clear();
+        g_state.patched_spirv.reserve(g_state.shaders.passCount);
+        for (uint32_t i = 0; i < g_state.shaders.passCount; ++i) {
+            auto& pass = g_state.shaders.passes[i];
+            std::vector<uint32_t> rewritten;
+            rc::fsr4_patch::PatchStats stats{};
+            std::string patch_err;
+            if (!rc::fsr4_patch::PatchFsr4Spirv(pass.spirv, pass.sizeBytes,
+                                                g_state.legacy_patch_fp32,
+                                                g_state.legacy_strip_deriv, rewritten, &stats,
+                                                &patch_err)) {
+                Log(RC_UPSCALER_LOG_ERROR,
+                    "FSR 4.1.2 legacy SPIR-V patch refused at pass %u: %s", i,
+                    patch_err.c_str());
+                DestroyContext();
+                return 0;
+            }
+            if (rc::fsr4_patch::IsModified(stats)) {
+                g_state.patched_spirv.push_back(std::move(rewritten));
+                const auto& buf = g_state.patched_spirv.back();
+                pass.spirv = buf.data();
+                pass.sizeBytes = buf.size() * sizeof(uint32_t);
+                if (stats.stripped_fp16) ++patched_fp16_count;
+                if (stats.stripped_deriv) ++stripped_deriv_count;
+                total_consts += stats.constants_promoted;
+                total_fconverts += stats.fconverts_elided;
+            }
+        }
+        Log(RC_UPSCALER_LOG_INFO,
+            "FSR 4.1.2 legacy SPIR-V patcher applied: fp16->fp32=%u pass(es), "
+            "strip_deriv=%u pass(es), consts=%u, fconverts_elided=%u%s",
+            patched_fp16_count, stripped_deriv_count, total_consts, total_fconverts,
+            g_state.legacy_patch_forced ? " [FORCED]" : "");
+    }
 
     uint32_t bad_pass = 0;
     const UsVkResult val_res = usvkFsr4ValidateShaderSet(&g_state.shaders, &bad_pass);
