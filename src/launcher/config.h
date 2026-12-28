@@ -52,10 +52,17 @@ struct GraphicsConfig {
     bool disable_vblank = false;               // RC_VBLANK_HZ=0 (event-driven PC frametime)
     int fps_limit = 60;                        // RC_FPS_LIMIT (auto-matched to fps_target, 0 = uncapped)
     std::string present_mode = "Mailbox";      // RC_PRESENT_MODE ("Mailbox", "Fifo", or "Immediate")
-    bool fsr3 = false;                         // RC_FSR3=1/0 (FidelityFX FSR 3.1.4 + RCAS)
+    bool fsr3 = false;                         // RC_FSR3=1/0 (kept in sync with upscaler == "fsr3")
     int fsr3_sharpness = 50;                   // RC_FSR3_SHARPNESS (0..100, default 50)
-    bool fsr3_fg = false;                      // RC_FSR3_FG=1/0 (FSR 3.1.4 Frame Generation, requires fsr3)
+    bool fsr3_fg = false;                      // RC_FSR3_FG=1/0 (kept in sync with frame_gen != "off")
     bool fsr3_fg_of_half = false;              // RC_FSR3_FG_OF_HALF=1/0 (half-res Optical Flow for iGPU/Deck)
+    std::string upscaler = "off";              // "off", "fsr3", "dlss", "fsr4", "xess"
+    std::string frame_gen = "off";             // "off", "fsr3", "xefg", "dlssg"
+    std::string dlss_preset = "K";             // "default", "J", "K", "L", "M"
+    bool dlss_rcas = true;                     // RC_DLSS_RCAS=1/0
+    std::string fsr4_variant = "auto";         // "auto", "412_i8", "412_lite_i8", "412_i8_2", "412_fp8"
+    bool fsr4_rcas = true;                     // RC_FSR4_RCAS=1/0
+    bool xefg_hudless = false;                 // RC_XEFG_HUDLESS=1/0
     bool vk_backend = false;                   // RC_VK_BACKEND=1 (async VkBackend command worker thread)
     bool cp_async = false;                     // RC_CP_ASYNC=1 (async CP-Cache worker thread)
     bool precompile_shaders = true;            // RC_PRECOMPILE=1/0 (startup shader & pipeline precompile)

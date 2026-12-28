@@ -325,6 +325,215 @@ void LauncherUI::RenderGameSetupTab() {
     }
 
     rc::ui::EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 10.0f * scale_));
+
+    // 3. Optional Upscalers & Frame Generation Assets Panel
+    RefreshUpscalerStatuses(false);
+    {
+        std::string import_key, import_path;
+        {
+            std::lock_guard<std::mutex> lk(pending_mutex_);
+            if (has_pending_import_dll_) {
+                has_pending_import_dll_ = false;
+                import_key = pending_import_upscaler_key_;
+                import_path = pending_import_dll_path_;
+            }
+        }
+        if (!import_key.empty() && !import_path.empty() && !is_fetching_upscaler_.load()) {
+            if (const auto* info_ptr = rc::fetch::FindUpscalerInfoByKey(import_key)) {
+                StartUpscalerFetch(info_ptr->id, import_path);
+            }
+        }
+    }
+
+    rc::ui::BeginSectionPanel("UpscalerAssetsPanel", "OPTIONAL UPSCALERS & FRAME GENERATION", nullptr);
+    if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+    ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
+    ImGui::TextUnformatted(
+        "Bridge plugins live in the root folder. Official vendor SDK binaries are downloaded directly from GitHub "
+        "to your machine (SHA-256 verified) and extracted into upscalers/<name>/. Nothing proprietary is redistributed.");
+    ImGui::PopStyleColor();
+    if (LauncherFonts::Small) ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    const bool fetch_busy = is_fetching_upscaler_.load();
+    struct ImportDlgCtx { LauncherUI* ui; std::string key; };
+    auto open_import_dialog = [this](const char* key) {
+        auto* ctx = new ImportDlgCtx{this, key};
+        const SDL_DialogFileFilter filters[] = {
+            { "Vendor SDK Library (*.dll, *.so*)", "dll;so;*" },
+            { "All Files", "*" }
+        };
+        SDL_ShowOpenFileDialog(
+            [](void* userdata, const char* const* filelist, int) {
+                std::unique_ptr<ImportDlgCtx> c(static_cast<ImportDlgCtx*>(userdata));
+                if (filelist && *filelist && c->ui) {
+                    c->ui->QueueUpscalerImport(c->key, *filelist);
+                }
+            },
+            ctx, window_, filters, 2, app_dir_.string().c_str(), false);
+    };
+
+    if (ImGui::BeginTable("UpscalerAssetsTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Component", ImGuiTableColumnFlags_WidthFixed, 220.0f * scale_);
+        ImGui::TableSetupColumn("Bridge (root)", ImGuiTableColumnFlags_WidthFixed, 110.0f * scale_);
+        ImGui::TableSetupColumn("Assets (upscalers/)", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 290.0f * scale_);
+        ImGui::TableHeadersRow();
+
+        for (const auto& item : rc::fetch::GetUpscalerCatalog()) {
+            const auto& st = upscaler_statuses_[item.key];
+            ImGui::PushID(item.key);
+            ImGui::TableNextRow(0, 32.0f * scale_);
+
+            ImGui::TableSetColumnIndex(0);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(item.display_name);
+
+            ImGui::TableSetColumnIndex(1);
+            ImGui::AlignTextToFramePadding();
+            ImGui::PushStyleColor(ImGuiCol_Text, st.bridge_present ? UITheme::ColorGreen() : UITheme::ColorRed());
+            ImGui::TextUnformatted(st.bridge_present ? "Ready" : "Missing");
+            ImGui::PopStyleColor();
+
+            ImGui::TableSetColumnIndex(2);
+            ImGui::AlignTextToFramePadding();
+            const ImVec4 asset_col = st.ready ? UITheme::ColorGreen()
+                                              : (st.assets_present ? UITheme::ColorOrange() : UITheme::TextMuted());
+            ImGui::PushStyleColor(ImGuiCol_Text, asset_col);
+            if (st.assets_present) {
+                const double mb = static_cast<double>(st.asset_bytes) / (1024.0 * 1024.0);
+                ImGui::Text("Installed (%.1f MB)", mb);
+            } else {
+                ImGui::TextUnformatted(st.detail.c_str());
+            }
+            ImGui::PopStyleColor();
+
+            ImGui::TableSetColumnIndex(3);
+            if (fetch_busy) ImGui::BeginDisabled();
+            if (ImGui::SmallButton(st.assets_present ? "Re-Download" : "Download")) {
+                StartUpscalerFetch(item.id);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Import DLL")) {
+                open_import_dialog(item.key);
+            }
+            ImGui::SameLine();
+            if (st.assets_present) {
+                if (ImGui::SmallButton("Remove")) {
+                    std::string err;
+                    rc::fetch::RemoveUpscalerAssets(app_dir_, item.id, &err);
+                    upscaler_status_dirty_ = true;
+                    RefreshUpscalerStatuses(true);
+                }
+                ImGui::SameLine();
+            }
+            if (fetch_busy) ImGui::EndDisabled();
+            if (ImGui::SmallButton("License")) {
+                SDL_OpenURL(item.license_url);
+            }
+
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+
+    std::string fetch_stage_copy;
+    std::string fetch_log_copy;
+    {
+        std::lock_guard<std::mutex> lk(pending_mutex_);
+        fetch_stage_copy = fetch_stage_;
+        fetch_log_copy = fetch_log_;
+    }
+    if (fetch_busy) {
+        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+        ImGui::ProgressBar(fetch_progress_.load(), ImVec2(-110.0f * scale_, 0.0f), fetch_stage_copy.c_str());
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(100.0f * scale_, 0.0f))) {
+            fetch_cancel_.store(true);
+        }
+    }
+    if (fetch_busy || !fetch_log_copy.empty()) {
+        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, UITheme::BgConsole());
+        ImGui::PushStyleColor(ImGuiCol_Border, UITheme::BorderDim());
+        ImGui::BeginChild("UpscalerFetchLog", ImVec2(0.0f, 100.0f * scale_),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+        if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
+        ImGui::TextUnformatted(fetch_log_copy.c_str());
+        if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 32.0f * scale_) {
+            ImGui::SetScrollHereY(1.0f);
+        }
+        if (LauncherFonts::Small) ImGui::PopFont();
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
+    }
+
+    rc::ui::EndSectionPanel();
+}
+
+void LauncherUI::RefreshUpscalerStatuses(bool force) {
+    if (!force && !upscaler_status_dirty_ && !upscaler_statuses_.empty()) {
+        return;
+    }
+    upscaler_status_dirty_ = false;
+    for (const auto& item : rc::fetch::GetUpscalerCatalog()) {
+        upscaler_statuses_[item.key] = rc::fetch::InspectUpscalerStatus(app_dir_, item.id);
+    }
+}
+
+void LauncherUI::QueueUpscalerImport(const std::string& key, const std::string& path) {
+    std::lock_guard<std::mutex> lk(pending_mutex_);
+    pending_import_upscaler_key_ = key;
+    pending_import_dll_path_ = path;
+    has_pending_import_dll_ = true;
+}
+
+void LauncherUI::StartUpscalerFetch(rc::fetch::UpscalerAssetId id, const std::filesystem::path& local_file) {
+    if (is_fetching_upscaler_.exchange(true)) return;
+    const auto* info = rc::fetch::FindUpscalerInfo(id);
+    if (!info) {
+        is_fetching_upscaler_.store(false);
+        return;
+    }
+    fetch_cancel_.store(false);
+    fetch_progress_.store(0.0f);
+    fetch_active_key_ = info->key;
+    {
+        std::lock_guard<std::mutex> lk(pending_mutex_);
+        fetch_stage_ = local_file.empty() ? "Starting download..." : "Extracting local file...";
+        fetch_log_ = std::string("[") + info->display_name + "] Starting...\n";
+    }
+    const std::filesystem::path app_dir = app_dir_;
+    std::thread([this, id, app_dir, local_file]() {
+        auto log_cb = [this](const std::string& line) {
+            process_manager_.AppendLog("[upscaler_fetch] " + line);
+            std::lock_guard<std::mutex> lk(pending_mutex_);
+            fetch_log_ += line + "\n";
+        };
+        auto prog_cb = [this](float frac, const std::string& stage) {
+            fetch_progress_.store(frac);
+            std::lock_guard<std::mutex> lk(pending_mutex_);
+            fetch_stage_ = stage;
+        };
+        std::string err;
+        const bool ok = local_file.empty()
+                            ? rc::fetch::DownloadAndExtractAsset(app_dir, id, prog_cb, log_cb, &fetch_cancel_, &err)
+                            : rc::fetch::ExtractFromLocalFile(app_dir, id, local_file, log_cb, &err);
+        {
+            std::lock_guard<std::mutex> lk(pending_mutex_);
+            if (ok) {
+                fetch_log_ += "[SUCCESS] Ready in upscalers/.\n";
+                fetch_stage_ = "Ready";
+            } else {
+                fetch_log_ += "[ERROR] " + err + "\n";
+                fetch_stage_ = "Failed";
+            }
+        }
+        upscaler_status_dirty_ = true;
+        is_fetching_upscaler_.store(false);
+    }).detach();
 }
 
 } // namespace rc

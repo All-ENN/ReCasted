@@ -1,4 +1,5 @@
 #include "launcher_process.h"
+#include "../tools/rc_upscaler_fetch/rc_upscaler_fetch.h"
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -63,7 +64,15 @@ static bool WriteRecastedIni(const LauncherConfig& config, const std::filesystem
     return true;
 }
 
-std::map<std::string, std::string> ProcessManager::BuildEnvironment(const LauncherConfig& config) {
+static std::string DlssPresetToNum(const std::string& p) {
+    if (p.size() == 1 && p[0] >= 'A' && p[0] <= 'M') {
+        return std::to_string(1 + (p[0] - 'A'));
+    }
+    return "0";
+}
+
+std::map<std::string, std::string> ProcessManager::BuildEnvironment(
+    const LauncherConfig& config, const std::filesystem::path& base_dir) {
     std::map<std::string, std::string> envs;
     // Hard rules: keep readbacks enabled; async linear readbacks are default and can be disabled per user choice
     envs["RC_READBACKS"] = "1";
@@ -104,11 +113,66 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(const Launch
     } else {
         envs["RC_PRESENT_MODE"] = "Mailbox";
     }
-    envs["RC_FSR3"] = config.graphics.fsr3 ? "1" : "0";
-    envs["RC_FSR3_SHARPNESS"] = std::to_string(std::clamp(config.graphics.fsr3_sharpness, 0, 100));
-    const bool fg_active = config.graphics.fsr3 && config.graphics.fsr3_fg;
-    envs["RC_FSR3_FG"] = fg_active ? "1" : "0";
-    envs["RC_FSR3_FG_OF_HALF"] = (fg_active && config.graphics.fsr3_fg_of_half) ? "1" : "0";
+    const std::filesystem::path root = base_dir.empty() ? std::filesystem::path(".") : base_dir;
+    const std::string& up = config.graphics.upscaler;
+    const std::string& fg = config.graphics.frame_gen;
+    const int sharp_val = std::clamp(config.graphics.fsr3_sharpness, 0, 100);
+    envs["RC_FSR3_SHARPNESS"] = std::to_string(sharp_val);
+
+    if (up == "dlss" || up == "fsr4" || up == "xess") {
+        rc::fetch::UpscalerAssetId sr_id = rc::fetch::UpscalerAssetId::Fsr4;
+        if (up == "dlss") sr_id = rc::fetch::UpscalerAssetId::Dlss;
+        else if (up == "xess") sr_id = rc::fetch::UpscalerAssetId::XeSs;
+
+        const auto st = rc::fetch::InspectUpscalerStatus(root, sr_id);
+        envs["RC_FSR3"] = "0";
+        if (st.ready) {
+            envs["RC_UPSCALER_PLUGIN"] = rc::fetch::GetBridgePluginPath(root, sr_id).string();
+            const auto asset_root = rc::fetch::GetUpscalerAssetRoot(root, sr_id);
+            if (up == "dlss") {
+                envs["RC_DLSS_DIR"] = asset_root.string();
+                envs["RC_DLSS_PRESET"] = DlssPresetToNum(config.graphics.dlss_preset);
+                envs["RC_DLSS_RCAS"] = (sharp_val > 0) ? "1" : "0";
+                if (fg == "dlssg") {
+                    const auto fg_st = rc::fetch::InspectUpscalerStatus(root, rc::fetch::UpscalerAssetId::DlssG);
+                    if (fg_st.ready) {
+                        envs["RC_DLSS_FG"] = "1";
+                    }
+                }
+            } else if (up == "fsr4") {
+                envs["RC_FSR4_DIR"] = asset_root.string();
+                envs["RC_FSR4_VARIANT"] = config.graphics.fsr4_variant.empty() ? "auto" : config.graphics.fsr4_variant;
+                envs["RC_FSR4_RCAS"] = "1";
+            } else if (up == "xess") {
+                envs["RC_XESS_DIR"] = asset_root.string();
+            }
+        }
+    } else if (up == "fsr3" || config.graphics.fsr3) {
+        envs["RC_FSR3"] = "1";
+    } else {
+        envs["RC_FSR3"] = "0";
+    }
+
+    const bool has_sr = (up == "fsr3" || up == "fsr4" || up == "dlss" || up == "xess" || config.graphics.fsr3);
+    if (!has_sr) {
+        envs["RC_FSR3_FG"] = "0";
+        envs["RC_FSR3_FG_OF_HALF"] = "0";
+    } else if (fg == "xefg") {
+        const auto fg_st = rc::fetch::InspectUpscalerStatus(root, rc::fetch::UpscalerAssetId::XeFg);
+        if (fg_st.ready) {
+            envs["RC_FSR3_FG"] = "1";
+            envs["RC_FG_PLUGIN"] = rc::fetch::GetBridgePluginPath(root, rc::fetch::UpscalerAssetId::XeFg).string();
+            envs["RC_XEFG_DIR"] = rc::fetch::GetUpscalerAssetRoot(root, rc::fetch::UpscalerAssetId::XeFg).string();
+        } else {
+            envs["RC_FSR3_FG"] = "0";
+        }
+    } else if (fg == "fsr3" || (fg == "off" && config.graphics.fsr3 && config.graphics.fsr3_fg)) {
+        envs["RC_FSR3_FG"] = "1";
+        envs["RC_FSR3_FG_OF_HALF"] = config.graphics.fsr3_fg_of_half ? "1" : "0";
+    } else {
+        envs["RC_FSR3_FG"] = "0";
+        envs["RC_FSR3_FG_OF_HALF"] = "0";
+    }
     envs["RC_VK_BACKEND"] = config.graphics.vk_backend ? "1" : "0";
     envs["RC_CP_ASYNC"] = config.graphics.cp_async ? "1" : "0";
     envs["RC_PRECOMPILE"] = config.graphics.precompile_shaders ? "1" : "0";
@@ -175,18 +239,39 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
     if (config.graphics.present_mode == "Fifo" || config.graphics.present_mode == "Immediate") {
         overrides.push_back({"RC_PRESENT_MODE", config.graphics.present_mode});
     }
-    if (config.graphics.fsr3) {
+    const std::string ext = is_windows ? ".dll" : ".so";
+    const std::string& up = config.graphics.upscaler;
+    const std::string& fg = config.graphics.frame_gen;
+    const int sharp = std::clamp(config.graphics.fsr3_sharpness, 0, 100);
+    if (up == "dlss") {
+        overrides.push_back({"RC_UPSCALER_PLUGIN", "librc_upscaler_dlss" + ext});
+        overrides.push_back({"RC_DLSS_DIR", is_windows ? "upscalers\\dlss" : "upscalers/dlss"});
+        overrides.push_back({"RC_DLSS_PRESET", DlssPresetToNum(config.graphics.dlss_preset)});
+        overrides.push_back({"RC_DLSS_RCAS", (sharp > 0) ? "1" : "0"});
+        if (sharp != 50) overrides.push_back({"RC_FSR3_SHARPNESS", std::to_string(sharp)});
+        if (fg == "dlssg") overrides.push_back({"RC_DLSS_FG", "1"});
+    } else if (up == "fsr4") {
+        overrides.push_back({"RC_UPSCALER_PLUGIN", "librc_upscaler_fsr4" + ext});
+        overrides.push_back({"RC_FSR4_DIR", is_windows ? "upscalers\\fsr4\\fsr4_shaders" : "upscalers/fsr4/fsr4_shaders"});
+        if (!config.graphics.fsr4_variant.empty() && config.graphics.fsr4_variant != "auto") {
+            overrides.push_back({"RC_FSR4_VARIANT", config.graphics.fsr4_variant});
+        }
+        if (sharp != 50) overrides.push_back({"RC_FSR3_SHARPNESS", std::to_string(sharp)});
+    } else if (up == "xess") {
+        overrides.push_back({"RC_UPSCALER_PLUGIN", "librc_upscaler_xess" + ext});
+        overrides.push_back({"RC_XESS_DIR", is_windows ? "upscalers\\xess" : "upscalers/xess"});
+        if (sharp != 50) overrides.push_back({"RC_FSR3_SHARPNESS", std::to_string(sharp)});
+    } else if (up == "fsr3" || config.graphics.fsr3) {
         overrides.push_back({"RC_FSR3", "1"});
-        const int sharp = std::clamp(config.graphics.fsr3_sharpness, 0, 100);
-        if (sharp != 50) {
-            overrides.push_back({"RC_FSR3_SHARPNESS", std::to_string(sharp)});
-        }
-        if (config.graphics.fsr3_fg) {
-            overrides.push_back({"RC_FSR3_FG", "1"});
-            if (config.graphics.fsr3_fg_of_half) {
-                overrides.push_back({"RC_FSR3_FG_OF_HALF", "1"});
-            }
-        }
+        if (sharp != 50) overrides.push_back({"RC_FSR3_SHARPNESS", std::to_string(sharp)});
+    }
+    if (up != "off" && fg == "xefg") {
+        overrides.push_back({"RC_FSR3_FG", "1"});
+        overrides.push_back({"RC_FG_PLUGIN", "librc_upscaler_xefg" + ext});
+        overrides.push_back({"RC_XEFG_DIR", is_windows ? "upscalers\\xefg\\xefg_models" : "upscalers/xefg/xefg_models"});
+    } else if (up != "off" && fg == "fsr3") {
+        overrides.push_back({"RC_FSR3_FG", "1"});
+        if (config.graphics.fsr3_fg_of_half) overrides.push_back({"RC_FSR3_FG_OF_HALF", "1"});
     }
     if (config.graphics.vk_backend) {
         overrides.push_back({"RC_VK_BACKEND", "1"});
@@ -566,7 +651,7 @@ bool ProcessManager::Launch(
         AppendLog("[Launcher] Generated control bindings: " + ini_path.string());
     }
 
-    auto envs = BuildEnvironment(config);
+    auto envs = BuildEnvironment(config, base_dir);
     envs["RC_CONFIG"] = ini_path.string();
     const bool use_custom_cmd = config.manual_override.enabled && !config.manual_override.custom_command.empty();
 
@@ -575,6 +660,10 @@ bool ProcessManager::Launch(
         "RC_NEO_MODE", "RC_FULLSCREEN", "RC_HDR", "RC_WINDOW_WIDTH", "RC_WINDOW_HEIGHT",
         "RC_INTERNAL_WIDTH", "RC_INTERNAL_HEIGHT", "RC_VBLANK_HZ", "RC_FPS_LIMIT",
         "RC_PRESENT_MODE", "RC_FSR3", "RC_FSR3_SHARPNESS", "RC_FSR3_FG", "RC_FSR3_FG_OF_HALF",
+        "RC_UPSCALER_PLUGIN", "RC_FG_PLUGIN",
+        "RC_DLSS_DIR", "RC_DLSS_PRESET", "RC_DLSS_RCAS", "RC_DLSS_FG",
+        "RC_FSR4_DIR", "RC_FSR4_VARIANT", "RC_FSR4_RCAS",
+        "RC_XESS_DIR", "RC_XEFG_DIR", "RC_XEFG_HUDLESS",
         "RC_VK_BACKEND", "RC_CP_ASYNC",
         "RC_PRECOMPILE", "RC_ASYNC_SHADERS", "RC_PRECOMPILE_FORCE",
         "RC_OCCLUDE_ALL", "RC_RED_ZONE", "RC_MOUSE_LOOK", "RC_MOUSE_RAW", "RC_MOUSE_SENSITIVITY",

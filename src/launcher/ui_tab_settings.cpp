@@ -99,8 +99,8 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::Dummy(ImVec2(0, 10.0f * scale_));
     }
 
-    // 1. DISPLAY & UPSCALING
-    rc::ui::BeginSectionPanel("DisplayUpscalingPanel", "DISPLAY & UPSCALING", nullptr);
+    // 1. DISPLAY
+    rc::ui::BeginSectionPanel("DisplayUpscalingPanel", "DISPLAY", nullptr);
     ActiveResolutionInfo res = GetActiveResolutionInfo();
 
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
@@ -238,29 +238,6 @@ void LauncherUI::RenderSettingsTab() {
 
         ImGui::TableSetColumnIndex(1);
         rc::ui::RenderSettingRowCheckbox(
-            "FidelityFX FSR 3.1.4",
-            "Sharpens native image or upscales lower render resolutions cleanly.",
-            "##Fsr3Enable", &config_.graphics.fsr3, nullptr, &changed);
-        if (!config_.graphics.fsr3 && config_.graphics.fsr3_fg) {
-            config_.graphics.fsr3_fg = false;
-        }
-
-        // --- ROW 3: FSR Sharpness & Fullscreen ---
-        ImGui::TableNextRow(0, 0.0f);
-
-        ImGui::TableSetColumnIndex(0);
-        {
-            const bool fsr3_disabled = !config_.graphics.fsr3;
-            if (fsr3_disabled) ImGui::BeginDisabled();
-            rc::ui::RenderSettingRowIntSlider(
-                "FSR Sharpness",
-                "Adjusts image crispness when FSR is enabled (0% disables sharpening).",
-                "##Fsr3Sharpness", &config_.graphics.fsr3_sharpness, 0, 100, "%", &changed);
-            if (fsr3_disabled) ImGui::EndDisabled();
-        }
-
-        ImGui::TableSetColumnIndex(1);
-        rc::ui::RenderSettingRowCheckbox(
             "Fullscreen",
             "Display the game across your entire screen.",
             "##FullscreenMode", &config_.graphics.fullscreen, nullptr, &changed);
@@ -315,35 +292,282 @@ void LauncherUI::RenderSettingsTab() {
 
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
 
-    {
-        if (res.patch_fallback) {
-            const std::string warn_body =
-                res.fallback_reason +
-                ". Selected targets (" + std::to_string(res.render_w) + "x" + std::to_string(res.render_h) +
-                " -> " + std::to_string(res.output_w) + "x" + std::to_string(res.output_h) +
-                ") cannot apply; the game will fall back to stock 1920x1080 until patches/ is updated or Game Patches is enabled.";
-            rc::ui::DrawCalloutBanner(
-                "ResolutionPatchWarningCallout",
-                "Patch Fallback Active: Running at Stock 1920x1080",
-                warn_body.c_str(),
-                UITheme::BgRedAlert(),
-                UITheme::ColorRed(),
-                UITheme::ColorRed());
-            ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+    if (res.patch_fallback) {
+        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+        const std::string warn_body =
+            res.fallback_reason +
+            ". Selected targets (" + std::to_string(res.render_w) + "x" + std::to_string(res.render_h) +
+            " -> " + std::to_string(res.output_w) + "x" + std::to_string(res.output_h) +
+            ") cannot apply; the game will fall back to stock 1920x1080 until patches/ is updated or Game Patches is enabled.";
+        rc::ui::DrawCalloutBanner(
+            "ResolutionPatchWarningCallout",
+            "Patch Fallback Active: Running at Stock 1920x1080",
+            warn_body.c_str(),
+            UITheme::BgRedAlert(),
+            UITheme::ColorRed(),
+            UITheme::ColorRed());
+    }
+
+    rc::ui::EndSectionPanel();
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+
+    // 2. UPSCALING & FRAME GENERATION
+    RefreshUpscalerStatuses(false);
+    rc::ui::BeginSectionPanel("UpscalingFgPanel", "UPSCALING & FRAME GENERATION", nullptr);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
+    if (ImGui::BeginTable("UpscalingFgGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
+
+        // Row 1: Super Resolution & Frame Generation dropdowns
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        {
+            const char* sr_labels[] = {
+                "Off (Engine TAA / IGTI)",
+                "AMD FSR 3.1.4 (Built-in)",
+                "NVIDIA DLSS (Plugin)",
+                "AMD FSR 4.1.2 INT8 (Plugin)",
+                "Intel XeSS 2.0.2 DP4a (Plugin)"
+            };
+            const char* sr_keys[] = { "off", "fsr3", "dlss", "fsr4", "xess" };
+            int sr_idx = 0;
+            for (int i = 0; i < 5; ++i) {
+                if (config_.graphics.upscaler == sr_keys[i]) sr_idx = i;
+            }
+            bool sr_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "Super Resolution",
+                "Selects temporal upscaler or native anti-aliasing backend.",
+                "##UpscalerBackend", &sr_idx, sr_labels, 5, &sr_changed);
+            if (sr_changed && sr_idx >= 0 && sr_idx < 5) {
+                config_.graphics.upscaler = sr_keys[sr_idx];
+                config_.graphics.fsr3 = (config_.graphics.upscaler == "fsr3");
+                if (config_.graphics.upscaler != "dlss" && config_.graphics.frame_gen == "dlssg") {
+                    config_.graphics.frame_gen = "off";
+                }
+                if (config_.graphics.upscaler == "off") {
+                    config_.graphics.frame_gen = "off";
+                }
+                config_.graphics.fsr3_fg = (config_.graphics.frame_gen != "off");
+                changed = true;
+            }
         }
 
+        ImGui::TableSetColumnIndex(1);
+        {
+            const bool fg_locked = (config_.graphics.upscaler == "off");
+            if (fg_locked) {
+                config_.graphics.frame_gen = "off";
+                config_.graphics.fsr3_fg = false;
+                ImGui::BeginDisabled();
+            }
+            const char* fg_labels[] = {
+                "Off",
+                "AMD FSR 3.1.4 FG (2x)",
+                "Intel XeFG 1.3 (2x Plugin)",
+                "NVIDIA DLSS-G (2x Plugin - Broken/Exp)"
+            };
+            const char* fg_keys[] = { "off", "fsr3", "xefg", "dlssg" };
+            int fg_idx = 0;
+            for (int i = 0; i < 4; ++i) {
+                if (config_.graphics.frame_gen == fg_keys[i]) fg_idx = i;
+            }
+            bool fg_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "Frame Generation",
+                "Generates an interpolated frame between real frames for smoother motion.",
+                "##FrameGenBackend", &fg_idx, fg_labels, 4, &fg_changed);
+            if (fg_changed && fg_idx >= 0 && fg_idx < 4) {
+                std::string chosen = fg_keys[fg_idx];
+                if (chosen == "dlssg" && config_.graphics.upscaler != "dlss") {
+                    chosen = "off";
+                }
+                config_.graphics.frame_gen = chosen;
+                config_.graphics.fsr3_fg = (config_.graphics.frame_gen != "off");
+                changed = true;
+            }
+            if (fg_locked) ImGui::EndDisabled();
+        }
+
+        // Row 2: Shared Sharpness (RCAS) & Contextual Option
+        ImGui::TableNextRow(0, 0.0f);
+        ImGui::TableSetColumnIndex(0);
+        {
+            const bool sharp_disabled = (config_.graphics.upscaler == "off");
+            if (sharp_disabled) ImGui::BeginDisabled();
+            rc::ui::RenderSettingRowIntSlider(
+                "Sharpness (RCAS)",
+                "Unified sharpening for FSR 3.1.4, DLSS, FSR 4.1.2, and XeSS 2.0.2 (0% = Off).",
+                "##Fsr3Sharpness", &config_.graphics.fsr3_sharpness, 0, 100, "%", &changed);
+            if (sharp_disabled) ImGui::EndDisabled();
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        if (config_.graphics.frame_gen == "fsr3") {
+            rc::ui::RenderSettingRowCheckbox(
+                "Half-Res Optical Flow",
+                "Lowers Optical Flow resolution to 50% for better speed on iGPUs & Steam Deck.",
+                "##Fsr3FgOfHalf", &config_.graphics.fsr3_fg_of_half, nullptr, &changed);
+        } else if (config_.graphics.upscaler == "dlss") {
+            const char* p_labels[] = {
+                "Driver Default",
+                "Preset A (CNN)", "Preset B (CNN)", "Preset C (CNN)", "Preset D (CNN)",
+                "Preset E (CNN)", "Preset F (CNN)", "Preset G (Reserved)", "Preset H (Reserved)",
+                "Preset I (Reserved)", "Preset J (DLSS 4)", "Preset K (DLSS 4)",
+                "Preset L (DLSS 4.5)", "Preset M (DLSS 4.5)"
+            };
+            const char* p_keys[] = {
+                "default", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M"
+            };
+            int p_idx = 0;
+            for (int i = 0; i < 14; ++i) {
+                if (config_.graphics.dlss_preset == p_keys[i]) p_idx = i;
+            }
+            bool p_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "DLSS Preset",
+                "Selects DLSS CNN (A-F), DLSS 4 (J/K), or DLSS 4.5 (L/M) model preset.",
+                "##DlssPreset", &p_idx, p_labels, 14, &p_changed);
+            if (p_changed && p_idx >= 0 && p_idx < 14) {
+                config_.graphics.dlss_preset = p_keys[p_idx];
+                changed = true;
+            }
+        } else if (config_.graphics.upscaler == "fsr4") {
+            const char* v_labels[] = { "Auto", "4.1.2 INT8 (RDNA3)", "4.1.2 Lite INT8", "4.1.2 INT8-2 (Navi2)", "4.1.2 FP8 (RDNA4)" };
+            const char* v_keys[] = { "auto", "412_i8", "412_lite_i8", "412_i8_2", "412_fp8" };
+            int v_idx = 0;
+            for (int i = 0; i < 5; ++i) {
+                if (config_.graphics.fsr4_variant == v_keys[i]) v_idx = i;
+            }
+            bool v_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "FSR 4.1.2 Variant",
+                "Auto chooses the fastest supported model variant for your GPU.",
+                "##Fsr4Variant", &v_idx, v_labels, 5, &v_changed);
+            if (v_changed && v_idx >= 0 && v_idx < 5) {
+                config_.graphics.fsr4_variant = v_keys[v_idx];
+                changed = true;
+            }
+        }
+
+        // Extra row when both FSR3 FG Half-Res OF and DLSS/FSR4 selector are needed simultaneously
+        if (config_.graphics.frame_gen == "fsr3" &&
+            (config_.graphics.upscaler == "dlss" || config_.graphics.upscaler == "fsr4")) {
+            ImGui::TableNextRow(0, 0.0f);
+            ImGui::TableSetColumnIndex(0);
+            if (config_.graphics.upscaler == "dlss") {
+                const char* p_labels[] = {
+                    "Driver Default",
+                    "Preset A (CNN)", "Preset B (CNN)", "Preset C (CNN)", "Preset D (CNN)",
+                    "Preset E (CNN)", "Preset F (CNN)", "Preset G (Reserved)", "Preset H (Reserved)",
+                    "Preset I (Reserved)", "Preset J (DLSS 4)", "Preset K (DLSS 4)",
+                    "Preset L (DLSS 4.5)", "Preset M (DLSS 4.5)"
+                };
+                const char* p_keys[] = {
+                    "default", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M"
+                };
+                int p_idx = 0;
+                for (int i = 0; i < 14; ++i) {
+                    if (config_.graphics.dlss_preset == p_keys[i]) p_idx = i;
+                }
+                bool p_changed = false;
+                rc::ui::RenderSettingRowDropdown(
+                    "DLSS Preset",
+                    "Selects DLSS CNN (A-F), DLSS 4 (J/K), or DLSS 4.5 (L/M) model preset.",
+                    "##DlssPresetAlt", &p_idx, p_labels, 14, &p_changed);
+                if (p_changed && p_idx >= 0 && p_idx < 14) {
+                    config_.graphics.dlss_preset = p_keys[p_idx];
+                    changed = true;
+                }
+            } else {
+                const char* v_labels[] = { "Auto", "4.1.2 INT8 (RDNA3)", "4.1.2 Lite INT8", "4.1.2 INT8-2 (Navi2)", "4.1.2 FP8 (RDNA4)" };
+                const char* v_keys[] = { "auto", "412_i8", "412_lite_i8", "412_i8_2", "412_fp8" };
+                int v_idx = 0;
+                for (int i = 0; i < 5; ++i) {
+                    if (config_.graphics.fsr4_variant == v_keys[i]) v_idx = i;
+                }
+                bool v_changed = false;
+                rc::ui::RenderSettingRowDropdown(
+                    "FSR 4.1.2 Variant",
+                    "Auto chooses the fastest supported model variant for your GPU.",
+                    "##Fsr4VariantAlt", &v_idx, v_labels, 5, &v_changed);
+                if (v_changed && v_idx >= 0 && v_idx < 5) {
+                    config_.graphics.fsr4_variant = v_keys[v_idx];
+                    changed = true;
+                }
+            }
+            ImGui::TableSetColumnIndex(1);
+        }
+
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+
+    if (config_.graphics.upscaler == "off") {
+        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+        rc::ui::DrawCalloutBanner(
+            "FgRequiresUpscalerCallout",
+            "Frame Generation Unavailable",
+            "Select an upscaler above (FSR 3.1.4, DLSS, FSR 4.1.2, or XeSS 2.0.2) to unlock Frame Generation.",
+            UITheme::BgCardSub(),
+            UITheme::ColorOrange(),
+            UITheme::ColorOrange());
+    } else if (config_.graphics.frame_gen == "dlssg") {
+        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+        rc::ui::DrawCalloutBanner(
+            "DlssgBrokenWarningCallout",
+            "Experimental: DLSS-G May Not Work Yet",
+            "ReCasted does not currently supply full camera view/projection matrices required by DLSS-G (and Ampere/RTX 30 is unsupported officially). Use FSR 3.1.4 FG or XeFG 1.3 for reliable Frame Generation.",
+            UITheme::BgRedAlert(),
+            UITheme::ColorOrange(),
+            UITheme::ColorOrange());
+    }
+
+    // Missing-asset quick jump banner
+    auto need_setup_banner = [&](const std::string& key, const char* label) {
+        if (key == "off" || key == "fsr3") return;
+        const auto it = upscaler_statuses_.find(key);
+        if (it == upscaler_statuses_.end() || !it->second.ready) {
+            ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+            const std::string msg = std::string(label) + ": " +
+                                    (it != upscaler_statuses_.end() ? it->second.detail : "Missing") +
+                                    ". Download or import files in the Game Setup tab.";
+            rc::ui::DrawCalloutBanner(
+                (std::string("Missing_") + key).c_str(),
+                "Optional Plugin Files Missing",
+                msg.c_str(),
+                UITheme::BgCardSub(),
+                UITheme::ColorOrange(),
+                UITheme::ColorOrange());
+            if (ImGui::SmallButton((std::string("Open Game Setup##") + key).c_str())) {
+                SetTab(LauncherTab::GameSetup);
+            }
+        }
+    };
+    need_setup_banner(config_.graphics.upscaler, config_.graphics.upscaler.c_str());
+    need_setup_banner(config_.graphics.frame_gen, config_.graphics.frame_gen.c_str());
+
+    ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+    {
         const bool is_native = (res.effective_render_w == res.effective_output_w && res.effective_render_h == res.effective_output_h);
-        const bool fg_active = (config_.graphics.fsr3 && config_.graphics.fsr3_fg);
-        const char* pipeline_mode = is_native
-            ? (config_.graphics.fsr3 ? (fg_active ? "FSR 3.1.4 Native AA + FG" : "FSR 3.1.4 Native AA")
-                                     : "Native TAA")
-            : (config_.graphics.fsr3 ? (fg_active ? "FSR 3.1.4 Upscaling + FG" : "FSR 3.1.4 Upscaling")
-                                     : "Engine IGTI Upscaling");
+        std::string sr_name = "Native TAA";
+        if (config_.graphics.upscaler == "fsr3") sr_name = is_native ? "FSR 3.1.4 Native AA" : "FSR 3.1.4";
+        else if (config_.graphics.upscaler == "dlss") sr_name = "DLSS (Preset " + config_.graphics.dlss_preset + ")";
+        else if (config_.graphics.upscaler == "fsr4") sr_name = "FSR 4.1.2 INT8";
+        else if (config_.graphics.upscaler == "xess") sr_name = "XeSS 2.0.2 DP4a";
+        else if (!is_native) sr_name = "Engine IGTI";
+
+        std::string fg_name;
+        if (config_.graphics.frame_gen == "fsr3") fg_name = " + FSR 3.1.4 FG";
+        else if (config_.graphics.frame_gen == "xefg") fg_name = " + XeFG 1.3";
+        else if (config_.graphics.frame_gen == "dlssg") fg_name = " + DLSS-G";
 
         const std::string callout_title =
             "Active Pipeline: Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +
             "  -->  Output " + std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
-            "  (" + pipeline_mode + ")";
+            "  (" + sr_name + fg_name + ")";
         int sysmem_mb = 4608;
         int xmem_gpu_mb = 1165;
         FilePatcher::ComputePkgMemoryLimits(
@@ -370,7 +594,7 @@ void LauncherUI::RenderSettingsTab() {
 
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
 
-    // 2. FRAMERATE & SMOOTHNESS
+    // 3. FRAMERATE & SMOOTHNESS
     rc::ui::BeginSectionPanel("FrameratePanel", "FRAMERATE & SMOOTHNESS", nullptr);
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale_, 6.0f * scale_));
     if (ImGui::BeginTable("FramerateGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
@@ -439,48 +663,11 @@ void LauncherUI::RenderSettingsTab() {
             }
         }
 
-        ImGui::TableNextRow(0, 0.0f);
-        ImGui::TableSetColumnIndex(0);
-        {
-            const bool fg_locked = !config_.graphics.fsr3;
-            bool fg_val = fg_locked ? false : config_.graphics.fsr3_fg;
-            if (fg_locked) ImGui::BeginDisabled();
-            rc::ui::RenderSettingRowCheckbox(
-                "FSR 3 Frame Generation (2x)",
-                "Generates an interpolated frame between real frames for smoother motion.",
-                "##Fsr3FgEnable", &fg_val, nullptr, &changed);
-            if (fg_locked) {
-                ImGui::EndDisabled();
-            } else {
-                config_.graphics.fsr3_fg = fg_val;
-            }
-        }
-
-        ImGui::TableSetColumnIndex(1);
-        {
-            const bool of_half_locked = (!config_.graphics.fsr3 || !config_.graphics.fsr3_fg);
-            if (of_half_locked) ImGui::BeginDisabled();
-            rc::ui::RenderSettingRowCheckbox(
-                "Half-Res Optical Flow",
-                "Lowers Optical Flow resolution to 50% for better speed on iGPUs & Steam Deck.",
-                "##Fsr3FgOfHalf", &config_.graphics.fsr3_fg_of_half, nullptr, &changed);
-            if (of_half_locked) ImGui::EndDisabled();
-        }
-
         ImGui::EndTable();
     }
     ImGui::PopStyleVar();
 
-    if (!config_.graphics.fsr3) {
-        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
-        rc::ui::DrawCalloutBanner(
-            "Fsr3FgRequiresFsr3Callout",
-            "FSR 3 Frame Generation Unavailable",
-            "Enable FidelityFX FSR 3.1.4 in Display & Upscaling to unlock Frame Generation.",
-            UITheme::BgCardSub(),
-            UITheme::ColorOrange(),
-            UITheme::ColorOrange());
-    } else if (config_.graphics.fsr3_fg && config_.graphics.present_mode == "Fifo") {
+    if (config_.graphics.frame_gen != "off" && config_.graphics.present_mode == "Fifo") {
         ImGui::Dummy(ImVec2(0, 6.0f * scale_));
         rc::ui::DrawCalloutBanner(
             "Fsr3FgFifoTipCallout",

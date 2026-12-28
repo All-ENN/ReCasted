@@ -35,6 +35,9 @@ set(LAUNCHER_SOURCES
 
 add_executable(recasted-launcher ${LAUNCHER_SOURCES})
 
+add_subdirectory(${ROOT_DIR}/src/tools/rc_upscaler_fetch ${CMAKE_CURRENT_BINARY_DIR}/rc_upscaler_fetch EXCLUDE_FROM_ALL)
+target_link_libraries(recasted-launcher PRIVATE rc_upscaler_fetch_lib)
+
 target_link_options(recasted-launcher PRIVATE
     $<$<NOT:$<CONFIG:Debug>>:-s>
 )

@@ -19,7 +19,8 @@ public:
     // Generate formatted command string for preview / execution
     static std::string GenerateCommandLine(const LauncherConfig& config, bool is_windows,
                                            bool ignore_manual_override = false);
-    static std::map<std::string, std::string> BuildEnvironment(const LauncherConfig& config);
+    static std::map<std::string, std::string> BuildEnvironment(
+        const LauncherConfig& config, const std::filesystem::path& base_dir = {});
     static std::string GetDefaultBinaryName(bool is_windows);
 
     // Launch game with current config

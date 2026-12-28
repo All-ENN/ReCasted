@@ -15,6 +15,7 @@
 #include "launcher_process.h"
 #include "file_patcher.h"
 #include "common/trophy_db.h"
+#include "../tools/rc_upscaler_fetch/rc_upscaler_fetch.h"
 
 struct SDL_Window;
 
@@ -146,7 +147,8 @@ public:
     bool IsPreparing() const { return is_preparing_.load(); }
     bool NeedsContinuousRender() const {
         return copy_feedback_timer_ > 0.0f || !rebinding_action_.empty() ||
-               intel_modal_pending_ || exit_error_modal_pending_;
+               intel_modal_pending_ || exit_error_modal_pending_ ||
+               is_fetching_upscaler_.load();
     }
     bool ShouldExitRequested() const { return exit_requested_; }
     bool PollIdleUpdates();
@@ -179,6 +181,21 @@ private:
     std::atomic<bool> is_preparing_{false};
     bool last_is_preparing_{false};
     size_t last_prep_log_len_{0};
+    // Optional upscaler asset fetcher state
+    std::atomic<bool> is_fetching_upscaler_{false};
+    std::atomic<bool> fetch_cancel_{false};
+    std::atomic<float> fetch_progress_{0.0f};
+    std::string fetch_stage_;
+    std::string fetch_active_key_;
+    std::string fetch_log_;
+    bool upscaler_status_dirty_{true};
+    std::map<std::string, rc::fetch::UpscalerAssetStatus> upscaler_statuses_;
+    std::string pending_import_upscaler_key_;
+    std::string pending_import_dll_path_;
+    bool has_pending_import_dll_{false};
+    void RefreshUpscalerStatuses(bool force = false);
+    void QueueUpscalerImport(const std::string& key, const std::string& path);
+    void StartUpscalerFetch(rc::fetch::UpscalerAssetId id, const std::filesystem::path& local_file = {});
     bool auto_launch_pending_{false};
     bool force_close_on_exit_{false};
     bool game_launched_in_session_{false};

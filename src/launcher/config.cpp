@@ -355,9 +355,45 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("fsr3_fg_of_half")) {
                 cfg.graphics.fsr3_fg_of_half = g["fsr3_fg_of_half"].get<bool>();
             }
-            if (!cfg.graphics.fsr3) {
-                cfg.graphics.fsr3_fg = false;
+            if (g.contains("upscaler") && g["upscaler"].is_string()) {
+                const std::string up = g["upscaler"].get<std::string>();
+                if (up == "off" || up == "fsr3" || up == "dlss" || up == "fsr4" || up == "xess") {
+                    cfg.graphics.upscaler = up;
+                }
+            } else {
+                cfg.graphics.upscaler = cfg.graphics.fsr3 ? "fsr3" : "off";
             }
+            if (g.contains("frame_gen") && g["frame_gen"].is_string()) {
+                const std::string fg = g["frame_gen"].get<std::string>();
+                if (fg == "off" || fg == "fsr3" || fg == "xefg" || fg == "dlssg") {
+                    cfg.graphics.frame_gen = fg;
+                }
+            } else {
+                cfg.graphics.frame_gen = (cfg.graphics.fsr3 && cfg.graphics.fsr3_fg) ? "fsr3" : "off";
+            }
+            if (g.contains("dlss_preset") && g["dlss_preset"].is_string()) {
+                cfg.graphics.dlss_preset = g["dlss_preset"].get<std::string>();
+            }
+            if (g.contains("dlss_rcas") && g["dlss_rcas"].is_boolean()) {
+                cfg.graphics.dlss_rcas = g["dlss_rcas"].get<bool>();
+            }
+            if (g.contains("fsr4_variant") && g["fsr4_variant"].is_string()) {
+                cfg.graphics.fsr4_variant = g["fsr4_variant"].get<std::string>();
+            }
+            if (g.contains("fsr4_rcas") && g["fsr4_rcas"].is_boolean()) {
+                cfg.graphics.fsr4_rcas = g["fsr4_rcas"].get<bool>();
+            }
+            if (g.contains("xefg_hudless") && g["xefg_hudless"].is_boolean()) {
+                cfg.graphics.xefg_hudless = g["xefg_hudless"].get<bool>();
+            }
+            if (cfg.graphics.frame_gen == "dlssg" && cfg.graphics.upscaler != "dlss") {
+                cfg.graphics.frame_gen = "off";
+            }
+            if (cfg.graphics.upscaler == "off") {
+                cfg.graphics.frame_gen = "off";
+            }
+            cfg.graphics.fsr3 = (cfg.graphics.upscaler == "fsr3");
+            cfg.graphics.fsr3_fg = (cfg.graphics.frame_gen != "off");
             if (g.contains("vk_backend")) cfg.graphics.vk_backend = g["vk_backend"].get<bool>();
             if (g.contains("cp_async")) cfg.graphics.cp_async = g["cp_async"].get<bool>();
             if (g.contains("precompile_shaders")) cfg.graphics.precompile_shaders = g["precompile_shaders"].get<bool>();
@@ -466,10 +502,12 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
                 cfg.launcher.disable_trophy_popup = l["disable_trophy_popup"].get<bool>();
             }
         }
-        // Migrate v1 configs cleanly so default patches (bink_tearing_fix, dlc_bouncer) can be seeded once
-        if (cfg.version < 2) {
-            cfg.graphics.use_binary_patches = true;
-            cfg.version = 2;
+        // Migrate v1/v2 configs cleanly
+        if (cfg.version < 3) {
+            if (cfg.version < 2) {
+                cfg.graphics.use_binary_patches = true;
+            }
+            cfg.version = 3;
         }
     } catch (const std::exception& e) {
         std::cerr << "[LauncherConfig] Failed to parse config JSON: " << e.what() << ", using defaults\n";
@@ -508,10 +546,17 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"disable_vblank", graphics.disable_vblank},
             {"fps_limit", graphics.fps_limit},
             {"present_mode", graphics.present_mode},
-            {"fsr3", graphics.fsr3},
+            {"fsr3", graphics.upscaler == "fsr3"},
             {"fsr3_sharpness", graphics.fsr3_sharpness},
-            {"fsr3_fg", graphics.fsr3_fg},
+            {"fsr3_fg", graphics.frame_gen != "off"},
             {"fsr3_fg_of_half", graphics.fsr3_fg_of_half},
+            {"upscaler", graphics.upscaler},
+            {"frame_gen", graphics.frame_gen},
+            {"dlss_preset", graphics.dlss_preset},
+            {"dlss_rcas", graphics.dlss_rcas},
+            {"fsr4_variant", graphics.fsr4_variant},
+            {"fsr4_rcas", graphics.fsr4_rcas},
+            {"xefg_hudless", graphics.xefg_hudless},
             {"vk_backend", graphics.vk_backend},
             {"cp_async", graphics.cp_async},
             {"precompile_shaders", graphics.precompile_shaders},

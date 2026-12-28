@@ -41,6 +41,8 @@ FORBIDDEN_NAME_PATTERNS = [
         r"\.log$",
         r"boot-linked\.bin",
         r"boot\.bin",
+        r"(^|/)upscalers/",
+        r"rc_upscaler_fetch",
     ]
 ]
 
@@ -124,6 +126,12 @@ def build_linux_release(out_dir: Path) -> Path:
     if rc_prepare_linux.exists():
         whitelist.append((rc_prepare_linux, f"{prefix}/rc_prepare"))
 
+    # 1b. Optional upscaler bridge plugins (placed in root; vendor models NEVER bundled)
+    for name in ("dlss", "fsr4", "xess", "xefg"):
+        plugin = ROOT / "out" / "gpu" / f"upscaler_{name}" / f"librc_upscaler_{name}.so"
+        if plugin.exists():
+            whitelist.append((plugin, f"{prefix}/librc_upscaler_{name}.so"))
+
     # 2. Bundled shared libraries in lib/
     for lib in sorted(staged_lib.glob("*.so*")):
         whitelist.append((lib, f"{prefix}/lib/{lib.name}"))
@@ -204,6 +212,12 @@ def build_windows_release(out_dir: Path) -> Path | None:
     rc_prepare_win = ROOT / "out" / "tools" / "rc_prepare.exe"
     if rc_prepare_win.exists():
         whitelist.append((rc_prepare_win, f"{prefix}/rc_prepare.exe"))
+
+    # 1b. Optional upscaler bridge plugins (placed in root; vendor models NEVER bundled)
+    for name in ("dlss", "fsr4", "xess", "xefg"):
+        plugin = ROOT / "out" / "windows" / "gpu" / f"upscaler_{name}" / f"librc_upscaler_{name}.dll"
+        if plugin.exists():
+            whitelist.append((plugin, f"{prefix}/librc_upscaler_{name}.dll"))
 
     # 2. Bundled MinGW/SDL3 runtime DLLs
     for dll in sorted(win_bin.glob("*.dll")):
