@@ -265,6 +265,7 @@ private:
     void UpdatePatchParamInFile(const std::filesystem::path& file_path, const std::string& param_name, const std::string& new_val);
     bool IsSettingActive(const std::string& key) const;
     std::string GetSettingDisplayName(const std::string& key) const;
+    std::string GetUpscalerPipelineLabel(bool is_native, bool compact = false) const;
 
     // Patches UI state
     std::vector<PatchCardInfo> loaded_patches_;

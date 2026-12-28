@@ -350,8 +350,8 @@ void LauncherUI::RenderGameSetupTab() {
     rc::ui::BeginSectionPanel("UpscalerAssetsPanel", "OPTIONAL UPSCALERS & FRAME GENERATION", nullptr);
     if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
     ImGui::PushStyleColor(ImGuiCol_Text, UITheme::TextMuted());
-    ImGui::TextUnformatted(
-        "Bridge plugins live in the root folder. Official vendor SDK binaries are downloaded directly from GitHub "
+    ImGui::TextWrapped(
+        "Bridge plugins live in the root folder. Official vendor SDK binaries are downloaded directly from GitHub\n"
         "to your machine (SHA-256 verified) and extracted into upscalers/<name>/. Nothing proprietary is redistributed.");
     ImGui::PopStyleColor();
     if (LauncherFonts::Small) ImGui::PopFont();
@@ -376,10 +376,10 @@ void LauncherUI::RenderGameSetupTab() {
     };
 
     if (ImGui::BeginTable("UpscalerAssetsTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
-        ImGui::TableSetupColumn("Component", ImGuiTableColumnFlags_WidthFixed, 220.0f * scale_);
-        ImGui::TableSetupColumn("Bridge (root)", ImGuiTableColumnFlags_WidthFixed, 110.0f * scale_);
+        ImGui::TableSetupColumn("Component", ImGuiTableColumnFlags_WidthFixed, 200.0f * scale_);
+        ImGui::TableSetupColumn("Bridge (root)", ImGuiTableColumnFlags_WidthFixed, 95.0f * scale_);
         ImGui::TableSetupColumn("Assets (upscalers/)", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 290.0f * scale_);
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 360.0f * scale_);
         ImGui::TableHeadersRow();
 
         for (const auto& item : rc::fetch::GetUpscalerCatalog()) {
@@ -411,6 +411,7 @@ void LauncherUI::RenderGameSetupTab() {
             ImGui::PopStyleColor();
 
             ImGui::TableSetColumnIndex(3);
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(5.0f * scale_, 0.0f));
             if (fetch_busy) ImGui::BeginDisabled();
             if (ImGui::SmallButton(st.assets_present ? "Re-Download" : "Download")) {
                 StartUpscalerFetch(item.id);
@@ -433,6 +434,7 @@ void LauncherUI::RenderGameSetupTab() {
             if (ImGui::SmallButton("License")) {
                 SDL_OpenURL(item.license_url);
             }
+            ImGui::PopStyleVar();
 
             ImGui::PopID();
         }

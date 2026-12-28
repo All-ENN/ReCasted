@@ -15,6 +15,34 @@
 
 namespace rc {
 
+std::string LauncherUI::GetUpscalerPipelineLabel(bool is_native, bool compact) const {
+    const std::string& up = config_.graphics.upscaler;
+    const std::string& fg = config_.graphics.frame_gen;
+    std::string sr;
+    if (up == "fsr3") {
+        sr = compact ? "FSR 3.1" : (is_native ? "FSR 3.1.4 Native AA" : "FSR 3.1.4");
+    } else if (up == "dlss") {
+        if (config_.graphics.dlss_preset.empty() || config_.graphics.dlss_preset == "default") {
+            sr = "DLSS";
+        } else {
+            sr = compact ? ("DLSS (" + config_.graphics.dlss_preset + ")")
+                         : ("DLSS (Preset " + config_.graphics.dlss_preset + ")");
+        }
+    } else if (up == "fsr4") {
+        sr = compact ? "FSR 4" : "FSR 4.1.2";
+    } else if (up == "xess") {
+        sr = compact ? "XeSS 2" : "XeSS 2.0.2 DP4a";
+    } else {
+        sr = is_native ? "Native TAA" : "Engine IGTI Upscaling";
+    }
+    if (up != "off") {
+        if (fg == "fsr3") sr += compact ? " + FG" : " + FSR 3.1.4 FG";
+        else if (fg == "xefg") sr += compact ? " + XeFG" : " + XeFG 1.3";
+        else if (fg == "dlssg") sr += " + DLSS-G";
+    }
+    return sr;
+}
+
 std::string LauncherUI::GetCurrentTimeString() {
     auto now = std::chrono::system_clock::now();
     auto in_time_t = std::chrono::system_clock::to_time_t(now);
@@ -120,8 +148,9 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
         "[" + t + "] Profile: " + preset_desc +
         " | Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +
         " -> Output " + std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
-        (config_.graphics.fsr3
-             ? (config_.graphics.fsr3_fg ? " (FSR 3.1.4 + FG)" : " (FSR 3.1.4)")
+        (config_.graphics.upscaler != "off"
+             ? (" (" + GetUpscalerPipelineLabel(res.effective_render_w == res.effective_output_w &&
+                                                res.effective_render_h == res.effective_output_h, true) + ")")
              : "") +
         " | Memory: " + std::to_string(config_.graphics.direct_memory_gb) + " GiB (Auto)."
     );
@@ -569,10 +598,12 @@ void LauncherUI::RenderHeader(float width, float height) {
     // Subtle right-side build/status pill
     const ActiveResolutionInfo res = GetActiveResolutionInfo();
     const int active_fps = GetActiveFpsTarget();
+    const bool is_native_hdr = (res.effective_render_w == res.effective_output_w &&
+                                res.effective_render_h == res.effective_output_h);
     std::string status_txt = std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
                              "  |  " + std::to_string(active_fps) + " FPS" +
-                             (config_.graphics.fsr3
-                                  ? (config_.graphics.fsr3_fg ? "  |  FSR 3.1 + FG" : "  |  FSR 3.1")
+                             (config_.graphics.upscaler != "off"
+                                  ? ("  |  " + GetUpscalerPipelineLabel(is_native_hdr, true))
                                   : "");
     if (LauncherFonts::Small) ImGui::PushFont(LauncherFonts::Small);
     ImVec2 st_sz = ImGui::CalcTextSize(status_txt.c_str());
@@ -767,9 +798,7 @@ bool LauncherUI::LaunchGame() {
     } else {
         const ActiveResolutionInfo res = GetActiveResolutionInfo();
         const bool is_native_render = (res.effective_render_w == res.effective_output_w && res.effective_render_h == res.effective_output_h);
-        const char* aa_tag = config_.graphics.fsr3
-            ? (config_.graphics.fsr3_fg ? " [FSR 3.1.4 + FG]" : " [FSR 3.1.4]")
-            : (is_native_render ? " [Native TAA]" : " [Engine IGTI]");
+        const std::string aa_tag = " [" + GetUpscalerPipelineLabel(is_native_render, false) + "]";
         process_manager_.AppendLog(
             "[" + t + "] [Display] Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +
             " -> Output " + std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +

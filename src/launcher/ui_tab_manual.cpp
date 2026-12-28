@@ -281,25 +281,35 @@ void LauncherUI::RenderManualEditTab() {
         }
         Row("Present Mode", pm_val, "Environment Variable", false, pm_rule);
 
-        // 23. FidelityFX FSR 3.1.4
-        const int fsr3_sharp = std::clamp(config_.graphics.fsr3_sharpness, 0, 100);
-        std::string fsr3_val = config_.graphics.fsr3
-            ? ("Enabled (RCAS: " + std::to_string(fsr3_sharp) + "%)")
-            : "Disabled (Default Native TAA)";
-        std::string fsr3_rule = config_.graphics.fsr3
-            ? ("RC_FSR3=1, RC_FSR3_SHARPNESS=" + std::to_string(fsr3_sharp))
-            : "(Default disabled: 0)";
-        Row("FidelityFX FSR 3.1.4", fsr3_val.c_str(), "Environment Variable", false, fsr3_rule.c_str());
+        // 23. Upscaler & Frame Generation
+        const int sharp = std::clamp(config_.graphics.fsr3_sharpness, 0, 100);
+        const std::string up_label = GetUpscalerPipelineLabel(true, false);
+        std::string sr_val = (config_.graphics.upscaler == "off")
+            ? "Disabled (Default Native TAA)"
+            : (up_label + " (RCAS: " + std::to_string(sharp) + "%)");
+        std::string sr_rule = (config_.graphics.upscaler == "fsr3")
+            ? ("RC_FSR3=1, RC_FSR3_SHARPNESS=" + std::to_string(sharp))
+            : (config_.graphics.upscaler == "off"
+                   ? "(Default disabled: 0)"
+                   : ("RC_UPSCALER_PLUGIN=librc_upscaler_" + config_.graphics.upscaler));
+        Row("Upscaler", sr_val.c_str(), "Environment Variable", false, sr_rule.c_str());
 
-        // 23b. FSR 3 Frame Generation
-        const bool fg_active = config_.graphics.fsr3 && config_.graphics.fsr3_fg;
-        const char* fg_val = fg_active
-            ? (config_.graphics.fsr3_fg_of_half ? "Enabled (Half-Res OF)" : "Enabled (Full-Res OF)")
-            : "Disabled";
-        const char* fg_rule = fg_active
-            ? (config_.graphics.fsr3_fg_of_half ? "RC_FSR3_FG=1, RC_FSR3_FG_OF_HALF=1" : "RC_FSR3_FG=1")
-            : "(Default disabled: 0)";
-        Row("FSR 3 Frame Generation", fg_val, "Environment Variable", false, fg_rule);
+        // 23b. Frame Generation
+        std::string fg_val = "Disabled";
+        std::string fg_rule = "(Default disabled: 0)";
+        if (config_.graphics.upscaler != "off" && config_.graphics.frame_gen != "off") {
+            if (config_.graphics.frame_gen == "fsr3") {
+                fg_val = config_.graphics.fsr3_fg_of_half ? "FSR 3.1.4 FG (Half-Res OF)" : "FSR 3.1.4 FG (Full-Res OF)";
+                fg_rule = config_.graphics.fsr3_fg_of_half ? "RC_FSR3_FG=1, RC_FSR3_FG_OF_HALF=1" : "RC_FSR3_FG=1";
+            } else if (config_.graphics.frame_gen == "xefg") {
+                fg_val = "Intel XeFG 1.3 (2x)";
+                fg_rule = "RC_FSR3_FG=1, RC_FG_PLUGIN=librc_upscaler_xefg";
+            } else if (config_.graphics.frame_gen == "dlssg") {
+                fg_val = "NVIDIA DLSS-G (2x Experimental)";
+                fg_rule = "RC_DLSS_FG=1";
+            }
+        }
+        Row("Frame Generation", fg_val.c_str(), "Environment Variable", false, fg_rule.c_str());
 
         // 24. Async Vulkan Backend
         Row("Async Vulkan Backend",

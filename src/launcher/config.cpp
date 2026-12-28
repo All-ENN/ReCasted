@@ -157,6 +157,8 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.fsr3 = false;
         graphics.fsr3_fg = false;
         graphics.fsr3_fg_of_half = false;
+        graphics.upscaler = "off";
+        graphics.frame_gen = "off";
         graphics.unlock_alloc_limits = true;
         graphics.direct_memory_gb = 8;
     } else if (name == "1440p_60") {
@@ -180,6 +182,8 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.fsr3 = false;
         graphics.fsr3_fg = false;
         graphics.fsr3_fg_of_half = false;
+        graphics.upscaler = "off";
+        graphics.frame_gen = "off";
         graphics.unlock_alloc_limits = true;
         graphics.direct_memory_gb = 8;
     } else if (name == "1080p_60" || name == "p1080_60" || name == "1080p_30" || name == "vanilla") {
@@ -203,6 +207,8 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.fsr3 = false;
         graphics.fsr3_fg = false;
         graphics.fsr3_fg_of_half = false;
+        graphics.upscaler = "off";
+        graphics.frame_gen = "off";
         graphics.unlock_alloc_limits = false;
         graphics.direct_memory_gb = 5;
     } else if (name == "deck_800p" || name == "deck_720" || name == "deck_30") {
@@ -228,6 +234,8 @@ void LauncherConfig::ApplyPreset(const std::string& name) {
         graphics.fsr3 = false;
         graphics.fsr3_fg = false;
         graphics.fsr3_fg_of_half = false;
+        graphics.upscaler = "off";
+        graphics.frame_gen = "off";
         graphics.unlock_alloc_limits = true;
         graphics.direct_memory_gb = 8;
     }
@@ -249,6 +257,8 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
+        graphics.upscaler == "off" &&
+        graphics.frame_gen == "off" &&
         !graphics.fsr3 &&
         !graphics.fsr3_fg) {
         return "4k_pro_60";
@@ -263,6 +273,8 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
+        graphics.upscaler == "off" &&
+        graphics.frame_gen == "off" &&
         !graphics.fsr3 &&
         !graphics.fsr3_fg) {
         return "1440p_60";
@@ -277,6 +289,8 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         graphics.force_60fps &&
         graphics.motion_blur &&
         !graphics.disable_bloom &&
+        graphics.upscaler == "off" &&
+        graphics.frame_gen == "off" &&
         !graphics.fsr3 &&
         !graphics.fsr3_fg) {
         return "1080p_60";
@@ -291,6 +305,8 @@ std::string LauncherConfig::DetectMatchingPreset() const {
         !graphics.force_60fps &&
         !graphics.motion_blur &&
         graphics.disable_bloom &&
+        graphics.upscaler == "off" &&
+        graphics.frame_gen == "off" &&
         !graphics.fsr3 &&
         !graphics.fsr3_fg) {
         return "deck_800p";
@@ -378,7 +394,8 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
                 cfg.graphics.dlss_rcas = g["dlss_rcas"].get<bool>();
             }
             if (g.contains("fsr4_variant") && g["fsr4_variant"].is_string()) {
-                cfg.graphics.fsr4_variant = g["fsr4_variant"].get<std::string>();
+                const std::string fv = g["fsr4_variant"].get<std::string>();
+                cfg.graphics.fsr4_variant = (fv == "412_i8_2") ? "auto" : fv;
             }
             if (g.contains("fsr4_rcas") && g["fsr4_rcas"].is_boolean()) {
                 cfg.graphics.fsr4_rcas = g["fsr4_rcas"].get<bool>();

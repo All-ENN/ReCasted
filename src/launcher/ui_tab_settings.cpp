@@ -435,18 +435,18 @@ void LauncherUI::RenderSettingsTab() {
                 changed = true;
             }
         } else if (config_.graphics.upscaler == "fsr4") {
-            const char* v_labels[] = { "Auto", "4.1.2 INT8 (RDNA3)", "4.1.2 Lite INT8", "4.1.2 INT8-2 (Navi2)", "4.1.2 FP8 (RDNA4)" };
-            const char* v_keys[] = { "auto", "412_i8", "412_lite_i8", "412_i8_2", "412_fp8" };
+            const char* v_labels[] = { "Auto", "4.1.2 INT8 (RDNA3)", "4.1.2 Lite INT8", "4.1.2 FP8 (RDNA4)" };
+            const char* v_keys[] = { "auto", "412_i8", "412_lite_i8", "412_fp8" };
             int v_idx = 0;
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 if (config_.graphics.fsr4_variant == v_keys[i]) v_idx = i;
             }
             bool v_changed = false;
             rc::ui::RenderSettingRowDropdown(
                 "FSR 4.1.2 Variant",
                 "Auto chooses the fastest supported model variant for your GPU.",
-                "##Fsr4Variant", &v_idx, v_labels, 5, &v_changed);
-            if (v_changed && v_idx >= 0 && v_idx < 5) {
+                "##Fsr4Variant", &v_idx, v_labels, 4, &v_changed);
+            if (v_changed && v_idx >= 0 && v_idx < 4) {
                 config_.graphics.fsr4_variant = v_keys[v_idx];
                 changed = true;
             }
@@ -482,18 +482,18 @@ void LauncherUI::RenderSettingsTab() {
                     changed = true;
                 }
             } else {
-                const char* v_labels[] = { "Auto", "4.1.2 INT8 (RDNA3)", "4.1.2 Lite INT8", "4.1.2 INT8-2 (Navi2)", "4.1.2 FP8 (RDNA4)" };
-                const char* v_keys[] = { "auto", "412_i8", "412_lite_i8", "412_i8_2", "412_fp8" };
+                const char* v_labels[] = { "Auto", "4.1.2 INT8 (RDNA3)", "4.1.2 Lite INT8", "4.1.2 FP8 (RDNA4)" };
+                const char* v_keys[] = { "auto", "412_i8", "412_lite_i8", "412_fp8" };
                 int v_idx = 0;
-                for (int i = 0; i < 5; ++i) {
+                for (int i = 0; i < 4; ++i) {
                     if (config_.graphics.fsr4_variant == v_keys[i]) v_idx = i;
                 }
                 bool v_changed = false;
                 rc::ui::RenderSettingRowDropdown(
                     "FSR 4.1.2 Variant",
                     "Auto chooses the fastest supported model variant for your GPU.",
-                    "##Fsr4VariantAlt", &v_idx, v_labels, 5, &v_changed);
-                if (v_changed && v_idx >= 0 && v_idx < 5) {
+                    "##Fsr4VariantAlt", &v_idx, v_labels, 4, &v_changed);
+                if (v_changed && v_idx >= 0 && v_idx < 4) {
                     config_.graphics.fsr4_variant = v_keys[v_idx];
                     changed = true;
                 }
@@ -552,22 +552,10 @@ void LauncherUI::RenderSettingsTab() {
     ImGui::Dummy(ImVec2(0, 6.0f * scale_));
     {
         const bool is_native = (res.effective_render_w == res.effective_output_w && res.effective_render_h == res.effective_output_h);
-        std::string sr_name = "Native TAA";
-        if (config_.graphics.upscaler == "fsr3") sr_name = is_native ? "FSR 3.1.4 Native AA" : "FSR 3.1.4";
-        else if (config_.graphics.upscaler == "dlss") sr_name = "DLSS (Preset " + config_.graphics.dlss_preset + ")";
-        else if (config_.graphics.upscaler == "fsr4") sr_name = "FSR 4.1.2 INT8";
-        else if (config_.graphics.upscaler == "xess") sr_name = "XeSS 2.0.2 DP4a";
-        else if (!is_native) sr_name = "Engine IGTI";
-
-        std::string fg_name;
-        if (config_.graphics.frame_gen == "fsr3") fg_name = " + FSR 3.1.4 FG";
-        else if (config_.graphics.frame_gen == "xefg") fg_name = " + XeFG 1.3";
-        else if (config_.graphics.frame_gen == "dlssg") fg_name = " + DLSS-G";
-
         const std::string callout_title =
             "Active Pipeline: Render " + std::to_string(res.effective_render_w) + "x" + std::to_string(res.effective_render_h) +
             "  -->  Output " + std::to_string(res.effective_output_w) + "x" + std::to_string(res.effective_output_h) +
-            "  (" + sr_name + fg_name + ")";
+            "  (" + GetUpscalerPipelineLabel(is_native, false) + ")";
         int sysmem_mb = 4608;
         int xmem_gpu_mb = 1165;
         FilePatcher::ComputePkgMemoryLimits(
