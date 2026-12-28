@@ -1,0 +1,34 @@
+Upstream source: https://github.com/FireBurn/FSR-Vulkan (UniversalScalers-Vulkan v2.0.0)
+Upstream commit: a3ef0d6912ead0edde33b424eae2215253d0dfa7
+License: MIT (see copyright headers in each file under usvk/)
+
+Included minimal XeSS 2.0.2 DP4a U-Net subset (no vendor binaries, no model weights,
+no spatial fallback):
+- include/usvk_capabilities.h
+- include/usvk_catalog.h
+- include/usvk_framegen.h
+- include/usvk_fsr4.h
+- include/usvk_types.h
+- shaders/xess/xess_input_conversion.comp
+- src/internal/usvk_backend_common.h
+- src/internal/usvk_xess_convolution_graph.h
+- src/internal/usvk_xess_fixed_context.hpp
+- src/internal/usvk_xess_recovered.h
+- src/internal/usvk_xess_replay_constants.h
+- src/internal/usvk_xess_resources.hpp
+- src/shaders/xess_input_conversion_spv.h
+- src/usvk_capabilities.c
+- src/usvk_types.c
+- src/usvk_xess_input_conversion.hpp
+- src/usvk_xess_recovered.cpp
+
+Local patches applied for ReCasted integration:
+1. Added uint32_t invertDepth to FfxVkXeSSRecoveredConversion (usvk_xess_recovered.h),
+   uint invert_depth push constant to xess_input_conversion.comp (1.0 - depth when set),
+   and regenerated src/shaders/xess_input_conversion_spv.h (validated with spirv-val).
+   Luna Engine provides inverted depth (1 = near, 0 = far), while the recovered XeSS 2.0.2
+   graph expects conventional device depth (0 = near, 1 = far).
+2. Added optional colorLayout/motionLayout/depthLayout fields to FfxVkXeSSRecoveredConversion
+   and layout parameter to XeSSInputConversion::bindImage() (usvk_xess_input_conversion.hpp)
+   so external SHADER_READ_ONLY_OPTIMAL and DEPTH_STENCIL_READ_ONLY_OPTIMAL inputs can be
+   sampled directly without transitioning host images (avoiding D32_SFLOAT_S8_UINT aspect hazards).

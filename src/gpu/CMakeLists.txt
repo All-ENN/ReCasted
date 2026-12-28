@@ -329,3 +329,4 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../upscalers/test ${CMAKE_CURRENT_B
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../upscalers/dlss ${CMAKE_CURRENT_BINARY_DIR}/upscaler_dlss)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../upscalers/fsr4 ${CMAKE_CURRENT_BINARY_DIR}/upscaler_fsr4)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../upscalers/xefg ${CMAKE_CURRENT_BINARY_DIR}/upscaler_xefg)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../upscalers/xess ${CMAKE_CURRENT_BINARY_DIR}/upscaler_xess)
