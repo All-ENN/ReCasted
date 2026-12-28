@@ -10,6 +10,8 @@
 #include <winhttp.h>
 #else
 #include <dlfcn.h>
+#include <errno.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -286,9 +288,23 @@ bool DownloadCurlCli(const std::string& url, uint64_t max_bytes,
             ok = false;
             break;
         }
+        struct pollfd pfd{};
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        const int pr = poll(&pfd, 1, 200);
+        if (pr == 0) {
+            continue;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            if (out_error) *out_error = "poll() error reading from curl";
+            ok = false;
+            break;
+        }
         ssize_t n = read(pipefd[0], buf, sizeof(buf));
         if (n == 0) break;
         if (n < 0) {
+            if (errno == EINTR) continue;
             if (out_error) *out_error = "Read error from curl";
             ok = false;
             break;

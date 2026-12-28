@@ -164,6 +164,13 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
 }
 
 LauncherUI::~LauncherUI() {
+    fetch_cancel_.store(true);
+    if (fetch_thread_.joinable()) {
+        fetch_thread_.join();
+    }
+    if (prep_thread_.joinable()) {
+        prep_thread_.join();
+    }
     SaveConfig();
 }
 

@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <thread>
 #include "config.h"
 #include "launcher_process.h"
 #include "file_patcher.h"
@@ -181,10 +182,12 @@ private:
     std::atomic<bool> is_preparing_{false};
     bool last_is_preparing_{false};
     size_t last_prep_log_len_{0};
+    std::thread prep_thread_;
     // Optional upscaler asset fetcher state
     std::atomic<bool> is_fetching_upscaler_{false};
     std::atomic<bool> fetch_cancel_{false};
     std::atomic<float> fetch_progress_{0.0f};
+    std::thread fetch_thread_;
     std::string fetch_stage_;
     std::string fetch_active_key_;
     std::string fetch_log_;

@@ -118,12 +118,20 @@ bool ProcessBytes(const std::filesystem::path& app_dir, UpscalerAssetId id,
     const std::filesystem::path tmp_dir = target_dir.parent_path() / (std::string(".tmp_") + info->key);
     std::filesystem::remove_all(tmp_dir, ec);
     bool ok = false;
-    if (id == UpscalerAssetId::Fsr4) {
-        ok = ExtractFsr4FromSdkBytes(bytes, tmp_dir, log, out_error);
-    } else if (id == UpscalerAssetId::XeSs) {
-        ok = ExtractXessSrFromSdkBytes(bytes, tmp_dir, log, out_error);
-    } else if (id == UpscalerAssetId::XeFg) {
-        ok = ExtractXefgFromSdkBytes(bytes, tmp_dir, log, out_error);
+    try {
+        if (id == UpscalerAssetId::Fsr4) {
+            ok = ExtractFsr4FromSdkBytes(bytes, tmp_dir, log, out_error);
+        } else if (id == UpscalerAssetId::XeSs) {
+            ok = ExtractXessSrFromSdkBytes(bytes, tmp_dir, log, out_error);
+        } else if (id == UpscalerAssetId::XeFg) {
+            ok = ExtractXefgFromSdkBytes(bytes, tmp_dir, log, out_error);
+        }
+    } catch (const std::exception& e) {
+        if (out_error) *out_error = std::string("Extraction failed: ") + e.what();
+        ok = false;
+    } catch (...) {
+        if (out_error) *out_error = "Extraction failed: unknown exception";
+        ok = false;
     }
     if (!ok) {
         std::filesystem::remove_all(tmp_dir, ec);

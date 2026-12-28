@@ -203,7 +203,10 @@ void LauncherUI::RenderGameSetupTab() {
 
                 std::filesystem::path full_game_path = info.resolved_path;
                 std::filesystem::path target_out_dir = app_dir_;
-                std::thread([this, full_game_path, target_out_dir]() {
+                if (prep_thread_.joinable()) {
+                    prep_thread_.join();
+                }
+                prep_thread_ = std::thread([this, full_game_path, target_out_dir]() {
                     std::string err;
                     auto log_cb = [this](const std::string& msg) {
                         process_manager_.AppendLog("[rc_prepare] " + msg);
@@ -222,7 +225,7 @@ void LauncherUI::RenderGameSetupTab() {
                         prep_log_ += "[ERROR] " + err + "\n";
                     }
                     is_preparing_ = false;
-                }).detach();
+                });
             }
             ImGui::PopStyleColor(4);
         } else {
@@ -509,7 +512,10 @@ void LauncherUI::StartUpscalerFetch(rc::fetch::UpscalerAssetId id, const std::fi
         fetch_log_ = std::string("[") + info->display_name + "] Starting...\n";
     }
     const std::filesystem::path app_dir = app_dir_;
-    std::thread([this, id, app_dir, local_file]() {
+    if (fetch_thread_.joinable()) {
+        fetch_thread_.join();
+    }
+    fetch_thread_ = std::thread([this, id, app_dir, local_file]() {
         auto log_cb = [this](const std::string& line) {
             process_manager_.AppendLog("[upscaler_fetch] " + line);
             std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -536,7 +542,7 @@ void LauncherUI::StartUpscalerFetch(rc::fetch::UpscalerAssetId id, const std::fi
         }
         upscaler_status_dirty_ = true;
         is_fetching_upscaler_.store(false);
-    }).detach();
+    });
 }
 
 } // namespace rc
