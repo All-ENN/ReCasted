@@ -66,6 +66,27 @@ foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
 endforeach()
 
+function(add_smaa_shader SHADER_NAME)
+    set(OUT ${SHADER_DIR}/${SHADER_NAME}.h)
+    string(TOUPPER ${SHADER_NAME} SYMBOL)
+    set(DEFINES ${ARGN})
+    list(TRANSFORM DEFINES PREPEND "-D")
+    add_custom_command(OUTPUT ${OUT}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
+        COMMAND ${GLSLANG_COMPILER} -S comp --target-env vulkan1.3 -Os
+            -o ${OUT} --vn ${SYMBOL} ${DEFINES} -I${SHADER_SRC} ${SHADER_SRC}/smaa.comp
+        COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${SHADER_SRC}/AddShaderHeaderInclude.cmake
+        DEPENDS ${SHADER_SRC}/smaa.comp ${SHADER_SRC}/smaa/SMAA.h VERBATIM)
+    set(SHADER_HEADERS ${SHADER_HEADERS} ${OUT} PARENT_SCOPE)
+endfunction()
+
+add_smaa_shader(smaa_edges_comp SMAA_EDGES=1)
+add_smaa_shader(smaa_weights_low_comp SMAA_WEIGHTS=1 SMAA_PRESET_LOW=1)
+add_smaa_shader(smaa_weights_medium_comp SMAA_WEIGHTS=1 SMAA_PRESET_MEDIUM=1)
+add_smaa_shader(smaa_weights_high_comp SMAA_WEIGHTS=1 SMAA_PRESET_HIGH=1)
+add_smaa_shader(smaa_weights_ultra_comp SMAA_WEIGHTS=1 SMAA_PRESET_ULTRA=1)
+add_smaa_shader(smaa_blend_comp SMAA_BLEND=1)
+
 set(FFX_SDK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/fidelityfx-sdk/sdk)
 set(FFX_GPU_INC_DIR ${FFX_SDK_DIR}/include/FidelityFX/gpu)
 set(FFX_SHADER_SRC_DIR ${FFX_SDK_DIR}/src/backends/vk/shaders/fsr3upscaler)

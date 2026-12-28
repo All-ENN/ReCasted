@@ -12,6 +12,7 @@
 #include "core/libraries/videoout/buffer.h"
 #include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
 #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
+#include "video_core/renderer_vulkan/host_passes/smaa_pass.h"
 #include "video_core/renderer_vulkan/vk_fsr3_pass.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -70,6 +71,10 @@ public:
 
     HostPasses::FsrPass::Settings& GetFsrSettingsRef() {
         return fsr_settings;
+    }
+
+    HostPasses::SmaaPass::Settings& GetSmaaSettingsRef() {
+        return smaa_settings;
     }
 
     Frontend::WindowSDL& GetWindow() const {
@@ -144,6 +149,8 @@ private:
     Instance instance;
     HostPasses::FsrPass fsr_pass;
     HostPasses::FsrPass::Settings fsr_settings{};
+    HostPasses::SmaaPass smaa_pass;
+    HostPasses::SmaaPass::Settings smaa_settings{};
     HostPasses::PostProcessingPass::Settings pp_settings{};
     HostPasses::PostProcessingPass pp_pass;
     std::mutex passes_mutex;

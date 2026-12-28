@@ -196,6 +196,21 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     }
 
     fsr_pass.Create(device, instance.GetAllocator(), num_images);
+    smaa_settings.enable = EmulatorSettings.IsSmaaEnabled();
+    smaa_settings.preset = static_cast<HostPasses::SmaaPass::Preset>(EmulatorSettings.GetSmaaPreset());
+    smaa_settings.threshold = EmulatorSettings.GetSmaaThreshold();
+    smaa_pass.Create(device, instance.GetAllocator(), num_images);
+    if (smaa_settings.enable) {
+        const float eff_threshold =
+            smaa_settings.threshold >= 0.0f
+                ? smaa_settings.threshold
+                : HostPasses::SmaaPass::DefaultThreshold(smaa_settings.preset);
+        LOG_INFO(Render_Vulkan, "SMAA 1x enabled (preset={}, threshold={:.3f})",
+                 HostPasses::SmaaPass::PresetName(smaa_settings.preset), eff_threshold);
+        std::fprintf(stderr, "[SMAA] Enabled (preset=%s, threshold=%.3f)\n",
+                     HostPasses::SmaaPass::PresetName(smaa_settings.preset), eff_threshold);
+        std::fflush(stderr);
+    }
     pp_pass.Create(device, swapchain.GetSurfaceFormat().format,
                    swapchain.HasHDR() ? Swapchain::SURFACE_FORMAT_HDR.format
                                       : vk::Format::eUndefined);
@@ -613,6 +628,11 @@ Frame* Presenter::PrepareFrameImpl(const Libraries::VideoOut::BufferAttributeGro
     runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
                     vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
+
+    const bool smaa_linear_input =
+        attribute.attrib.pixel_format != Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb &&
+        attribute.attrib.pixel_format != Libraries::VideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
+    image_view = smaa_pass.Render(cmdbuf, image_view, image_size, smaa_settings, smaa_linear_input);
 
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                  fsr_settings, frame->is_hdr);

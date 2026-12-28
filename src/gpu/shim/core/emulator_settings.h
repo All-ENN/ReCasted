@@ -160,6 +160,32 @@ public:
         return value;
     }
     bool IsRcasEnabled() { static const auto value = Flag("RC_RCAS", "BB_RCAS", true); return value; }
+    bool IsSmaaEnabled() { static const auto value = Flag("RC_SMAA", nullptr, false); return value; }
+    /// Returns: 0 = low, 1 = medium, 2 = high (default), 3 = ultra.
+    u32 GetSmaaPreset() {
+        static const u32 value = []() -> u32 {
+            const char* v = std::getenv("RC_SMAA_PRESET");
+            if (!v || v[0] == '\0') return 2u;
+            if (v[0] == '0' || v[0] == 'l' || v[0] == 'L') return 0u;
+            if (v[0] == '1' || v[0] == 'm' || v[0] == 'M') return 1u;
+            if (v[0] == '2' || v[0] == 'h' || v[0] == 'H') return 2u;
+            if (v[0] == '3' || v[0] == 'u' || v[0] == 'U') return 3u;
+            return 2u;
+        }();
+        return value;
+    }
+    /// Returns custom edge threshold override, or < 0 to use preset default.
+    float GetSmaaThreshold() {
+        static const float value = []() -> float {
+            const char* v = std::getenv("RC_SMAA_THRESHOLD");
+            if (!v || v[0] == '\0') return -1.0f;
+            char* end = nullptr;
+            const float parsed = std::strtof(v, &end);
+            if (end == v) return -1.0f;
+            return std::clamp(parsed, 0.0f, 0.5f);
+        }();
+        return value;
+    }
     bool IsReadbackLinearImagesEnabled() { static const auto value = Flag("RC_READBACK_LINEAR", "BB_READBACK_LINEAR", true); return value; }
     bool IsReadbackLinearImagesAsync() {
         static const auto default_async =
