@@ -383,6 +383,7 @@ void LauncherUI::RenderGameSetupTab() {
         ImGui::TableHeadersRow();
 
         for (const auto& item : rc::fetch::GetUpscalerCatalog()) {
+            if (item.id == rc::fetch::UpscalerAssetId::DlssG) continue;
             const auto& st = upscaler_statuses_[item.key];
             ImGui::PushID(item.key);
             ImGui::TableNextRow(0, 32.0f * scale_);

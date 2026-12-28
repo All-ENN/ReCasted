@@ -366,25 +366,20 @@ void LauncherUI::RenderSettingsTab() {
             const char* fg_labels[] = {
                 "Off",
                 "AMD FSR 3.1.4 FG (2x)",
-                "Intel XeFG 1.3 (2x Plugin)",
-                "NVIDIA DLSS-G (2x Plugin - Broken/Exp)"
+                "Intel XeFG 1.3 (2x Plugin)"
             };
-            const char* fg_keys[] = { "off", "fsr3", "xefg", "dlssg" };
+            const char* fg_keys[] = { "off", "fsr3", "xefg" };
             int fg_idx = 0;
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 3; ++i) {
                 if (config_.graphics.frame_gen == fg_keys[i]) fg_idx = i;
             }
             bool fg_changed = false;
             rc::ui::RenderSettingRowDropdown(
                 "Frame Generation",
                 "Generates an interpolated frame between real frames for smoother motion.",
-                "##FrameGenBackend", &fg_idx, fg_labels, 4, &fg_changed);
-            if (fg_changed && fg_idx >= 0 && fg_idx < 4) {
-                std::string chosen = fg_keys[fg_idx];
-                if (chosen == "dlssg" && config_.graphics.upscaler != "dlss") {
-                    chosen = "off";
-                }
-                config_.graphics.frame_gen = chosen;
+                "##FrameGenBackend", &fg_idx, fg_labels, 3, &fg_changed);
+            if (fg_changed && fg_idx >= 0 && fg_idx < 3) {
+                config_.graphics.frame_gen = fg_keys[fg_idx];
                 config_.graphics.fsr3_fg = (config_.graphics.frame_gen != "off");
                 changed = true;
             }
@@ -512,15 +507,6 @@ void LauncherUI::RenderSettingsTab() {
             "Frame Generation Unavailable",
             "Select an upscaler above (FSR 3.1.4, DLSS, FSR 4.1.2, or XeSS 2.0.2) to unlock Frame Generation.",
             UITheme::BgCardSub(),
-            UITheme::ColorOrange(),
-            UITheme::ColorOrange());
-    } else if (config_.graphics.frame_gen == "dlssg") {
-        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
-        rc::ui::DrawCalloutBanner(
-            "DlssgBrokenWarningCallout",
-            "Experimental: DLSS-G May Not Work Yet",
-            "ReCasted does not currently supply full camera view/projection matrices required by DLSS-G (and Ampere/RTX 30 is unsupported officially). Use FSR 3.1.4 FG or XeFG 1.3 for reliable Frame Generation.",
-            UITheme::BgRedAlert(),
             UITheme::ColorOrange(),
             UITheme::ColorOrange());
     }

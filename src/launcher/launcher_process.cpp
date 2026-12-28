@@ -133,12 +133,6 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(
                 envs["RC_DLSS_DIR"] = asset_root.string();
                 envs["RC_DLSS_PRESET"] = DlssPresetToNum(config.graphics.dlss_preset);
                 envs["RC_DLSS_RCAS"] = (sharp_val > 0) ? "1" : "0";
-                if (fg == "dlssg") {
-                    const auto fg_st = rc::fetch::InspectUpscalerStatus(root, rc::fetch::UpscalerAssetId::DlssG);
-                    if (fg_st.ready) {
-                        envs["RC_DLSS_FG"] = "1";
-                    }
-                }
             } else if (up == "fsr4") {
                 envs["RC_FSR4_DIR"] = asset_root.string();
                 envs["RC_FSR4_VARIANT"] = config.graphics.fsr4_variant.empty() ? "auto" : config.graphics.fsr4_variant;
@@ -249,7 +243,6 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
         overrides.push_back({"RC_DLSS_PRESET", DlssPresetToNum(config.graphics.dlss_preset)});
         overrides.push_back({"RC_DLSS_RCAS", (sharp > 0) ? "1" : "0"});
         if (sharp != 50) overrides.push_back({"RC_FSR3_SHARPNESS", std::to_string(sharp)});
-        if (fg == "dlssg") overrides.push_back({"RC_DLSS_FG", "1"});
     } else if (up == "fsr4") {
         overrides.push_back({"RC_UPSCALER_PLUGIN", "librc_upscaler_fsr4" + ext});
         overrides.push_back({"RC_FSR4_DIR", is_windows ? "upscalers\\fsr4\\fsr4_shaders" : "upscalers/fsr4/fsr4_shaders"});

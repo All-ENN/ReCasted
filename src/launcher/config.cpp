@@ -403,7 +403,7 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (g.contains("xefg_hudless") && g["xefg_hudless"].is_boolean()) {
                 cfg.graphics.xefg_hudless = g["xefg_hudless"].get<bool>();
             }
-            if (cfg.graphics.frame_gen == "dlssg" && cfg.graphics.upscaler != "dlss") {
+            if (cfg.graphics.frame_gen == "dlssg") {
                 cfg.graphics.frame_gen = "off";
             }
             if (cfg.graphics.upscaler == "off") {
