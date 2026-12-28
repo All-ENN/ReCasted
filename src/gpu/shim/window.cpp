@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "sdl_window.h"
 #include "imgui_core.h"
+#include "imgui/perf_overlay.h"
 #include "video_core/renderdoc.h"
 
 namespace Frontend {
@@ -229,6 +230,8 @@ bool WindowSDL::PollEvents() {
             }
         } else if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F1) {
             CaptureMouse(!mouse_captured.load(std::memory_order_relaxed));
+        } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F10) {
+            ImGui::PerfOverlay::Toggle();
         } else if (event.type == SDL_EVENT_KEY_DOWN && (event.key.key == SDLK_F12 || event.key.key == SDLK_PRINTSCREEN)) {
             VideoCore::TriggerCapture();
             std::fprintf(stderr, ">>> [ReCasted] RenderDoc capture triggered (F12/PrintScreen)! <<<\n");

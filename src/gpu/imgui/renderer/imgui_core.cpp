@@ -14,6 +14,7 @@
 #include "common/embedded_font.h"
 #include "imgui/imgui_layer.h"
 #include "imgui_core.h"
+#include "imgui/perf_overlay.h"
 #include "common/imgui_font_fallback.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_vulkan.h"
@@ -135,6 +136,7 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
     if (GetIO().IniFilename) {
         std::atexit([] { SaveIniSettingsToDisk(GetIO().IniFilename); });
     }
+    ImGui::PerfOverlay::EnsureRegistered();
 }
 
 void OnResize(u32 width, u32 height) {

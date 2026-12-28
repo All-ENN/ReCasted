@@ -230,6 +230,7 @@ set(SHIM_SOURCES
     imgui/renderer/texture_manager.cpp
     imgui/trophy_ui.cpp
     imgui/trophy_resources.cpp
+    imgui/perf_overlay.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../common/trophy_db.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/imgui/imgui.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/imgui/imgui_draw.cpp

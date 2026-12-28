@@ -20,6 +20,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
 #include "imgui_core.h"
+#include "imgui/perf_overlay.h"
 
 #include <algorithm>
 #include <array>
@@ -179,6 +180,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
             fg_config_.tear_lines = EmulatorSettings.IsFsr3FgTearLinesEnabled();
             fg_pace_enabled_ = EmulatorSettings.IsFsr3FgPaceEnabled();
             rasterizer->GetFsr3Pass()->SetFrameGenEnabled(true);
+            ImGui::PerfOverlay::RecordFgInfo(true, plugin_fg ? active_fg->Name() : "AMD FSR 3.1.4 FG");
             LOG_INFO(Render_Vulkan,
                      "FrameGen enabled (backend={}, pace={}, debug_view={}, tear_lines={})",
                      plugin_fg ? active_fg->Name() : "FSR3-FG", fg_pace_enabled_,
@@ -1124,6 +1126,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
         // 1. Present interpolated midpoint frame first (reuse UI state; wait on frame->ready).
         const auto interp_start = Clock::now();
+        ImGui::PerfOverlay::RecordPresent(/*is_generated_frame=*/true);
         PresentSingleImage(frame->interp_image, frame->width, frame->height, frame,
                            /*is_reusing_frame=*/true, /*wait_frame_ready=*/true,
                            /*signal_present_done=*/false);
@@ -1135,11 +1138,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
 
         // 2. Present real game frame and signal present_done fence.
+        ImGui::PerfOverlay::RecordPresent(/*is_generated_frame=*/false);
         PresentSingleImage(frame->image, frame->width, frame->height, frame, is_reusing_frame,
                            /*wait_frame_ready=*/false, /*signal_present_done=*/true);
         fg_last_real_present_time_ = Clock::now();
     } else {
         fg_pacing_initialized_ = false;
+        ImGui::PerfOverlay::RecordPresent(/*is_generated_frame=*/false);
         PresentSingleImage(frame->image, frame->width, frame->height, frame, is_reusing_frame,
                            /*wait_frame_ready=*/true, /*signal_present_done=*/true);
     }

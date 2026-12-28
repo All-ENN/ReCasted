@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "video_core/renderer_vulkan/vk_fsr3_pass.h"
+#include "imgui/perf_overlay.h"
 
 #include <algorithm>
 #include <array>
@@ -463,6 +464,9 @@ bool Fsr3Pass::HandleTaaApplyPlugin(const ComputePassInput& input, const PassCon
     }
 
     const bool ok = plugin.Dispatch(frame);
+    if (ok) {
+        ImGui::PerfOverlay::RecordUpscaleInfo(render_w, render_h, upscale_w, upscale_h, plugin.Name());
+    }
     if (ok && plugin.NeedsRgba16fIo()) {
         BlitExternalToExternal(cmd, plugin_output_rgba16f_tex_.res, ext_output, upscale_w,
                                upscale_h);
@@ -1163,6 +1167,9 @@ bool Fsr3Pass::HandleTaaApply(const ComputePassInput& input, const PassConfig& c
     d.flags = cfg.debug_view ? FFX_FSR3UPSCALER_DISPATCH_DRAW_DEBUG_VIEW : 0u;
 
     const FfxErrorCode err = ffxFsr3UpscalerContextDispatch(&fsr_ctx_, &d);
+    if (err == FFX_OK) {
+        ImGui::PerfOverlay::RecordUpscaleInfo(render_w, render_h, upscale_w, upscale_h, "AMD FSR 3.1.4");
+    }
 
     SyncImageState(*color_img, ext_color);
     SyncImageState(*mv_img, ext_mv);
