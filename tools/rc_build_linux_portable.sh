@@ -40,12 +40,12 @@ echo "== Building ReCasted inside $IMAGE (out -> out/linux-portable) =="
     "$IMAGE" bash -s << 'EOF'
 set -euo pipefail
 
-echo "=== Building rcgpu ==="
+echo "=== Building rcgpu + upscaler plugins ==="
 cmake -S /src/src/gpu -B /src/out/gpu -GNinja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_PREFIX_PATH=/usr/local \
     -DVulkan_INCLUDE_DIR=/usr/local/include
-cmake --build /src/out/gpu --target rcgpu -j"$JOBS"
+cmake --build /src/out/gpu --target rcgpu rc_upscaler_dlss rc_upscaler_fsr4 rc_upscaler_xess rc_upscaler_xefg -j"$JOBS"
 
 echo "=== Building loader (rcps4-probe + rcps4-gpu) ==="
 bash /src/src/loader/build.sh all
@@ -66,7 +66,12 @@ LD_LIBRARY_PATH="/src/out/gpu:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH
 
 echo "=== ABI summary (max required symbol versions) ==="
 ldd --version | head -n1 || true
-for f in /src/out/rcps4-build/rcps4-gpu /src/out/gpu/librcgpu.so /src/out/launcher/recasted-launcher /src/out/tools/rc_prepare /src/out/linux-release/lib/*.so*; do
+for f in /src/out/rcps4-build/rcps4-gpu /src/out/gpu/librcgpu.so \
+    /src/out/gpu/upscaler_dlss/librc_upscaler_dlss.so \
+    /src/out/gpu/upscaler_fsr4/librc_upscaler_fsr4.so \
+    /src/out/gpu/upscaler_xess/librc_upscaler_xess.so \
+    /src/out/gpu/upscaler_xefg/librc_upscaler_xefg.so \
+    /src/out/launcher/recasted-launcher /src/out/tools/rc_prepare /src/out/linux-release/lib/*.so*; do
     printf '%-52s GLIBC=%-11s GLIBCXX=%-14s CXXABI=%s\n' \
         "$(basename "$f")" \
         "$(nm -Du "$f" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n1 || true)" \
