@@ -1113,6 +1113,15 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         constexpr double kMaxPeriodUs = 100000.0; // 10 FPS real floor
         constexpr double kResetGapUs = 150000.0;  // pause / load screen gap
 
+        if (fg_pace_enabled_) {
+            // Wait for the GPU to finish rendering both the real and interpolated images before
+            // starting the half-period pacer. Otherwise, when GPU frame time exceeds half_period
+            // (always true when GPU-bound or at low FPS), WaitUntilPrecise expires while the GPU
+            // is still busy, queueing interp and real behind frame->ready_semaphore so they execute
+            // and present back-to-back in <1 ms (hiding the stall from CPU-side RecordPresent).
+            WaitRendered(frame);
+        }
+
         const auto entry_now = Clock::now();
         if (fg_pace_enabled_) {
             if (!fg_pacing_initialized_) {
