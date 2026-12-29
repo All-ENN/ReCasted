@@ -603,13 +603,21 @@ int rcgpu_overlay_captures_input(void) { return 0; }
 void rcgpu_mouse_take(double* dx, double* dy, int* wheel_up, int* wheel_down) {
     double x = 0, y = 0;
     int up = 0, down = 0;
+    const bool want_motion = (dx != nullptr || dy != nullptr);
+    const bool want_wheel = (wheel_up != nullptr || wheel_down != nullptr);
     if (g_window) {
-        g_window->TakeMouse(x, y, up, down);
+        if (want_motion && want_wheel) {
+            g_window->TakeMouse(x, y, up, down);
+        } else if (want_motion) {
+            g_window->TakeMouseMotion(x, y);
+        } else if (want_wheel) {
+            g_window->TakeMouseWheel(up, down);
+        }
     }
-    *dx = x;
-    *dy = y;
-    *wheel_up = up;
-    *wheel_down = down;
+    if (dx) *dx = x;
+    if (dy) *dy = y;
+    if (wheel_up) *wheel_up = up;
+    if (wheel_down) *wheel_down = down;
 }
 
 int rcgpu_mouse_captured(void) {

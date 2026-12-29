@@ -133,6 +133,20 @@ void WindowSDL::TakeMouse(double& dx, double& dy, int& up, int& down) {
     wheel_up = wheel_down = 0;
 }
 
+void WindowSDL::TakeMouseMotion(double& dx, double& dy) {
+    std::scoped_lock lock{mouse_mutex};
+    dx = mouse_dx;
+    dy = mouse_dy;
+    mouse_dx = mouse_dy = 0;
+}
+
+void WindowSDL::TakeMouseWheel(int& up, int& down) {
+    std::scoped_lock lock{mouse_mutex};
+    up = wheel_up;
+    down = wheel_down;
+    wheel_up = wheel_down = 0;
+}
+
 void WindowSDL::CaptureMouse(bool capture) {
     if (capture == mouse_captured.load(std::memory_order_relaxed)) {
         return;

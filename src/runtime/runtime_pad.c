@@ -658,12 +658,23 @@ static void sample_host(PadData *d) {
     if (!bindings_ready) { load_bindings(); bindings_ready=1; }
     if (!mouse_look_synced) { bbgpu_mouse_look_enable(mouse_look); mouse_look_synced=1; }
     /* The mouse's motion and wheel since the last sample (always taken: none of it piles up while
-     * the menu is open); it counts while the window holds the mouse. */
+     * the menu is open). When the direct raw camera hook is active, leave motion in WindowSDL so
+     * Hook_Cam3P_Integrate consumes it directly without waiting for scePadReadState. */
     double mouse_dx=0, mouse_dy=0;
     int wheel_up=0, wheel_down=0;
-    bbgpu_mouse_take(&mouse_dx,&mouse_dy,&wheel_up,&wheel_down);
     const int captured=bbgpu_mouse_captured();
-    if (bbgpu_overlay_captures_input()) { runtime_mouse_camera_reset(); apply_mouse_look(d,0,0,d->timestamp,0); return; } /* menu open: neutral input */
+    if (bbgpu_overlay_captures_input()) {
+        bbgpu_mouse_take(&mouse_dx,&mouse_dy,&wheel_up,&wheel_down);
+        runtime_mouse_camera_reset();
+        apply_mouse_look(d,0,0,d->timestamp,0);
+        return;
+    } /* menu open: neutral input */
+    const int direct_mouse=runtime_mouse_camera_is_active(d->timestamp);
+    if (direct_mouse && captured && mouse_look) {
+        bbgpu_mouse_take(NULL,NULL,&wheel_up,&wheel_down);
+    } else {
+        bbgpu_mouse_take(&mouse_dx,&mouse_dy,&wheel_up,&wheel_down);
+    }
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     mouse_buttons=captured && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(NULL,NULL) : 0;
     mouse_wheel_step(d->timestamp,captured ? wheel_up : 0,captured ? wheel_down : 0);
@@ -705,7 +716,7 @@ static void sample_host(PadData *d) {
     if (!captured || !mouse_look) {
         runtime_mouse_camera_reset();
     }
-    if (runtime_mouse_camera_is_active(d->timestamp)) {
+    if (direct_mouse) {
         if (captured && mouse_look) {
             runtime_mouse_camera_feed(mouse_dx,mouse_dy,mouse_sensitivity,mouse_invert_y,pad_look_active,d->timestamp);
         }

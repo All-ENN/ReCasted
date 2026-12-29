@@ -2,6 +2,7 @@
 
 #include "runtime_mouse_camera.h"
 #include "runtime.h"
+#include "gpu/bbgpu.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -193,36 +194,43 @@ static void mark_hook_alive(void) {
         g_last_hook_us = now;
     }
     if (resumed) {
+        double drop_dx = 0.0, drop_dy = 0.0;
+        bbgpu_mouse_take(&drop_dx, &drop_dy, nullptr, nullptr);
         std::lock_guard<std::mutex> alock(g_auth_mutex);
         g_auth_valid = false;
     }
 }
 
-// Atomically pops pending mouse motion and stamps the active-camera heartbeat.
+// Atomically pops pending mouse motion directly from WindowSDL (bypassing the
+// scePadReadState hop) and stamps the active-camera heartbeat.
 static bool consume_mouse_delta(float *out_dyaw, float *out_dpitch, float zoom_scale,
                                 double *out_raw_dx = nullptr, double *out_raw_dy = nullptr) {
     uint64_t now = monotonic_us();
+    const bool live_captured = !bbgpu_overlay_captures_input() && (bbgpu_mouse_captured() != 0);
+    double live_dx = 0.0, live_dy = 0.0;
+    bbgpu_mouse_take(&live_dx, &live_dy, nullptr, nullptr);
+
     double dx = 0.0, dy = 0.0;
     float sens = 1.0f;
     int invert_y = 0;
-    uint64_t feed_us = 0;
 
     {
         std::lock_guard<std::mutex> lock(g_mouse_mutex);
         g_last_hook_us = now;
-        dx = g_pending_dx;
-        dy = g_pending_dy;
+        if (live_captured) {
+            dx = g_pending_dx + live_dx;
+            dy = g_pending_dy + live_dy;
+        }
         g_pending_dx = 0.0;
         g_pending_dy = 0.0;
         sens = g_sensitivity;
         invert_y = g_invert_y;
-        feed_us = g_last_feed_us;
     }
 
     if (out_raw_dx) *out_raw_dx = dx;
     if (out_raw_dy) *out_raw_dy = dy;
 
-    if ((dx == 0.0 && dy == 0.0) || (feed_us != 0 && now >= feed_us && (now - feed_us > kActiveWindowUs))) {
+    if (!live_captured || (dx == 0.0 && dy == 0.0)) {
         return false;
     }
 
@@ -235,14 +243,13 @@ static bool consume_mouse_delta(float *out_dyaw, float *out_dpitch, float zoom_s
     return true;
 }
 
-// Ownership comes from host input state (captured mouse & no physical right-stick /
-// arrow-look input), NOT cam+0x25c/0x260 because Luna Engine mixes A/D movement
-// (0x5404c1eb) into cam+0x25c during normal exploration.
+// Ownership comes directly from live host capture state (no stale scePadReadState lag)
+// and physical right-stick / arrow-look override, NOT cam+0x25c/0x260 because Luna Engine
+// mixes A/D movement (0x5404c1eb) into cam+0x25c during normal exploration.
 static bool mouse_owns_cam3p(void) {
+    if (bbgpu_overlay_captures_input() || !bbgpu_mouse_captured()) return false;
     std::lock_guard<std::mutex> lock(g_mouse_mutex);
-    if (!g_mouse_captured || g_pad_look_active || g_last_feed_us == 0) return false;
-    uint64_t now = monotonic_us();
-    return (now >= g_last_feed_us) ? (now - g_last_feed_us < 2000000u) : true;
+    return !g_pad_look_active;
 }
 
 static void ABI Hook_Cam3P_Update(float dt, void *cam, void *target) {

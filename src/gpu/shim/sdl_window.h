@@ -30,6 +30,8 @@ public:
     void BeginTextInput(const std::string& initial, const std::string& prompt);
     int PollTextInput(std::string& text);
     void TakeMouse(double& dx, double& dy, int& wheel_up, int& wheel_down);
+    void TakeMouseMotion(double& dx, double& dy);
+    void TakeMouseWheel(int& wheel_up, int& wheel_down);
     bool MouseCaptured() const { return mouse_captured.load(std::memory_order_relaxed); }
     static void EnableMouseLook(bool enabled) { mouse_look.store(enabled, std::memory_order_relaxed); }
     void SetPrecompileActive(bool active) noexcept {
