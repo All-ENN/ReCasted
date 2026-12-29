@@ -373,11 +373,18 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             }
             if (g.contains("upscaler") && g["upscaler"].is_string()) {
                 const std::string up = g["upscaler"].get<std::string>();
-                if (up == "off" || up == "fsr3" || up == "dlss" || up == "fsr4" || up == "xess") {
+                if (up == "aa_off" || up == "smaa" || up == "off" ||
+                    up == "fsr3" || up == "dlss" || up == "fsr4" || up == "xess") {
                     cfg.graphics.upscaler = up;
                 }
             } else {
                 cfg.graphics.upscaler = cfg.graphics.fsr3 ? "fsr3" : "off";
+            }
+            if (g.contains("smaa_preset") && g["smaa_preset"].is_string()) {
+                const std::string sp = g["smaa_preset"].get<std::string>();
+                if (sp == "low" || sp == "medium" || sp == "high" || sp == "ultra") {
+                    cfg.graphics.smaa_preset = sp;
+                }
             }
             if (g.contains("frame_gen") && g["frame_gen"].is_string()) {
                 const std::string fg = g["frame_gen"].get<std::string>();
@@ -406,7 +413,7 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             if (cfg.graphics.frame_gen == "dlssg") {
                 cfg.graphics.frame_gen = "off";
             }
-            if (cfg.graphics.upscaler == "off") {
+            if (cfg.graphics.upscaler == "off" || cfg.graphics.upscaler == "aa_off" || cfg.graphics.upscaler == "smaa") {
                 cfg.graphics.frame_gen = "off";
             }
             cfg.graphics.fsr3 = (cfg.graphics.upscaler == "fsr3");
@@ -568,6 +575,7 @@ bool LauncherConfig::SaveToFile(const std::filesystem::path& path) const {
             {"fsr3_fg", graphics.frame_gen != "off"},
             {"fsr3_fg_of_half", graphics.fsr3_fg_of_half},
             {"upscaler", graphics.upscaler},
+            {"smaa_preset", graphics.smaa_preset},
             {"frame_gen", graphics.frame_gen},
             {"dlss_preset", graphics.dlss_preset},
             {"dlss_rcas", graphics.dlss_rcas},

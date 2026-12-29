@@ -56,7 +56,8 @@ struct GraphicsConfig {
     int fsr3_sharpness = 50;                   // RC_FSR3_SHARPNESS (0..100, default 50)
     bool fsr3_fg = false;                      // RC_FSR3_FG=1/0 (kept in sync with frame_gen != "off")
     bool fsr3_fg_of_half = false;              // RC_FSR3_FG_OF_HALF=1/0 (half-res Optical Flow for iGPU/Deck)
-    std::string upscaler = "off";              // "off", "fsr3", "dlss", "fsr4", "xess"
+    std::string upscaler = "off";              // "aa_off", "smaa", "off" (Engine TAA/IGTI), "fsr3", "dlss", "fsr4", "xess"
+    std::string smaa_preset = "high";          // RC_SMAA_PRESET ("low", "medium", "high", "ultra")
     std::string frame_gen = "off";             // "off", "fsr3", "xefg", "dlssg"
     std::string dlss_preset = "K";             // "default", "J", "K", "L", "M"
     bool dlss_rcas = true;                     // RC_DLSS_RCAS=1/0

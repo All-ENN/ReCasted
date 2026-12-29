@@ -32,10 +32,18 @@ std::string LauncherUI::GetUpscalerPipelineLabel(bool is_native, bool compact) c
         sr = compact ? "FSR 4" : "FSR 4.1.2";
     } else if (up == "xess") {
         sr = compact ? "XeSS 2" : "XeSS 2.0.2 DP4a";
+    } else if (up == "smaa") {
+        std::string preset_lbl = "High";
+        if (config_.graphics.smaa_preset == "low") preset_lbl = "Low";
+        else if (config_.graphics.smaa_preset == "medium") preset_lbl = "Medium";
+        else if (config_.graphics.smaa_preset == "ultra") preset_lbl = "Ultra";
+        sr = compact ? "SMAA" : ("SMAA 1x (" + preset_lbl + ")");
+    } else if (up == "aa_off") {
+        sr = compact ? "AA Off" : "No Anti-Aliasing";
     } else {
         sr = is_native ? "Native TAA" : "Engine IGTI Upscaling";
     }
-    if (up != "off") {
+    if (up == "fsr3" || up == "dlss" || up == "fsr4" || up == "xess") {
         if (fg == "fsr3") sr += compact ? " + FG" : " + FSR 3.1.4 FG";
         else if (fg == "xefg") sr += compact ? " + XeFG" : " + XeFG 1.3";
         else if (fg == "dlssg") sr += " + DLSS-G";
@@ -96,6 +104,7 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     RefreshTrophies();
     RefreshPatches();
     SeedDefaultPatchesIfFirstRun();
+    SyncAaModePatch(true);
     if (config_.graphics.use_binary_patches &&
         active_patch_filenames_.count("fps_target.toml") > 0 &&
         CheckManagedPatchState("fps_target.toml") == ManagedPatchState::Ready) {
@@ -160,6 +169,10 @@ LauncherUI::LauncherUI(const std::filesystem::path& app_dir)
     std::string fps_warn;
     if (HasFpsPatchFallback(&fps_warn)) {
         process_manager_.AppendLog("[" + t + "] [WARNING] " + fps_warn);
+    }
+    std::string aa_warn;
+    if (HasAaModePatchFallback(&aa_warn)) {
+        process_manager_.AppendLog("[" + t + "] [WARNING] " + aa_warn);
     }
 }
 
@@ -818,6 +831,10 @@ bool LauncherUI::LaunchGame() {
         std::string fps_warn;
         if (HasFpsPatchFallback(&fps_warn)) {
             process_manager_.AppendLog("[" + t + "] [Launcher Warning] " + fps_warn);
+        }
+        std::string aa_warn;
+        if (HasAaModePatchFallback(&aa_warn)) {
+            process_manager_.AppendLog("[" + t + "] [Launcher Warning] " + aa_warn);
         }
         process_manager_.AppendLog("[" + t + "] [Memory] Auto budget: " + std::to_string(config_.graphics.direct_memory_gb) + " GiB" +
                                    (config_.graphics.unlock_alloc_limits ? " (Allocation limits unlocked)" : " (Standard PS4 caps)"));

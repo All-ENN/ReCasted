@@ -320,44 +320,54 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::TableSetupColumn("col0", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("col1", ImGuiTableColumnFlags_WidthStretch);
 
+        const bool has_sr =
+            (config_.graphics.upscaler == "fsr3" || config_.graphics.upscaler == "dlss" ||
+             config_.graphics.upscaler == "fsr4" || config_.graphics.upscaler == "xess");
+
         // Row 1: Super Resolution & Frame Generation dropdowns
         ImGui::TableNextRow(0, 0.0f);
         ImGui::TableSetColumnIndex(0);
         {
             const char* sr_labels[] = {
-                "Off (Engine TAA / IGTI)",
+                "Off (No Anti-Aliasing)",
+                "SMAA 1x (Built-in)",
+                "Engine TAA / IGTI (Built-in)",
                 "AMD FSR 3.1.4 (Built-in)",
                 "NVIDIA DLSS (Plugin)",
                 "AMD FSR 4.1.2 INT8 (Plugin)",
                 "Intel XeSS 2.0.2 DP4a (Plugin)"
             };
-            const char* sr_keys[] = { "off", "fsr3", "dlss", "fsr4", "xess" };
-            int sr_idx = 0;
-            for (int i = 0; i < 5; ++i) {
+            const char* sr_keys[] = { "aa_off", "smaa", "off", "fsr3", "dlss", "fsr4", "xess" };
+            int sr_idx = 2;
+            for (int i = 0; i < 7; ++i) {
                 if (config_.graphics.upscaler == sr_keys[i]) sr_idx = i;
             }
             bool sr_changed = false;
             rc::ui::RenderSettingRowDropdown(
                 "Super Resolution",
-                "Selects temporal upscaler or native anti-aliasing backend.",
-                "##UpscalerBackend", &sr_idx, sr_labels, 5, &sr_changed);
-            if (sr_changed && sr_idx >= 0 && sr_idx < 5) {
+                "Selects anti-aliasing or temporal upscaler backend.",
+                "##UpscalerBackend", &sr_idx, sr_labels, 7, &sr_changed);
+            if (sr_changed && sr_idx >= 0 && sr_idx < 7) {
                 config_.graphics.upscaler = sr_keys[sr_idx];
                 config_.graphics.fsr3 = (config_.graphics.upscaler == "fsr3");
+                const bool new_has_sr =
+                    (config_.graphics.upscaler == "fsr3" || config_.graphics.upscaler == "dlss" ||
+                     config_.graphics.upscaler == "fsr4" || config_.graphics.upscaler == "xess");
                 if (config_.graphics.upscaler != "dlss" && config_.graphics.frame_gen == "dlssg") {
                     config_.graphics.frame_gen = "off";
                 }
-                if (config_.graphics.upscaler == "off") {
+                if (!new_has_sr) {
                     config_.graphics.frame_gen = "off";
                 }
                 config_.graphics.fsr3_fg = (config_.graphics.frame_gen != "off");
+                SyncAaModePatch(true);
                 changed = true;
             }
         }
 
         ImGui::TableSetColumnIndex(1);
         {
-            const bool fg_locked = (config_.graphics.upscaler == "off");
+            const bool fg_locked = !has_sr;
             if (fg_locked) {
                 config_.graphics.frame_gen = "off";
                 config_.graphics.fsr3_fg = false;
@@ -390,7 +400,7 @@ void LauncherUI::RenderSettingsTab() {
         ImGui::TableNextRow(0, 0.0f);
         ImGui::TableSetColumnIndex(0);
         {
-            const bool sharp_disabled = (config_.graphics.upscaler == "off");
+            const bool sharp_disabled = !has_sr;
             if (sharp_disabled) ImGui::BeginDisabled();
             rc::ui::RenderSettingRowIntSlider(
                 "Sharpness (RCAS)",
@@ -400,7 +410,23 @@ void LauncherUI::RenderSettingsTab() {
         }
 
         ImGui::TableSetColumnIndex(1);
-        if (config_.graphics.frame_gen == "fsr3") {
+        if (config_.graphics.upscaler == "smaa") {
+            const char* smaa_labels[] = { "Low", "Medium", "High", "Ultra" };
+            const char* smaa_keys[] = { "low", "medium", "high", "ultra" };
+            int smaa_idx = 2;
+            for (int i = 0; i < 4; ++i) {
+                if (config_.graphics.smaa_preset == smaa_keys[i]) smaa_idx = i;
+            }
+            bool smaa_changed = false;
+            rc::ui::RenderSettingRowDropdown(
+                "SMAA Quality",
+                "Edge detection quality for built-in SMAA 1x post-process anti-aliasing.",
+                "##SmaaPreset", &smaa_idx, smaa_labels, 4, &smaa_changed);
+            if (smaa_changed && smaa_idx >= 0 && smaa_idx < 4) {
+                config_.graphics.smaa_preset = smaa_keys[smaa_idx];
+                changed = true;
+            }
+        } else if (config_.graphics.frame_gen == "fsr3") {
             rc::ui::RenderSettingRowCheckbox(
                 "Half-Res Optical Flow",
                 "Lowers Optical Flow resolution to 50% for better speed on iGPUs & Steam Deck.",
@@ -500,20 +526,35 @@ void LauncherUI::RenderSettingsTab() {
     }
     ImGui::PopStyleVar();
 
-    if (config_.graphics.upscaler == "off") {
+    const bool has_sr_active =
+        (config_.graphics.upscaler == "fsr3" || config_.graphics.upscaler == "dlss" ||
+         config_.graphics.upscaler == "fsr4" || config_.graphics.upscaler == "xess");
+    if (!has_sr_active) {
         ImGui::Dummy(ImVec2(0, 6.0f * scale_));
         rc::ui::DrawCalloutBanner(
             "FgRequiresUpscalerCallout",
             "Frame Generation Unavailable",
-            "Select an upscaler above (FSR 3.1.4, DLSS, FSR 4.1.2, or XeSS 2.0.2) to unlock Frame Generation.",
+            "Select a temporal upscaler above (FSR 3.1.4, DLSS, FSR 4.1.2, or XeSS 2.0.2) to unlock Frame Generation.",
             UITheme::BgCardSub(),
             UITheme::ColorOrange(),
             UITheme::ColorOrange());
     }
 
+    std::string aa_patch_reason;
+    if (HasAaModePatchFallback(&aa_patch_reason)) {
+        ImGui::Dummy(ImVec2(0, 6.0f * scale_));
+        rc::ui::DrawCalloutBanner(
+            "AaModePatchWarningCallout",
+            "AA Disable Patch Inactive",
+            aa_patch_reason.c_str(),
+            UITheme::BgRedAlert(),
+            UITheme::ColorRed(),
+            UITheme::ColorRed());
+    }
+
     // Missing-asset quick jump banner
     auto need_setup_banner = [&](const std::string& key, const char* label) {
-        if (key == "off" || key == "fsr3") return;
+        if (key == "off" || key == "aa_off" || key == "smaa" || key == "fsr3") return;
         const auto it = upscaler_statuses_.find(key);
         if (it == upscaler_statuses_.end() || !it->second.ready) {
             ImGui::Dummy(ImVec2(0, 6.0f * scale_));

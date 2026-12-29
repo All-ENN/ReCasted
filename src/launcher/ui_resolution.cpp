@@ -15,6 +15,7 @@ constexpr const char* kPatchResolution = "resolution.toml";
 constexpr const char* kPatchAspect16_10 = "aspect_16_10.toml";
 constexpr const char* kPatchUltrawide = "ultrawide.toml";
 constexpr const char* kPatchFpsTarget = "fps_target.toml";
+constexpr const char* kPatchAaMode = "aa_mode.toml";
 constexpr const char* kPatchBinkTearingFix = "bink_tearing_fix.toml";
 constexpr const char* kPatchDlcBouncer = "dlc_bouncer.toml";
 
@@ -132,7 +133,8 @@ bool LauncherUI::IsLauncherManagedPatch(std::string_view filename) {
     return filename == kPatchResolution ||
            filename == kPatchAspect16_10 ||
            filename == kPatchUltrawide ||
-           filename == kPatchFpsTarget;
+           filename == kPatchFpsTarget ||
+           filename == kPatchAaMode;
 }
 
 ManagedPatchState LauncherUI::CheckManagedPatchState(std::string_view filename, std::string* out_detail) const {
@@ -177,6 +179,11 @@ ManagedPatchState LauncherUI::CheckManagedPatchState(std::string_view filename, 
             set_detail("Outdated patches/fps_target.toml (missing 'fps' preset parameter)");
             return ManagedPatchState::Outdated;
         }
+    } else if (filename == kPatchAaMode) {
+        if (!IsVersionAtLeast(patch->version, 1, 0, 0)) {
+            set_detail("Outdated patches/aa_mode.toml (requires v1.0.0+)");
+            return ManagedPatchState::Outdated;
+        }
     }
 
     set_detail("");
@@ -198,6 +205,7 @@ std::vector<ManagedPatchDiagnostic> LauncherUI::GetManagedPatchDiagnostics(bool 
         check_one(kPatchAspect16_10, "16:10 Aspect & Cutscene Fixes (v2.0.0+)");
         check_one(kPatchUltrawide, "Ultrawide 21:9 / 32:9 (v2.0.0+)");
         check_one(kPatchFpsTarget, "High-FPS Targets (90-240 FPS)");
+        check_one(kPatchAaMode, "Disable Engine AA / SMAA 1x");
         return issues;
     }
 
@@ -225,7 +233,43 @@ std::vector<ManagedPatchDiagnostic> LauncherUI::GetManagedPatchDiagnostics(bool 
     if (config_.graphics.fps_target >= 90) {
         check_one(kPatchFpsTarget, "90-240 FPS Target");
     }
+    if (config_.graphics.upscaler == "aa_off" || config_.graphics.upscaler == "smaa") {
+        check_one(kPatchAaMode, "Disable Engine AA / SMAA 1x");
+    }
     return issues;
+}
+
+bool LauncherUI::HasAaModePatchFallback(std::string* out_reason) const {
+    const bool wants_aa_off =
+        (config_.graphics.upscaler == "aa_off" || config_.graphics.upscaler == "smaa");
+    if (!wants_aa_off) {
+        if (out_reason) out_reason->clear();
+        return false;
+    }
+    if (!config_.graphics.use_binary_patches) {
+        if (out_reason) {
+            *out_reason = "Game Patches switch is disabled; aa_mode.toml is inactive and Engine TAA/IGTI will remain active.";
+        }
+        return true;
+    }
+    std::string detail;
+    if (CheckManagedPatchState(kPatchAaMode, &detail) != ManagedPatchState::Ready) {
+        if (out_reason) {
+            *out_reason = detail + "; Engine TAA/IGTI will remain active.";
+        }
+        return true;
+    }
+    if (out_reason) out_reason->clear();
+    return false;
+}
+
+void LauncherUI::SyncAaModePatch(bool save_immediately) {
+    const bool wants_aa_off =
+        (config_.graphics.upscaler == "aa_off" || config_.graphics.upscaler == "smaa");
+    const bool changed = EnsurePatchActive(kPatchAaMode, wants_aa_off);
+    if (save_immediately && changed) {
+        SaveActivePatches();
+    }
 }
 
 bool LauncherUI::HasFpsPatchFallback(std::string* out_reason) const {
@@ -654,6 +698,7 @@ void LauncherUI::ApplySmartPreset(const std::string& preset_id) {
         }
     }
     EnsurePatchActive(kPatchFpsTarget, false);
+    EnsurePatchActive(kPatchAaMode, false);
     config_.graphics.disable_vblank = false;
     config_.graphics.fps_target = (config_.preset == "deck_800p") ? 30 : 60;
     config_.graphics.fps_limit = config_.graphics.fps_target;

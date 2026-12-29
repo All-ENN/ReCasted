@@ -147,6 +147,13 @@ std::map<std::string, std::string> ProcessManager::BuildEnvironment(
         envs["RC_FSR3"] = "0";
     }
 
+    if (up == "smaa") {
+        envs["RC_SMAA"] = "1";
+        envs["RC_SMAA_PRESET"] = config.graphics.smaa_preset.empty() ? "high" : config.graphics.smaa_preset;
+    } else {
+        envs["RC_SMAA"] = "0";
+    }
+
     const bool has_sr = (up == "fsr3" || up == "fsr4" || up == "dlss" || up == "xess" || config.graphics.fsr3);
     if (!has_sr) {
         envs["RC_FSR3_FG"] = "0";
@@ -258,11 +265,19 @@ std::string ProcessManager::GenerateCommandLine(const LauncherConfig& config, bo
         overrides.push_back({"RC_FSR3", "1"});
         if (sharp != 50) overrides.push_back({"RC_FSR3_SHARPNESS", std::to_string(sharp)});
     }
-    if (up != "off" && fg == "xefg") {
+    const bool has_sr = (up == "fsr3" || up == "fsr4" || up == "dlss" || up == "xess" || config.graphics.fsr3);
+    if (up == "smaa") {
+        overrides.push_back({"RC_SMAA", "1"});
+        const std::string& sp = config.graphics.smaa_preset;
+        if (!sp.empty() && sp != "high") {
+            overrides.push_back({"RC_SMAA_PRESET", sp});
+        }
+    }
+    if (has_sr && fg == "xefg") {
         overrides.push_back({"RC_FSR3_FG", "1"});
         overrides.push_back({"RC_FG_PLUGIN", "librc_upscaler_xefg" + ext});
         overrides.push_back({"RC_XEFG_DIR", is_windows ? "upscalers\\xefg\\xefg_models" : "upscalers/xefg/xefg_models"});
-    } else if (up != "off" && fg == "fsr3") {
+    } else if (has_sr && fg == "fsr3") {
         overrides.push_back({"RC_FSR3_FG", "1"});
         if (config.graphics.fsr3_fg_of_half) overrides.push_back({"RC_FSR3_FG_OF_HALF", "1"});
     }
@@ -653,6 +668,7 @@ bool ProcessManager::Launch(
         "RC_NEO_MODE", "RC_FULLSCREEN", "RC_HDR", "RC_WINDOW_WIDTH", "RC_WINDOW_HEIGHT",
         "RC_INTERNAL_WIDTH", "RC_INTERNAL_HEIGHT", "RC_VBLANK_HZ", "RC_FPS_LIMIT",
         "RC_PRESENT_MODE", "RC_FSR3", "RC_FSR3_SHARPNESS", "RC_FSR3_FG", "RC_FSR3_FG_OF_HALF",
+        "RC_SMAA", "RC_SMAA_PRESET",
         "RC_UPSCALER_PLUGIN", "RC_FG_PLUGIN",
         "RC_DLSS_DIR", "RC_DLSS_PRESET", "RC_DLSS_RCAS", "RC_DLSS_FG",
         "RC_FSR4_DIR", "RC_FSR4_VARIANT", "RC_FSR4_RCAS",

@@ -260,6 +260,8 @@ private:
     ManagedPatchState CheckManagedPatchState(std::string_view filename, std::string* out_detail = nullptr) const;
     std::vector<ManagedPatchDiagnostic> GetManagedPatchDiagnostics(bool only_required_by_active_config) const;
     bool HasFpsPatchFallback(std::string* out_reason = nullptr) const;
+    bool HasAaModePatchFallback(std::string* out_reason = nullptr) const;
+    void SyncAaModePatch(bool save_immediately = false);
     int GetActiveFpsTarget() const;
     void ApplyFpsTarget(int target_fps, bool sync_fps_limit = true);
     void RefreshPatches();

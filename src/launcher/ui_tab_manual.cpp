@@ -281,23 +281,37 @@ void LauncherUI::RenderManualEditTab() {
         }
         Row("Present Mode", pm_val, "Environment Variable", false, pm_rule);
 
-        // 23. Upscaler & Frame Generation
+        // 23. Anti-Aliasing / Upscaler & Frame Generation
         const int sharp = std::clamp(config_.graphics.fsr3_sharpness, 0, 100);
         const std::string up_label = GetUpscalerPipelineLabel(true, false);
-        std::string sr_val = (config_.graphics.upscaler == "off")
-            ? "Disabled (Default Native TAA)"
-            : (up_label + " (RCAS: " + std::to_string(sharp) + "%)");
-        std::string sr_rule = (config_.graphics.upscaler == "fsr3")
-            ? ("RC_FSR3=1, RC_FSR3_SHARPNESS=" + std::to_string(sharp))
-            : (config_.graphics.upscaler == "off"
-                   ? "(Default disabled: 0)"
-                   : ("RC_UPSCALER_PLUGIN=librc_upscaler_" + config_.graphics.upscaler));
-        Row("Upscaler", sr_val.c_str(), "Environment Variable", false, sr_rule.c_str());
+        const bool has_sr_manual =
+            (config_.graphics.upscaler == "fsr3" || config_.graphics.upscaler == "dlss" ||
+             config_.graphics.upscaler == "fsr4" || config_.graphics.upscaler == "xess");
+        std::string sr_val;
+        std::string sr_rule;
+        if (config_.graphics.upscaler == "aa_off") {
+            sr_val = "Off (No Anti-Aliasing)";
+            sr_rule = "aa_mode.toml (active), RC_SMAA=0";
+        } else if (config_.graphics.upscaler == "smaa") {
+            sr_val = up_label;
+            sr_rule = "aa_mode.toml (active), RC_SMAA=1, RC_SMAA_PRESET=" + config_.graphics.smaa_preset;
+        } else if (config_.graphics.upscaler == "off") {
+            sr_val = "Engine TAA / IGTI (Built-in)";
+            sr_rule = "(Default engine AA, aa_mode.toml off)";
+        } else {
+            sr_val = up_label + " (RCAS: " + std::to_string(sharp) + "%)";
+            sr_rule = (config_.graphics.upscaler == "fsr3")
+                ? ("RC_FSR3=1, RC_FSR3_SHARPNESS=" + std::to_string(sharp))
+                : ("RC_UPSCALER_PLUGIN=librc_upscaler_" + config_.graphics.upscaler);
+        }
+        Row("Anti-Aliasing / Upscaler", sr_val.c_str(), "Environment / Patch",
+            config_.graphics.upscaler == "aa_off" || config_.graphics.upscaler == "smaa",
+            sr_rule.c_str());
 
         // 23b. Frame Generation
         std::string fg_val = "Disabled";
         std::string fg_rule = "(Default disabled: 0)";
-        if (config_.graphics.upscaler != "off" && config_.graphics.frame_gen != "off") {
+        if (has_sr_manual && config_.graphics.frame_gen != "off") {
             if (config_.graphics.frame_gen == "fsr3") {
                 fg_val = config_.graphics.fsr3_fg_of_half ? "FSR 3.1.4 FG (Half-Res OF)" : "FSR 3.1.4 FG (Full-Res OF)";
                 fg_rule = config_.graphics.fsr3_fg_of_half ? "RC_FSR3_FG=1, RC_FSR3_FG_OF_HALF=1" : "RC_FSR3_FG=1";

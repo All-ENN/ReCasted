@@ -106,7 +106,7 @@ void LauncherUI::RenderPatchesTab() {
     if (!master_enabled) {
         ImGui::TextWrapped("Enable the switch above to activate game patches.");
     } else {
-        ImGui::TextWrapped("Resolution, aspect ratio (16:10 / Ultrawide), and high-FPS patches are managed automatically in Settings and Presets. Bink Cutscene Fix and DLC Bouncer are enabled by default.");
+        ImGui::TextWrapped("Resolution, aspect ratio (16:10 / Ultrawide), high-FPS, and anti-aliasing (aa_mode.toml) patches are managed automatically in Settings and Presets. Bink Cutscene Fix and DLC Bouncer are enabled by default.");
     }
     ImGui::PopStyleColor();
     if (LauncherFonts::Small) ImGui::PopFont();
