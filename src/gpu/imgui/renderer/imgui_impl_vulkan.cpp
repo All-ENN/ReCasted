@@ -74,7 +74,10 @@ struct VkData {
     bool enabled_blending{true};
 
     VkData(const InitInfo init_info) : init_info(init_info) {
-        render_buffers.count = init_info.image_count;
+        // Scale ring beyond swapchain image_count so back-to-back DrawFrame submits (e.g. with
+        // Frame Generation) never overwrite or destroy in-flight vertex/index or upload staging
+        // buffers before the GPU finishes reading them.
+        render_buffers.count = std::max(init_info.image_count * 4u, 16u);
         render_buffers.frame_render_buffers.resize(render_buffers.count);
         upload_buffers.resize(render_buffers.count);
     }
