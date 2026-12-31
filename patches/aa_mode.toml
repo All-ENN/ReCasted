@@ -18,10 +18,14 @@ write = "31 C0 90 90 90 90"
 
 [[patch]]
 name = "aa_mode_disable_jitter"
-# address = 0x17065e8 (Ghidra VA 0x027065e8; FUN_027065c0)
-# Replaces: cmp dword ptr [rax + 0x190], 1 (DAT_0574f630 == 1 enables Halton jitter)
-# With:     test rax, rax; nop x4 (preserves rax, forces ZF=0 -> jitter = 0,0)
-pattern = "48 8D 05 ?? ?? ?? ?? 83 B8 90 01 00 00 01 0F 85 F6 00 00 00"
-offset = 7
-expect = "83 B8 90 01 00 00 01"
-write = "48 85 C0 90 90 90 90"
+# address = 0x1706622 (Ghidra VA 0x02706622; FUN_027065c0)
+# Runs AFTER all camera/UI/ortho guards and after camera+0x1398 = DAT_05705500.
+# Replaces: and r8d, 0x1ff; je 0x27066fa (Halton jitter computation)
+# With:     mov dword ptr [rsi], 1e-5f (0x3727C5AC); mov dword ptr [rdx], 0.0f; ret
+# Keeps jitter imperceptibly tiny (~0.01 px at 1080p, zero shimmer) while keeping
+# has_jitter = (|jx| + |jy| > 0) true across the entire engine (View Context Init,
+# Velocity Gen, FUN_026eb3b0, DoF, Motion Blur).
+pattern = "44 8B 40 28 44 89 87 98 13 00 00 41 81 E0 FF 01 00 00 0F 84 CB 00 00 00"
+offset = 11
+expect = "41 81 E0 FF 01 00 00 0F 84 CB 00 00 00"
+write = "C7 06 AC C5 27 37 C7 02 00 00 00 00 C3"
