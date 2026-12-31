@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <errno.h>
+#include <math.h>
 #ifdef _WIN32
 #include "compat_win.h"
 #endif
@@ -35,6 +36,7 @@
 
 typedef struct {
     int used, type, channels, is_float, frames, sample_bytes, std_layout;
+    int out_channels, out_is_float, out_sample_bytes, downmix; /* downmix: 0=none, 1=7.1->1ch, 2=7.1->2ch */
     int32_t volume[8];
     SDL_AudioStream *stream;
     uint64_t next_deadline_ns; /* next return of sceAudioOutOutput */
@@ -63,6 +65,22 @@ static float get_master_gain(void) {
     if (val <= 0.0f) return 0.0f;
     if (val > 10.0f) return val / 100.0f; /* e.g. 125 -> 1.25f, 200 -> 2.0f */
     return val;
+}
+/* RC_AUDIO_DOWNMIX: auto (default), sdl/0/off (use SDL3 matrix), itu/1/on (force 7.1->2ch). */
+static int get_downmix_mode(void) {
+    const char *v = getenv("RC_AUDIO_DOWNMIX");
+    if (!v || !*v || strcmp(v, "auto") == 0) return 1;
+    if (strcmp(v, "sdl") == 0 || strcmp(v, "0") == 0 || strcmp(v, "off") == 0) return 0;
+    if (strcmp(v, "itu") == 0 || strcmp(v, "1") == 0 || strcmp(v, "on") == 0) return 2;
+    return 1;
+}
+/* C1-smooth soft-knee limiter above 0.85 to avoid hard clipping on 7.1 sums. */
+static inline float soft_limit(float x) {
+    const float knee = 0.85f;
+    const float a = fabsf(x);
+    if (a <= knee) return x;
+    float limited = knee + (1.0f - knee) * tanhf((a - knee) / (1.0f - knee));
+    return x < 0.0f ? -limited : limited;
 }
 static void sleep_until(uint64_t deadline) {
     uint64_t now = now_ns();
@@ -128,11 +146,36 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
     pthread_mutex_init(&p->lock,NULL);
     p->used=1; p->type=type; p->channels=channels[format]; p->is_float=format>=3 && format!=6;
     p->sample_bytes=p->is_float ? 4 : 2; p->frames=(int)length; p->std_layout=format>=6;
+    p->out_channels=p->channels; p->out_is_float=p->is_float; p->out_sample_bytes=p->sample_bytes; p->downmix=0;
     for (int c=0;c<8;++c) p->volume[c]=VOLUME_0DB;
     if (sdl_audio()) {
         SDL_AudioSpec spec={p->is_float ? SDL_AUDIO_F32 : SDL_AUDIO_S16, p->channels, 48000};
         p->stream=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,NULL,NULL);
         if (p->stream) {
+            SDL_AudioSpec src_spec = {0}, dst_spec = {0};
+            int have_stream_fmt = SDL_GetAudioStreamFormat(p->stream, &src_spec, &dst_spec);
+            int dm_mode = get_downmix_mode();
+            int target_ch = 0;
+            if (p->channels == 8) {
+                if (dm_mode == 2) target_ch = 2;
+                else if (dm_mode == 1 && have_stream_fmt && (dst_spec.channels == 2 || dst_spec.channels == 1))
+                    target_ch = dst_spec.channels;
+            }
+            if (target_ch > 0) {
+                SDL_AudioSpec out_spec = {SDL_AUDIO_F32, target_ch, 48000};
+                SDL_AudioStream *out_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &out_spec, NULL, NULL);
+                if (out_stream) {
+                    SDL_DestroyAudioStream(p->stream);
+                    p->stream = out_stream;
+                    p->out_channels = target_ch;
+                    p->out_is_float = 1;
+                    p->out_sample_bytes = 4;
+                    p->downmix = target_ch;
+                } else {
+                    fprintf(stderr, "Runtime: SDL %dch downmix stream failed (%s); keeping SDL default mix\n",
+                            target_ch, SDL_GetError());
+                }
+            }
             float master_gain = get_master_gain();
             if (master_gain != 1.0f) {
                 SDL_SetAudioStreamGain(p->stream, master_gain);
@@ -147,12 +190,18 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
     if (!dump) dump=getenv("BB_AUDIO_DUMP");
     if (dump) {
         char path[4096];
-        snprintf(path,sizeof(path),"%s.port%d.%dch.%s",dump,id,p->channels,p->is_float ? "f32" : "s16");
+        snprintf(path,sizeof(path),"%s.port%d.%dch.%s",dump,id,p->out_channels,p->out_is_float ? "f32" : "s16");
         p->dump=fopen(path,"wb");
     }
     ++ports_opened;
     pthread_mutex_unlock(&table_lock);
-    printf("Runtime: audio port %d opened (type %d, %d ch, %s, %u frames)\n",id,type,p->channels,p->is_float ? "float" : "s16",length);
+    if (p->downmix) {
+        printf("Runtime: audio port %d opened (type %d, %d ch -> %d ch itu, %s, %u frames)\n",
+               id, type, p->channels, p->out_channels, p->is_float ? "float" : "s16", length);
+    } else {
+        printf("Runtime: audio port %d opened (type %d, %d ch, %s, %u frames)\n",
+               id, type, p->channels, p->is_float ? "float" : "s16", length);
+    }
     return (type<<16) | id | 0x20000000;
 }
 static ABI int32_t audio_close(int32_t handle) {
@@ -178,20 +227,54 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
     pthread_mutex_unlock(&table_lock);
     if (!p) return error;
     pthread_mutex_lock(&p->lock);
-    size_t samples=(size_t)p->frames*(size_t)p->channels, bytes=samples*(size_t)p->sample_bytes;
+    size_t samples=(size_t)p->frames*(size_t)p->channels;
+    size_t out_bytes=(size_t)p->frames*(size_t)p->out_channels*(size_t)p->out_sample_bytes;
     uint64_t period=(uint64_t)p->frames*1000000000u/48000u;
     if (data) {
-        /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order. */
+        /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order.
+           When SDL opens a 1ch/2ch device, downmix locally using ITU weights + soft limiter
+           instead of SDL3's peak-normalized 8->2 matrix (-13.5 dB FL/FR, -16.5 dB FC). */
         unsigned char converted[2048*8*4];
         static const int remap[8]={0,1,2,3,6,7,4,5};
-        for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
-            int target=p->channels==8 && !p->std_layout ? remap[c] : c;
-            size_t from=f*(size_t)p->channels+(size_t)c, to=f*(size_t)p->channels+(size_t)target;
-            float gain=(float)p->volume[c]/VOLUME_0DB;
-            if (p->is_float) { float v; memcpy(&v,(const char *)data+from*4,4); v*=gain; memcpy(converted+to*4,&v,4); }
-            else { int16_t v; memcpy(&v,(const char *)data+from*2,2); v=(int16_t)((float)v*gain); memcpy(converted+to*2,&v,2); }
+        if (p->downmix) {
+            static const float kC = 0.70710678f, kS = 0.70710678f, kB = 0.5f, kLFE = 0.31622777f; /* -3/-3/-6/-10 dB */
+            float *dst = (float *)converted;
+            for (size_t f = 0; f < (size_t)p->frames; ++f) {
+                float ch[8];
+                for (int c = 0; c < 8; ++c) {
+                    int target = !p->std_layout ? remap[c] : c;
+                    size_t from = f * 8u + (size_t)c;
+                    float gain = (float)p->volume[c] / VOLUME_0DB;
+                    float s;
+                    if (p->is_float) {
+                        memcpy(&s, (const char *)data + from * 4, 4);
+                    } else {
+                        int16_t v;
+                        memcpy(&v, (const char *)data + from * 2, 2);
+                        s = (float)v * (1.0f / 32768.0f);
+                    }
+                    ch[target] = s * gain;
+                }
+                /* ch[] is SDL 7.1 order: 0:FL 1:FR 2:FC 3:LFE 4:BL 5:BR 6:SL 7:SR */
+                float l = ch[0] + kC * ch[2] + kS * ch[6] + kB * ch[4] + kLFE * ch[3];
+                float r = ch[1] + kC * ch[2] + kS * ch[7] + kB * ch[5] + kLFE * ch[3];
+                if (p->downmix == 2) {
+                    dst[f * 2 + 0] = soft_limit(l);
+                    dst[f * 2 + 1] = soft_limit(r);
+                } else {
+                    dst[f] = soft_limit(0.5f * (l + r));
+                }
+            }
+        } else {
+            for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
+                int target=p->channels==8 && !p->std_layout ? remap[c] : c;
+                size_t from=f*(size_t)p->channels+(size_t)c, to=f*(size_t)p->channels+(size_t)target;
+                float gain=(float)p->volume[c]/VOLUME_0DB;
+                if (p->is_float) { float v; memcpy(&v,(const char *)data+from*4,4); v*=gain; memcpy(converted+to*4,&v,4); }
+                else { int16_t v; memcpy(&v,(const char *)data+from*2,2); v=(int16_t)((float)v*gain); memcpy(converted+to*2,&v,2); }
+            }
         }
-        if (p->dump) fwrite(converted,1,bytes,p->dump);
+        if (p->dump) fwrite(converted,1,out_bytes,p->dump);
         if (p->stats) {
             uint64_t now=now_ns();
             if (!p->stat_start_ns) { p->stat_start_ns=now; p->stat_min_queued=1<<30; }
@@ -218,15 +301,15 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
         if (p->stream) {
             /* The device drains the queue in quanta (21 ms on PipeWire), so the level
                is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
-            int low=2*(int)bytes, queued=SDL_GetAudioStreamQueued(p->stream);
-            if (queued<(int)bytes) {
+            int low=2*(int)out_bytes, queued=SDL_GetAudioStreamQueued(p->stream);
+            if (queued<(int)out_bytes) {
                 static const unsigned char silence[2048*8*4];
-                SDL_PutAudioStreamData(p->stream,silence,low-queued<(int)bytes ? low-queued : (int)bytes);
+                SDL_PutAudioStreamData(p->stream,silence,low-queued<(int)out_bytes ? low-queued : (int)out_bytes);
                 queued=low;
             }
             if (!p->window_count || queued<p->window_min) p->window_min=queued;
             if (++p->window_count==32) {
-                p->adjust_ns=p->window_min>low+2*(int)bytes ? (int64_t)(period/32) : p->window_min<low ? -(int64_t)(period/32) : 0;
+                p->adjust_ns=p->window_min>low+2*(int)out_bytes ? (int64_t)(period/32) : p->window_min<low ? -(int64_t)(period/32) : 0;
                 p->window_count=0;
             }
             if (p->adjust_ns < 0) {
@@ -235,7 +318,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
             } else {
                 p->next_deadline_ns += (uint64_t)p->adjust_ns;
             }
-            SDL_PutAudioStreamData(p->stream,converted,(int)bytes);
+            SDL_PutAudioStreamData(p->stream,converted,(int)out_bytes);
         }
         ++buffers_out;
     }
