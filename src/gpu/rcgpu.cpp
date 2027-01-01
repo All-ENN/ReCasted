@@ -12,6 +12,7 @@
 #include <vector>
 #include <filesystem>
 #include <fstream>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <SDL3/SDL.h>
 
@@ -464,28 +465,21 @@ s32 PS4_SYSV_ABI sceKernelUsleep(u32 microseconds) {
 }
 
 boost::asio::io_context io_context;
-static std::mutex m_asio_req;
-static std::condition_variable_any cv_asio_req;
-static std::atomic<u32> asio_requests{0};
 static std::jthread service_thread;
 
 void KernelSignalRequest() {
-    std::unique_lock lock{m_asio_req};
-    ++asio_requests;
-    cv_asio_req.notify_one();
+    // io_context stays active via work_guard; steady_timer::async_wait wakes it directly.
 }
 
 static void KernelServiceThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("rc:kernel_service");
-    while (!stoken.stop_requested()) {
-        {
-            std::unique_lock lock{m_asio_req};
-            cv_asio_req.wait(lock, stoken, [] { return asio_requests != 0; });
-        }
-        if (stoken.stop_requested()) break;
+    auto work_guard = boost::asio::make_work_guard(io_context);
+    std::stop_callback stop_cb(stoken, [&work_guard] {
+        work_guard.reset();
+        io_context.stop();
+    });
+    if (!stoken.stop_requested()) {
         io_context.run();
-        io_context.restart();
-        asio_requests = 0;
     }
 }
 

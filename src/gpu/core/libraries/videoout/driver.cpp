@@ -98,22 +98,27 @@ void VideoOutDriver::Close(s32 handle) {
     }
 
     // Clear events
-    for (auto event : main_port.flip_events) {
+    std::vector<Kernel::OrbisKernelEqueue> flip_events;
+    std::vector<Kernel::OrbisKernelEqueue> vblank_events;
+    {
+        std::scoped_lock vo_lock{main_port.vo_mutex};
+        flip_events.swap(main_port.flip_events);
+        vblank_events.swap(main_port.vblank_events);
+    }
+    for (auto event : flip_events) {
         auto equeue = Kernel::GetEqueue(event);
         if (equeue != nullptr) {
             equeue->RemoveEvent(static_cast<u64>(OrbisVideoOutInternalEventId::Flip),
                                 Kernel::OrbisKernelEvent::Filter::VideoOut);
         }
     }
-    main_port.flip_events.clear();
-    for (auto event : main_port.vblank_events) {
+    for (auto event : vblank_events) {
         auto equeue = Kernel::GetEqueue(event);
         if (equeue != nullptr) {
             equeue->RemoveEvent(static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
                                 Kernel::OrbisKernelEvent::Filter::VideoOut);
         }
     }
-    main_port.vblank_events.clear();
     present_cv.notify_one();
 }
 
@@ -278,7 +283,12 @@ void VideoOutDriver::Flip(const Request& req) {
     }
 
     // Trigger flip events for the port.
-    for (auto event : port->flip_events) {
+    std::vector<Kernel::OrbisKernelEqueue> flip_events;
+    {
+        std::scoped_lock lock{port->vo_mutex};
+        flip_events = port->flip_events;
+    }
+    for (auto event : flip_events) {
         auto equeue = Kernel::GetEqueue(event);
         if (equeue != nullptr) {
             equeue->TriggerEvent(

@@ -61,7 +61,10 @@ s32 PS4_SYSV_ABI sceVideoOutAddFlipEvent(Kernel::OrbisKernelEqueue eq, s32 handl
     event.data = port;
     equeue->AddEvent(event);
 
-    port->flip_events.push_back(eq);
+    {
+        std::scoped_lock lock{port->vo_mutex};
+        port->flip_events.push_back(eq);
+    }
     return ORBIS_OK;
 }
 
@@ -76,7 +79,13 @@ s32 PS4_SYSV_ABI sceVideoOutDeleteFlipEvent(Kernel::OrbisKernelEqueue eq, s32 ha
         return ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
     }
     equeue->RemoveEvent(handle, Kernel::OrbisKernelEvent::Filter::VideoOut);
-    port->flip_events.erase(find(port->flip_events.begin(), port->flip_events.end(), eq));
+    {
+        std::scoped_lock lock{port->vo_mutex};
+        if (auto it = std::find(port->flip_events.begin(), port->flip_events.end(), eq);
+            it != port->flip_events.end()) {
+            port->flip_events.erase(it);
+        }
+    }
     return ORBIS_OK;
 }
 
@@ -103,7 +112,10 @@ s32 PS4_SYSV_ABI sceVideoOutAddVblankEvent(Kernel::OrbisKernelEqueue eq, s32 han
     event.data = port;
     equeue->AddEvent(event);
 
-    port->vblank_events.push_back(eq);
+    {
+        std::scoped_lock lock{port->vo_mutex};
+        port->vblank_events.push_back(eq);
+    }
     return ORBIS_OK;
 }
 
@@ -118,7 +130,13 @@ s32 PS4_SYSV_ABI sceVideoOutDeleteVblankEvent(Kernel::OrbisKernelEqueue eq, s32 
         return ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
     }
     equeue->RemoveEvent(handle, Kernel::OrbisKernelEvent::Filter::VideoOut);
-    port->vblank_events.erase(find(port->vblank_events.begin(), port->vblank_events.end(), eq));
+    {
+        std::scoped_lock lock{port->vo_mutex};
+        if (auto it = std::find(port->vblank_events.begin(), port->vblank_events.end(), eq);
+            it != port->vblank_events.end()) {
+            port->vblank_events.erase(it);
+        }
+    }
     return ORBIS_OK;
 }
 

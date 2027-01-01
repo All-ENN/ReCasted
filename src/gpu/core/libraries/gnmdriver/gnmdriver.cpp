@@ -152,7 +152,7 @@ s32 PS4_SYSV_ABI sceGnmAddEqEvent(OrbisKernelEqueue eq, u64 id, void* udata) {
 
     Platform::IrqC::Instance()->Register(
         static_cast<Platform::InterruptId>(id),
-        [=](Platform::InterruptId irq) {
+        [weak_equeue = std::weak_ptr<EqueueInternal>(equeue), id](Platform::InterruptId irq) {
             ASSERT_MSG(irq == static_cast<Platform::InterruptId>(id), "An unexpected IRQ occured");
 
             // We need to convert IRQ# to event id
@@ -160,11 +160,13 @@ s32 PS4_SYSV_ABI sceGnmAddEqEvent(OrbisKernelEqueue eq, u64 id, void* udata) {
                 return;
 
             // Event data is expected to be an event type as per sceGnmGetEqEventType.
-            equeue->TriggerEvent(static_cast<GnmEventType>(id),
-                                 OrbisKernelEvent::Filter::GraphicsCore,
-                                 reinterpret_cast<void*>(id));
+            if (auto eq_ptr = weak_equeue.lock()) {
+                eq_ptr->TriggerEvent(static_cast<GnmEventType>(id),
+                                     OrbisKernelEvent::Filter::GraphicsCore,
+                                     reinterpret_cast<void*>(id));
+            }
         },
-        equeue);
+        equeue.get());
     return ORBIS_OK;
 }
 
@@ -297,7 +299,7 @@ s32 PS4_SYSV_ABI sceGnmDeleteEqEvent(OrbisKernelEqueue eq, u64 id) {
 
     equeue->RemoveEvent(id, OrbisKernelEvent::Filter::GraphicsCore);
 
-    Platform::IrqC::Instance()->Unregister(static_cast<Platform::InterruptId>(id), equeue);
+    Platform::IrqC::Instance()->Unregister(static_cast<Platform::InterruptId>(id), equeue.get());
     return ORBIS_OK;
 }
 

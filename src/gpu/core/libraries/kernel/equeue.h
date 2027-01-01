@@ -4,6 +4,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -150,7 +151,7 @@ private:
     bool is_triggered = false;
 };
 
-class EqueueInternal {
+class EqueueInternal : public std::enable_shared_from_this<EqueueInternal> {
     struct SmallTimer {
         OrbisKernelEvent event;
         std::chrono::steady_clock::time_point added;
@@ -174,6 +175,7 @@ public:
     int GetTriggeredEvents(OrbisKernelEvent* ev, int num);
     bool CheckIoEvent(EqueueEvent& ev);
     bool HasPendingIoEvents();
+    void Shutdown();
 
     bool AddSmallTimer(EqueueEvent& event);
     bool HasSmallTimer() {
@@ -181,11 +183,8 @@ public:
         return !m_small_timers.empty();
     }
     bool RemoveSmallTimer(u64 id) {
-        if (HasSmallTimer()) {
-            std::scoped_lock lock{m_mutex};
-            return m_small_timers.erase(id) > 0;
-        }
-        return false;
+        std::scoped_lock lock{m_mutex};
+        return m_small_timers.erase(id) > 0;
     }
 
     int WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros);
@@ -201,7 +200,7 @@ private:
     std::unordered_map<u64, SmallTimer> m_small_timers;
 };
 
-EqueueInternal* GetEqueue(OrbisKernelEqueue eq);
+std::shared_ptr<EqueueInternal> GetEqueue(OrbisKernelEqueue eq);
 u64 PS4_SYSV_ABI sceKernelGetEventData(const OrbisKernelEvent* ev);
 std::string DrainEqueuePerfSummary();
 
