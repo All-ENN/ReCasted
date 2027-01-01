@@ -5,10 +5,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <errno.h>
 #include <time.h>
 typedef struct { int type; } GuestAttr;
-typedef struct { pthread_mutex_t native; } GuestMutex;
+/* Sony libc.prx directly mutates mutex flags at offset +0x20 (e.g. or [rax+0x20], 0x100
+ * right after scePthreadMutexInit). On Windows (winpthreads) pthread_mutex_t is only 8 bytes,
+ * so writing at +0x20 corrupted the Windows heap (0xC0000374); on Linux (glibc, 40 bytes)
+ * it silently overwrote internal pthread_mutex_t fields. Keep native past the guest header. */
+typedef struct {
+    uint8_t guest_header[0x20];
+    uint32_t m_flags;
+    uint32_t guest_pad;
+    pthread_mutex_t native;
+} GuestMutex;
+_Static_assert(offsetof(GuestMutex, m_flags) == 0x20, "GuestMutex m_flags must sit at +0x20 for libc.prx");
 static size_t created, locks, unlocks;
 static int32_t orbis_error(int e) {
     if (!e) return 0;
@@ -52,8 +63,9 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     if (!out || (attr && !*attr)) return orbis_error(EINVAL);
     int type = attr ? (*attr)->type : 1;
     if (type < 1 || type > 4) return orbis_error(EINVAL);
-    GuestMutex *mutex = malloc(sizeof(*mutex));
+    GuestMutex *mutex = calloc(1, sizeof(*mutex));
     if (!mutex) return orbis_error(ENOMEM);
+    mutex->m_flags = (uint32_t)type;
     pthread_mutexattr_t native_attr;
     int e = pthread_mutexattr_init(&native_attr);
     if (e) { free(mutex); return orbis_error(e); }
