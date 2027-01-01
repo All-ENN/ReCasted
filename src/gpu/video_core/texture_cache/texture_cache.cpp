@@ -2334,16 +2334,30 @@ void TextureCache::GarbageCollectImages() {
     };
     bool pressured = false;
     bool aggresive = false;
+    bool allow_protected_gpu_rt = false;
     u64 ticks_to_destroy = 0;
     size_t num_deletions = 0;
 
-    const auto configure = [&](bool allow_aggressive) {
+    // Tiled GPU render targets (e.g. Scaleform UI caches / Display2DThin icons) are not
+    // downloaded back to guest RAM on eviction. Evicting them under normal or pressure GC
+    // permanently drops their GPU contents and causes re-creation from stale uninitialized
+    // guest RAM when sampled later. Preserve them unless VRAM stays critical after freeing
+    // evictable images.
+    constexpr u64 kProtectedGpuRtMaxBytes = 16_MB;
+    const auto is_protected_gpu_rt = [](const Image& image) noexcept {
+        return image.HasGpuValidData() && image.info.props.is_tiled &&
+               !image.info.props.is_depth && image.usage.render_target != 0 &&
+               image.SizeBytes() <= kProtectedGpuRtMaxBytes;
+    };
+
+    const auto configure = [&](bool allow_aggressive, bool allow_protected) {
         pressured = total_used_memory >= pressure_gc_memory;
         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
+        allow_protected_gpu_rt = allow_protected;
         if (low_vram) {
-            ticks_to_destroy = aggresive ? 16 : pressured ? 32 : 16;
+            ticks_to_destroy = aggresive ? 16 : pressured ? 32 : 64;
         } else {
-            ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
+            ticks_to_destroy = aggresive ? 32 : pressured ? 80 : 160;
         }
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
@@ -2361,6 +2375,9 @@ void TextureCache::GarbageCollectImages() {
                 return false;
             }
         }
+        if (!allow_protected_gpu_rt && is_protected_gpu_rt(image)) {
+            return false;
+        }
         if (num_deletions == 0) {
             return true;
         }
@@ -2372,6 +2389,7 @@ void TextureCache::GarbageCollectImages() {
             if (aggresive) {
                 num_deletions >>= 2;
                 aggresive = false;
+                allow_protected_gpu_rt = false;
                 return false;
             }
             if (pressured && total_used_memory < pressure_gc_memory) {
@@ -2383,13 +2401,18 @@ void TextureCache::GarbageCollectImages() {
     };
 
     // Try to remove anything old enough and not high priority.
-    configure(false);
+    configure(false, false);
     image_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
 
     if (total_used_memory >= critical_gc_memory) {
-        // If we are still over the critical limit, run an aggressive GC
-        configure(true);
+        // First run aggressive eviction on non-protected (re-uploadable / huge) images.
+        configure(true, false);
         image_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
+        // Only evict cached GPU-only render targets if memory is still critical.
+        if (total_used_memory >= critical_gc_memory) {
+            configure(true, true);
+            image_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
+        }
     }
     // Per-pass worst case: a per300f total cannot tell an amortised pass from a
     // one-off sweep of the whole live set after a long stretch below the trigger.
