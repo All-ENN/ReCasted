@@ -481,8 +481,7 @@ LauncherConfig LauncherConfig::LoadFromFile(const std::filesystem::path& path) {
             const auto& a = j["audio"];
             if (a.contains("volume")) {
                 cfg.audio.volume = a["volume"].get<int>();
-                if (cfg.audio.volume < 100) cfg.audio.volume = 100;
-                if (cfg.audio.volume > 500) cfg.audio.volume = 500;
+                if (cfg.audio.volume < 100 || cfg.audio.volume > 300) cfg.audio.volume = 100;
             }
             if (a.contains("language") && !j.contains("language")) {
                 cfg.language = a["language"].get<int>();

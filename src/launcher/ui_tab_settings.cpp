@@ -954,7 +954,7 @@ void LauncherUI::RenderSettingsTab() {
         rc::ui::RenderSettingRowIntSlider(
             "Master Volume",
             "Overall game audio volume (100% is default).",
-            "##MasterVolume", &config_.audio.volume, 100, 500, "%", &changed);
+            "##MasterVolume", &config_.audio.volume, 100, 300, "%", &changed);
 
         ImGui::TableSetColumnIndex(1);
         {
