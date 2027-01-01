@@ -1084,16 +1084,15 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             }
         }
     }
-    if (mega_sync_enabled_ && !is_written && size >= 1_MB) {
+    if (mega_sync_enabled_ && !is_written && size >= 1_MB && pre_global_epoch != 0) {
         const u64 cur_mega_epoch = mega_sync_epoch_.load(std::memory_order_acquire);
-        const u32 cur_texel_global = is_texel_buffer ? texture_cache.ReadTexelGlobalEpoch() : 0;
-        if (!is_texel_buffer || (cur_texel_global & 1u) == 0) {
+        if (!is_texel_buffer || (pre_texel_global & 1u) == 0) {
             for (const auto& e : mega_sync_memo_) {
-                if (e.epoch == cur_mega_epoch && e.addr == device_addr && e.size == size &&
-                    (!is_texel_buffer || e.texel_global == cur_texel_global)) {
-                    if (out_fast_clean) {
-                        *out_fast_clean = true;
-                    }
+                if (e.epoch == cur_mega_epoch && e.clean_epoch == pre_global_epoch &&
+                    e.addr == device_addr && e.size == size &&
+                    (!is_texel_buffer || e.texel_global == pre_texel_global)) {
+                    // Do not set *out_fast_clean here: mega_sync_memo_ is only valid within
+                    // mega_sync_epoch_ and must never populate cross-submit bind_buf_cache_.
                     if (prof) [[unlikely]] {
                         ++prof->obt_arena_cnt;
                         ++prof->obt_arena_hit;
@@ -1172,6 +1171,9 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             }
         }
     }
+    const u64 pre_mega_epoch = (mega_sync_enabled_ && !is_written && size >= 1_MB)
+                                   ? mega_sync_epoch_.load(std::memory_order_acquire)
+                                   : 0;
     u64 uploaded_bytes = 0;
     const bool synced_from_image = SynchronizeMemory(arena, device_addr, size, is_written,
                                                      is_texel_buffer, prof ? &uploaded_bytes : nullptr);
@@ -1200,7 +1202,10 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
         (allow_arena_memo &&
          req_texel_epoch == texture_cache.ReadTexelAliasEpoch(memo_b0, memo_nb, memo_super) &&
          texture_cache.IsRangeClearOfImagesAndMeta(device_addr, size));
-    if (mega_sync_enabled_ && !is_written && size >= 1_MB && !synced_from_image) {
+    if (mega_sync_enabled_ && !is_written && size >= 1_MB && !synced_from_image &&
+        pre_global_epoch != 0 && pre_mega_epoch != 0 &&
+        ReadCleanGlobalEpoch() == pre_global_epoch &&
+        mega_sync_epoch_.load(std::memory_order_acquire) == pre_mega_epoch) {
         const u32 cur_texel_global = is_texel_buffer ? texture_cache.ReadTexelGlobalEpoch() : 0;
         const bool mega_clear =
             (!is_texel_buffer ||
@@ -1211,7 +1216,8 @@ SHAD_FORCE_INLINE std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(
             mega_sync_memo_[mslot] = MegaSyncEntry{
                 .addr = device_addr,
                 .size = size,
-                .epoch = mega_sync_epoch_.load(std::memory_order_acquire),
+                .epoch = pre_mega_epoch,
+                .clean_epoch = pre_global_epoch,
                 .texel_global = cur_texel_global,
                 .arena = arena,
                 .offset = arena_offset,
@@ -1415,6 +1421,9 @@ void BufferCache::ArmSubpageReadWatch(VAddr device_addr, u64 size) {
 }
 
 void BufferCache::MarkRegionAsGpuModified(VAddr addr, size_t size) {
+    if (mega_sync_enabled_) {
+        InvalidateMegaSyncRange(addr, size);
+    }
     texture_cache.MarkAsMaybeGpuDirty(addr, size);
     if (readback_subpage_enabled_) {
         subpage_watch_.NoteGpuWrite(addr, size);

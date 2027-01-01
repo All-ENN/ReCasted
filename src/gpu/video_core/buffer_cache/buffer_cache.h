@@ -697,6 +697,7 @@ private:
         VAddr addr{0};
         u64 size{0};
         u64 epoch{0};
+        u64 clean_epoch{0};
         u32 texel_global{0};
         const Buffer* arena{nullptr};
         u64 offset{0};
